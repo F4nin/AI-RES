@@ -128,6 +128,13 @@ type startIntent struct {
 	InputSha256             string `json:"inputSha256"`
 }
 
+const planWorkerWorkflowMajor = 2
+
+func validAssignedWorkflowMajor(workflowType string, major int) bool {
+	return major == 1 && (workflowType == "ManagerIntakeWorkflow" || workflowType == "PlanExecutionWorkflow") ||
+		major == planWorkerWorkflowMajor && workflowType == "PlanExecutionWorkflow"
+}
+
 func exactAssignedStart(request *workflowservice.StartWorkflowExecutionRequest, expectedNamespace string) (startIntent, bool) {
 	if request == nil || request.GetNamespace() != expectedNamespace || expectedNamespace == "" {
 		return startIntent{}, false
@@ -175,7 +182,7 @@ func exactAssignedStart(request *workflowservice.StartWorkflowExecutionRequest, 
 	if err := json.Unmarshal(payload.GetData(), &parsed); err != nil {
 		return startIntent{}, false
 	}
-	if parsed.ContractVersion != 1 || !uuidForm.MatchString(parsed.AssignmentID) ||
+	if !validAssignedWorkflowMajor(workflowType, parsed.ContractVersion) || !uuidForm.MatchString(parsed.AssignmentID) ||
 		!uuidForm.MatchString(parsed.Operation.OperationID) || !uuidForm.MatchString(parsed.Operation.OrganizationID) ||
 		!uuidForm.MatchString(parsed.Operation.ProjectID) || request.GetWorkflowId() != "operation-"+parsed.Operation.OperationID {
 		return startIntent{}, false

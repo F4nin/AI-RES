@@ -23,9 +23,9 @@
 | DOC-003 | Жизненный цикл требований | `AI_RES_Requirements_Lifecycle_v2.7.md` | BASELINED | Requirements lifecycle normative model; implementation pending |
 | DOC-004 | UX | `AI_RES_UX_Concept_v1.2.md` | BASELINED | Web Project Workspace and Manager interaction modes |
 | DOC-005 | Модель данных | `AI_RES_Domain_Model_and_Data_Architecture_v1.9.md` | BASELINED | Domain model and persistence boundaries; runtime validation pending |
-| DOC-006 | API и взаимодействия | `AI_RES_API_and_Interaction_Contracts_v1.10.md` | BASELINED | Current public/API interaction contract; internal Platform API supplement DOC-084 |
-| DOC-007 | Worker contracts | `AI_RES_Worker_Contracts_v1.1.schema.json` | WORKING | JSON Schema |
-| DOC-008 | Domain events | `AI_RES_Domain_Events_AsyncAPI_v1.6.yaml` | BASELINED | Current AsyncAPI event schema; runtime delivery not verified |
+| DOC-006 | API и взаимодействия | `AI_RES_API_and_Interaction_Contracts_v1.11.md` | BASELINED | Current public/API interaction contract; internal Platform API supplement DOC-084 |
+| DOC-007 | Worker contracts | `AI_RES_Worker_Contracts_v1.1.schema.json` | BASELINED | NCP-04 approved 2026-11-24. Exact output bound by version and Gate; NCP-28 PRIMARY lineage semantics are in DOC-006 §4 of the Worker Coordination addendum. |
+| DOC-008 | Domain events | `AI_RES_Domain_Events_AsyncAPI_v1.7.yaml` | BASELINED | Current AsyncAPI event schema; runtime delivery not verified |
 | DOC-009 | MVP scope | `AI_RES_MVP_Capability_Matrix_v3.3.md` | BASELINED | Canonical MVP/post-MVP scope; supersedes v3.2 |
 | DOC-010 | Источники и контекст | `AI_RES_Source_and_Context_Lifecycle_v1.3.md` | BASELINED | Source/context and retrieval invariants; connector-specific limits remain WORKING |
 | DOC-011 | Инструменты | `AI_RES_Tool_Registry_and_Tool_Management_MVP_v1.0.md` | BASELINED | Tool Gateway, typed contracts, MCP allowlist and per-call authorization |
@@ -64,21 +64,21 @@
 | DOC-044 | JSON Schema контрактов CI и autonomy | `AI_RES_Continuous_Improvement_Contracts_Schema_v1.0.json` | WORKING | Proposal, Evaluation Manifest, Autonomy Grant, Governance Decision |
 | DOC-045 | JSON Schema документа глоссария | `AI_RES_Glossary_Document_Schema_v1.0.json` | WORKING | Валидация envelope и массива терминов |
 | DOC-046 | Информационная архитектура пользовательской документации | `AI_RES_User_Documentation_Information_Architecture_v1.1.md` | WORKING | Guides are future deliverables after UI acceptance |
-| DOC-050 | Public OpenAPI contract | `AI_RES_Public_API_v1.3.yaml` | WORKING | Initial normative vertical slice; cookie session + CSRF; not the full endpoint catalogue |
+| DOC-050 | Public OpenAPI contract | `AI_RES_Public_API_v1.4.yaml` | WORKING | Initial normative vertical slice; cookie session + CSRF; not the full endpoint catalogue |
 | DOC-051 | Решения, допущения, риски и неопределённость | `AI_RES_Decisions_Assumptions_Risks_Uncertainty_v1.2.md` | BASELINED | Typed uncertainty/governance model; quantitative calibration remains WORKING |
 | DOC-054 | Сквозной аудит согласованности | `AI_RES_Cross_Document_Consistency_Audit_v2.2.md` | BASELINED | Current reconciliation audit v2.2 |
-| DOC-055 | Архитектурное решение Operation и Readiness Gate | `AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` | BASELINED | Operation/WorkerRun, Event Model, PostgreSQL persistence and access design decisions |
-| DOC-056 | JSON Schema Operation и ReadinessEvaluation | `AI_RES_Operation_and_Readiness_Gate_Schema_v1.0.json` | WORKING | Машинные контракты доменных записей |
-| DOC-057 | State machines Operation, WorkerRun и Gate | `AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json` | WORKING | Полные статусы, переходы, derivation и aggregation rules |
+| DOC-055 | Архитектурное решение Operation и Readiness Gate | `AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.8.md` | BASELINED | Operation/WorkerRun, Event Model, PostgreSQL persistence and access design decisions |
+| DOC-056 | JSON Schema Operation и ReadinessEvaluation | `AI_RES_Operation_and_Readiness_Gate_Schema_v1.1.json` | WORKING | Машинные контракты доменных записей |
+| DOC-057 | State machines Operation, WorkerRun и Gate | `AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json` | WORKING | Полные статусы, переходы, derivation и aggregation rules |
 | DOC-060 | Проверка Operation и WorkerRun Lifecycle | `AI_RES_Operation_WorkerRun_Lifecycle_Verification_v1.0.md` | WORKING | Статические проверки; runtime не реализован и не проверен |
-| DOC-061 | Operation/WorkerRun Event Model | `AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` | BASELINED | Current event model and source map; runtime delivery not verified |
+| DOC-061 | Operation/WorkerRun Event Model | `AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` | BASELINED | Current event model and source map; runtime delivery not verified |
 | DOC-062 | Проверка Event Model | `AI_RES_Operation_WorkerRun_Event_Model_Verification_v1.0.md` | WORKING | Статическая проверка контрактов; runtime не проверен |
 | DOC-063 | Пакет Operation/WorkerRun Event Model | `AI_RES_Operation_WorkerRun_Event_Model_Package_v1.0.zip` | WORKING | Архив документации и контрактов; не самостоятельный источник требований |
 | DOC-064 | Физическая модель PostgreSQL и транзакционные алгоритмы | `AI_RES_PostgreSQL_Physical_Model_and_Transactions_v1.2.md` | BASELINED | Physical execution persistence slice, TX-01..TX-09, migration/access references |
 | DOC-065 | PostgreSQL design DDL | `AI_RES_PostgreSQL_Physical_Model_v1.0.sql` | WORKING | Design DDL snapshot; convert to Alembic revisions before deployment |
 | DOC-066 | Проверка физической модели PostgreSQL | `AI_RES_PostgreSQL_Physical_Model_Verification_v1.0.md` | WORKING | Статическая проверка; PostgreSQL runtime не запускался |
 | DOC-067 | Пакет PostgreSQL Physical Model | `AI_RES_PostgreSQL_Physical_Model_Package_v1.0.zip` | WORKING | Архив design docs/DDL/verification; не самостоятельный источник требований |
-| DOC-068 | Стратегия миграций и модель доступа PostgreSQL | `AI_RES_PostgreSQL_Migration_and_Access_Strategy_v1.7.md` | BASELINED | Alembic, RLS, isolated Platform API role, exact Run observer and Epic context provenance |
+| DOC-068 | Стратегия миграций и модель доступа PostgreSQL | `AI_RES_PostgreSQL_Migration_and_Access_Strategy_v1.14.md` | BASELINED | Alembic, RLS, isolated Platform API and Worker Backend roles under NCP-22, NCP-23, NCP-24 and NCP-26–31 |
 | DOC-069 | PostgreSQL Roles/RLS SQL reference | `AI_RES_PostgreSQL_Roles_RLS_v1.0.sql` | WORKING | Шаблон ролей/GRANT/RLS; требует адаптации и runtime security tests |
 | DOC-070 | Проверка PostgreSQL migration/access design | `AI_RES_PostgreSQL_Migration_Access_Verification_v1.0.md` | WORKING | Статическая проверка; PostgreSQL runtime не запускался |
 | DOC-071 | Пакет PostgreSQL Migration & Access | `AI_RES_PostgreSQL_Migration_Access_Package_v1.0.zip` | WORKING | Архив нормативного design, SQL reference и verification |
@@ -90,12 +90,16 @@
 | DOC-077 | Knowledge, Memory и Retrieval Architecture | `AI_RES_Knowledge_Memory_Retrieval_Architecture_v1.0.md` | BASELINED | PostgreSQL FTS + pgvector, MinIO, immutable context, ACL-aware retrieval |
 | DOC-078 | Evaluation Framework и Release Gates | `AI_RES_Evaluation_and_Release_Gates_v1.1.md` | BASELINED | Task-class evaluation sets, deterministic/security gates and release manifest |
 | DOC-079 | Learning & Experience Lifecycle | `AI_RES_Learning_Experience_Lifecycle_v1.0.md` | BASELINED | Non-parametric MVP, governed improvement, A0-A2 only |
-| DOC-082 | Baseline manifest | `AI_RES_Architecture_Baseline_Manifest_v1.9.json` | BASELINED | SHA-256 manifest for Registry v4.1 canonical files |
+| DOC-082 | Baseline manifest | `AI_RES_Architecture_Baseline_Manifest_v1.18.json` | BASELINED | SHA-256 manifest for Registry v4.1 canonical files |
 | DOC-083 | Проверка завершения архитектурных блоков | `AI_RES_Architecture_Completion_Verification_v1.2.md` | WORKING | Static verification report; no runtime certification |
 | DOC-084 | Internal Platform API | `AI_RES_Platform_Internal_API_v0.2.yaml` | BASELINED | Private TLS, bound requests and Manager operation control; activation pending ADR-129 / G-107 |
 | DOC-085 | Internal Platform Manager and Plan API | `AI_RES_Platform_Internal_API_v0.3.yaml` | BASELINED | Read assigned intake, persist draft, materialize human-approved tasks; v0.2 Operation control retained |
 | DOC-086 | Internal Platform Manager Epic Context API | `AI_RES_Platform_Internal_API_v0.5.yaml` | BASELINED | Exact Run snapshot and Proposal provenance, v0.4 history retains separate content eligibility |
 | DOC-087 | Internal assigned Outbox delivery API | `AI_RES_Assigned_Outbox_Delivery_Internal_API_v1.0.yaml` | BASELINED | Lease-bound handoff to Backend |
+| DOC-088 | Internal Worker Runtime API | `AI_RES_Worker_Runtime_Internal_API_v0.1.yaml` | WORKING | Owner-approved exact scope for WorkerRun input, Notice, Result and checkpoint broker. Runtime acceptance pending S23. |
+| DOC-089 | Internal Plan v2 Worker dispatch | `AI_RES_Plan_Worker_Dispatch_Internal_API_v1.1.yaml` | BASELINED | Exact prepared assignment (NCP-23) and bound Manager decision (NCP-27) |
+| DOC-090 | Internal Manager coordination | `AI_RES_Manager_Coordination_Internal_API_v1.0.yaml` | BASELINED | Exact assigned proposal and decision under NCP-24 |
+| DOC-091 | Internal Manager Worker result review | `AI_RES_Manager_Worker_Result_Review_Internal_API_v1.1.yaml` | BASELINED | Exact assigned Worker Result/QA review and immutable orchestration decision and assigned Result receipt recovery under owner-approved NCP-30/31 option A; runtime acceptance pending |
 
 ## 3. Исходные методические материалы
 
@@ -343,3 +347,77 @@ SQL-допуск и provenance. Контракты v0.3 и v0.4 остаются
 DOC-087 определяет подписанный доступ по активному lease.
 DOC-068 v1.7 закрепляет проверку одной записи, nonce и аудит.
 DOC-082 v1.9 фиксирует редакцию дизайна.
+
+## Дополнение 2026-11-24 · G03
+
+NCP-20 и OD-22 утверждены владельцем. DOC-008 добавляет канонические события S22, DOC-050/DOC-056 версионируют ошибки истории, DOC-055 требует оценку Manager для всех классов MVP.
+
+Владелец утвердил NCP-22, вариант A. DOC-068 v1.8 закрепляет отдельную
+Backend-роль для DOC-088 и границу точного Worker Activity. DOC-082 v1.11
+фиксирует редакцию. Активация producer требует runtime evidence по ADR-129.
+
+## Дополнение 2026-11-25 · NCP-25
+
+Владелец утвердил вариант A. DOC-055 v1.8 и DOC-061 v1.5
+фиксируют атомарное подтверждение текущей Worker Activity при первом
+защищённом входе Plan v2. DOC-057 v1.3 добавляет условный переход.
+DOC-082 v1.12 закрепляет редакцию дизайна. Формат событий v1 и ранее
+записанная история сохранены.
+
+## Дополнение 2026-11-25 · NCP-23
+
+DOC-068 v1.9 и DOC-089 закрепляют узкое чтение подготовленного назначения
+точным активным Plan v2. Старые Manager Platform API и форматы Plan v1
+сохранены. Ввод producer сохраняет отдельные условия допуска.
+
+## Дополнение 2026-11-25 · NCP-24
+
+DOC-068 v1.10 и DOC-090 закрепляют чтение одной назначенной заявки
+координации и запись решения по её точной версии. Manifest v1.13
+фиксирует новую редакцию.
+
+
+### NCP-26 · защищённое пробуждение Plan v2 · 2026-11-25
+
+DOC-068 v1.11 закрепляет отдельную staging-команду в tenant Backend
+и повторную сверку native ingress. Private native auth-control
+v1.6.0 содержит проверку одного сигнала по версии API v1.
+Право на новый WorkerRun определяется действующими назначением и Gate.
+
+### NCP-28 · защищённый вход доработки · 2026-11-25
+
+Владелец утвердил производный PRIMARY с `parentWorkerRunId`, отдельными
+Gate, grant и бюджетом. DOC-006 v1.11 закрепляет семантику DOC-007
+и DOC-088 без изменения wire schema. DOC-082 v1.15 фиксирует редакцию.
+
+### NCP-27 · передача решения Manager перед Gate · 2026-11-25
+
+Владелец утвердил отдельную private команду в точном Plan v2.
+DOC-089 v1.1 и DOC-068 v1.12 закрепляют запрос, хранение доказательств
+и изоляцию роли. DOC-082 v1.16 фиксирует редакцию.
+
+### NCP-29 · доставка заявки координации · 2026-11-25
+
+Владелец утвердил отдельный сигнал Plan v2 с единственным ID
+сохранённого события. DOC-068 v1.12 закрепляет правила native проверки
+и хранения подтверждения. Native auth-control v1.7 остаётся
+WORKING до общей runtime-приёмки.
+
+### NCP-30 · назначенное рассмотрение результата Worker · 2026-11-26
+
+Владелец утвердил вариант A и соответствующее обновление canonical.
+DOC-091 v1.0 определяет два отдельных подписанных действия Manager
+для одного Result/Context/QA snapshot и неизменяемого решения в точном
+активном Plan v2. DOC-068 v1.13 сохраняет узкие полномочия Platform-роли,
+tenant Backend, ENABLE + FORCE RLS и отсутствие DB credentials у Runtime.
+DOC-082 v1.17 фиксирует редакцию. Дизайн не означает runtime-приёмку,
+допуск модели/данных/egress/расходов или утверждение требований и Baseline.
+
+
+## Дополнение 2026-11-27 · NCP-31A
+
+Владелец утвердил узкое восстановление единственной immutable Result reference
+по exact assigned Worker dispatch tuple после потери Temporal completion receipt.
+DOC-091v1.1 добавляет отдельное ar2 чтение без payload/model call/newsignal;
+DOC-068v1.14 сохраняет изоляцию DB ролей и повтор current Policy/ACL.
+DOC-082v1.18 фиксирует дизайн; runtime и delivery evidence остаются отдельными.

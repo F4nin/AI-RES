@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -12,8 +13,10 @@ import sys
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from secrets import token_hex
+from typing import TypedDict
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -22,10 +25,13 @@ import psycopg
 import pytest
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.graph import END, START, StateGraph
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from starlette.responses import Response
+from temporalio import activity
 from temporalio.api.common.v1 import WorkflowExecution
 from temporalio.api.enums.v1 import HistoryEventFilterType, TimeoutType, WorkflowExecutionStatus
 from temporalio.api.history.v1 import History, HistoryEvent
@@ -33,11 +39,12 @@ from temporalio.api.workflowservice.v1 import (
     DescribeWorkflowExecutionRequest,
     GetWorkflowExecutionHistoryRequest,
     ListWorkflowExecutionsRequest,
+    RecordActivityTaskHeartbeatRequest,
     RequestCancelWorkflowExecutionRequest,
 )
-from temporalio.client import WorkflowHistory
+from temporalio.client import Client, WorkflowHistory
 from temporalio.service import RPCError, RPCStatusCode, TLSConfig
-from temporalio.worker import Replayer
+from temporalio.worker import Replayer, Worker
 from testcontainers.community.postgres import PostgresContainer
 
 from ai_res.api import write_api
@@ -45,24 +52,35 @@ from ai_res.api.app import create_app
 from ai_res.api.platform_auth_control import register_native_auth_control
 from ai_res.api.platform_v2 import create_platform_v2_app
 from ai_res.api.serve_platform_v2 import create_listener
+from ai_res.api.serve_worker_checkpoints import create_worker_checkpoint_listener
 from ai_res.application import assigned_dispatch
 from ai_res.application.assigned_dispatch import AssignedDeliveryBackend
 from ai_res.application.native_auth_control import NativeAuthControl
 from ai_res.application.observe_operations import BoundExecutionObservationRequest, TemporalExecutionObserver
 from ai_res.application.plan_approval_consumer import PlanApprovalSchedule
-from ai_res.application.plan_execution import prepare_plan_execution
+from ai_res.application.plan_dispatch_wake import _deliver_page
 from ai_res.application.platform_control import PlatformOperationControl
+from ai_res.application.readiness_dispatch import DispatchLease
 from ai_res.application.reconcile_operations import bind_verified_initial_run, prepare_assigned_start
 from ai_res.application.reconcile_scheduler import BoundStartSchedule, ReconciliationScope
+from ai_res.application.worker_dispatch import WorkerGrantScope, authorize_worker_grant, prepare_worker_dispatch, record_worker_grant
+from ai_res.application.worker_input_authority import AuthorizedWorkerFirstInput, AuthorizedWorkerResume, WorkerInputAuthority
+from ai_res.application.worker_input_policy import WorkerInputPolicy, worker_context_resources
+from ai_res.application.worker_result_input_scope import record_worker_result_input_scope
 from ai_res.cli.assigned_delivery_client import AssignedDeliveryClient
 from ai_res.cli.outbox import main as outbox_cli
 from ai_res.db.session import UnitOfWork, create_session_factory
 from ai_res.llm import LLMLimits
 from ai_res.llm.transport import TransportResult
 from ai_res.llm.types import FinishReason, Usage
+from ai_res.modules.context.manifest import ContextManifest
+from ai_res.modules.context.repository import ContextRepository
+from ai_res.modules.context.types import ContextItemKind, ContextRef, ResolvedRef
 from ai_res.modules.events import delivery
+from ai_res.modules.events.aggregate_events import EventSpec
 from ai_res.modules.events.contract import EventContract
 from ai_res.modules.events.dispatcher import Dispatcher, DispatcherConfig
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION, EventRef
 from ai_res.modules.events.outbox_repository import OutboxRepository, OutboxRow
 from ai_res.modules.events.temporal_start import assigned_start_request
 from ai_res.modules.iam.platform_credentials import (
@@ -71,26 +89,60 @@ from ai_res.modules.iam.platform_credentials import (
     PlatformCredentialIssuer,
     PlatformCredentialLimits,
     PlatformCredentialVerifier,
+    WorkerPlatformAction,
+    WorkerPlatformCredentialIssuer,
+    WorkerPlatformRequest,
 )
 from ai_res.modules.iam.sessions import RevokeReason
 from ai_res.modules.operations.execution_authority import OperationAssignments
 from ai_res.modules.operations.reconciliation import ExecutionState
-from ai_res.modules.tasks.repository import NewEpic, TaskRepository
-from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter
-from ai_res.orchestration.contracts import CANCEL_DESTINATION, MANAGER_INTAKE_WORKFLOW, PLAN_EXECUTION_WORKFLOW, START_DESTINATION, workflow_id_for
+from ai_res.modules.operations.repository import OperationRepository
+from ai_res.modules.readiness.repository import NewCheck
+from ai_res.modules.requirements.version_metadata import RequirementVersionMetadataReader
+from ai_res.modules.tasks.repository import NewEpic, NewTask, TaskRepository
+from ai_res.modules.worker_coordination.admission import CoordinationBudget, CoordinationLimits
+from ai_res.modules.worker_runs.repository import NewWorkerRun, WorkerRunRepository
+from ai_res.orchestration.activities import WorkerActivities
+from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter, AssignedPlanDispatchWaker
+from ai_res.orchestration.contracts import (
+    CANCEL_DESTINATION,
+    EXECUTION_ASSIGNMENT_REF,
+    MANAGER_INTAKE_WORKFLOW,
+    PLAN_DISPATCH_WAKE_SIGNAL,
+    PLAN_EXECUTION_WORKFLOW,
+    PLAN_WORKFLOW_CONTRACT_VERSION,
+    START_DESTINATION,
+    WORKER_TASK_QUEUE,
+    PlanDispatchWake,
+    workflow_id_for,
+)
 from ai_res.orchestration.manager_workflows import BoundWorkflowCall, ManagerIntakeWorkflow, PlanExecutionWorkflow
-from ai_res.orchestration.platform_port import PlatformPermanentError
+from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformTransientError
+from ai_res.orchestration.worker_execution import WorkerDispatch, WorkerExecutionReceipt
 from ai_res.orchestration.workflows import ACTIVITY_TIMEOUT
-from ai_res.platform.config import load_settings
+from ai_res.platform.clock import utc_now
+from ai_res.platform.config import Settings, load_settings
+from ai_res.platform.ports import Effect, PolicyDecision, PolicyRequest
+from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.platform.telemetry import build_tracer_provider
 from ai_res.runtime.assigned_manager import compose_assigned_manager
 from ai_res.runtime.manager_activities import assigned_manager_worker
 from ai_res.runtime.manager_reasoning import ManagerReasoning, ManagerReasoningInput
 from ai_res.runtime.platform_control_client import ManagerHttpPlatform, PlatformControlClient
+from ai_res.runtime.worker_checkpoint_client import HttpWorkerCheckpointPort
+from ai_res.runtime.worker_checkpointer import WorkerCheckpoint, WorkerCheckpointSaver
+from ai_res.runtime.worker_platform_client import HttpWorkerRunPlatform, WorkerPlatformTransport
+from ai_res.worker_contracts import ValidationPoint, WorkerContracts
+from ai_res.worker_contracts.output import OutputContractRef
 from tests.integration.test_candidate_control_tls import certificates
 from tests.unit.test_llm_gateway import Rig, profile
+from tests.unit.test_worker_contracts import envelope
 
-from .conftest import Pg, _compose_postgres_image
+from .conftest import Pg, _compose_postgres_image, seed_worker_definition_version
+from .test_repositories import evaluation, new_operation, seed_dispatch_evidence
+from .test_repositories import spec as event_spec
+from .test_worker_notice_submission import _coordination_proposal
+from .test_worker_result_service import _OUTPUT, SCHEMA, valid_result
 from .test_write_api import CONTRACTS, World, key, send
 
 pytestmark = [pytest.mark.postgres, pytest.mark.temporal]
@@ -103,6 +155,436 @@ def candidate_history(storage: Pg, run_id: UUID) -> list[HistoryEvent]:
             SELECT data FROM history_node WHERE tree_id=%s AND data_encoding='Proto3' ORDER BY node_id
         """, (run_id.bytes,)).fetchall()
     return [event for data, in batches for event in History.FromString(data).events]
+
+
+async def exercise_worker_transport(
+    w: World, epic: UUID, manager: Client, worker: Client, delivery_backend: AssignedDeliveryBackend,
+    *, control: PlatformControlClient, directory: Path, platform_host: str, ca: Path, cert: Path, server_key: Path,
+    recovery_probes: dict | None = None, wake_dispatcher: Client | None = None,
+) -> None:
+    """Run the production Plan workflow against a ready or subsequently revoked assignment."""
+    factory, org = w.services.factory, w.iam.org_a
+    plan = new_operation(org, w.p1)
+    parent_id = uuid4()
+    requirement_id, requirement_version_id = uuid4(), uuid4()
+    with w.iam.pg.connect() as connection, connection.transaction():
+        definition = seed_worker_definition_version(connection, acceptance_schema={"type": "object"})
+        definition_id, = connection.execute(
+            "SELECT worker_definition_id FROM agents.worker_definition_versions WHERE id=%s", (definition,),
+        ).fetchone()
+        connection.execute("""
+            INSERT INTO requirements.requirements(id,organization_id,project_id,display_number,last_version_number)
+            VALUES (%s,%s,%s,%s,1)
+        """, (requirement_id, org, w.p1, 314159 if recovery_probes is None else 314160))
+        connection.execute("""
+            INSERT INTO requirements.requirement_versions(id,organization_id,project_id,requirement_id,version_number,
+                requirement_type,statement,author_type)
+            VALUES (%s,%s,%s,%s,1,'FR','Synthetic native Worker evidence.','USER')
+        """, (requirement_version_id, org, w.p1, requirement_id))
+    async with UnitOfWork(factory) as uow:
+        await uow.with_tenant(org, w.p1)
+        operation, _ = await OperationRepository(uow.session).create(plan, EventSpec(
+            "operation.accepted", 1, "SYSTEM", plan.correlation_id, (DOMAIN_DESTINATION, START_DESTINATION),
+            refs=(EventRef(EXECUTION_ASSIGNMENT_REF, parent_id),), dispatch_namespace=manager.namespace,
+            data={"operationType": "PLAN_EXECUTION"},
+        ))
+        parent = await OperationAssignments(uow.session).register(
+            operation.id, namespace=manager.namespace, assignment_id=parent_id, actions=frozenset({
+                PlatformAction.ACKNOWLEDGE_START, PlatformAction.CONFIRM_CANCELLATION, PlatformAction.READ_WORKER_DISPATCH,
+            }),
+            contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
+        )
+    row, = w.rows("""
+        SELECT id,event_id,destination,aggregate_type,aggregate_id,aggregate_sequence,event_type,schema_version,
+               envelope,attempt_count,replay_count,dispatch_namespace
+        FROM audit.outbox_events WHERE destination=%s AND aggregate_id=%s
+    """, START_DESTINATION, operation.id)
+    outbox = OutboxRow(*row)
+    assert outbox.schema_version == 1
+    await delivery_backend.publish(outbox)
+    major, workflow_run = w.rows("""
+        SELECT workflow_contract_version,workflow_run_id FROM platform.operation_execution_assignments WHERE id=%s
+    """, parent_id)[0]
+    assert major == parent.contract_version and workflow_run is not None
+    async with UnitOfWork(factory) as uow:
+        await uow.with_tenant(org, w.p1)
+        ops = OperationRepository(uow.session)
+        accepted = await ops.get(operation.id)
+        assert accepted is not None
+        await ops.transition(accepted, "QUEUED", event_spec("operation.queued"), workflow_id=workflow_id_for(operation.id))
+        queued = await ops.get(operation.id)
+        assert queued is not None
+        await ops.transition(queued, "RUNNING", event_spec("operation.started"), started_at=utc_now())
+        task = await TaskRepository(uow.session).create_task(
+            NewTask(org, w.p1, operation.id, epic, "ANALYSIS", "Native Worker receipt fixture", "READY", "MANAGER"),
+        )
+        item = await RequirementVersionMetadataReader(uow.session).resolve(requirement_version_id, org, w.p1)
+        context = await ContextRepository(uow.session).save(ContextManifest(org, w.p1, (
+            ResolvedRef(ContextRef(ContextItemKind.REQUIREMENT_VERSION, requirement_version_id), item.object_id,
+                        item.version_number, item.content_digest),
+        )), w.u["analyst"], package_id=None, expected_version=None)
+        runs = WorkerRunRepository(uow.session)
+        run, _ = await runs.create(
+            NewWorkerRun(org, w.p1, operation.id, task.id, definition, context.version_id, "1.1", "1.1"), event_spec("worker_run.created"),
+        )
+        await runs.transition(run, "PREPARING", event_spec("worker_run.preparation_started"))
+        preparing = await runs.get(run.id)
+        assert preparing is not None
+        await runs.transition(preparing, "WAITING_FOR_GATE", event_spec("worker_run.gate_evaluation_requested"))
+        waiting = await runs.get(run.id)
+        assert waiting is not None
+
+    class FixturePolicy:
+        async def decide(self, request: PolicyRequest) -> PolicyDecision:
+            assert request.action == "worker_run.issue_grant" and request.resource_id == str(run.id)
+            assert request.attributes["scope"]["resources"] == list(worker_context_resources(context))
+            return PolicyDecision(effect=Effect.ALLOW, reason_code="fixture", policy_version="p1")
+
+    scope = WorkerGrantScope.model_validate({
+        "resources": worker_context_resources(context),
+        "actions": [WorkerPlatformAction.READ_INPUT, WorkerPlatformAction.STORE_NOTICE, WorkerPlatformAction.STORE_RESULT,
+                    *(action for action in WorkerPlatformAction if action.value.startswith("worker_run.checkpoint_"))],
+        "tools": [], "modelProfileId": str(uuid4()),
+        "classification": "INTERNAL", "egressPolicy": "fixture", "budgetProfileVersion": "b1",
+    })
+    grant_intent = await authorize_worker_grant(
+        FixturePolicy(), waiting, scope, expires_at=utc_now() + timedelta(minutes=2), timeout_seconds=1,
+    )
+    async with UnitOfWork(factory) as uow:
+        await uow.with_tenant(org, w.p1)
+        grant = await record_worker_grant(uow.session, grant_intent, correlation_id=uuid4())
+        assessment = replace(
+            evaluation(run.id), worker_definition_version_id=definition, context_package_version_id=run.context_package_version_id,
+            output_contract_version="1.1", task_version=task.row_version, grant_snapshot_ref=grant.snapshot_ref(),
+        )
+        gate = await seed_dispatch_evidence(
+            uow.session, assessment, [NewCheck("TASK_ACTIVE", "PASS", "INFO")], expires_at=grant.expires_at,
+            output_hash=_OUTPUT.fingerprint(OutputContractRef(definition, "1.1", "test.output", "1")),
+        )
+        lease_id, expires_at = (await uow.session.execute(text("""
+            SELECT id,expires_at FROM execution.readiness_dispatch_leases WHERE evaluation_id=:id
+        """), {"id": gate})).one()
+        runs = WorkerRunRepository(uow.session)
+        await runs.transition(waiting, "WAITING_FOR_GATE", event_spec("worker_run.gate_evaluation_completed"), latest_readiness_evaluation_id=gate)
+        lease = DispatchLease(lease_id, run.id, gate, expires_at)
+        dispatch = await prepare_worker_dispatch(uow.session, operation_assignment_id=parent_id, operation_id=operation.id, lease=lease, grant_id=grant.id)
+
+    class PreparedPlanPlatform(ManagerHttpPlatform):
+        async def prepare_plan_tasks(self, reference):
+            # The fixture has already prepared the approved work.
+            return await self.acknowledge_manager_start(reference)
+
+    manager_poller = assigned_manager_worker(manager, PreparedPlanPlatform(control, None), None, build_id="ai-res-manager-probe-1")
+    if recovery_probes is not None:
+        checks = 0
+        denied = asyncio.Event()
+
+        def revoke_before_schedule() -> asyncio.Event | None:
+            nonlocal checks
+            checks += 1
+            if checks != 2:
+                return None
+            with w.iam.pg.connect() as connection:
+                connection.execute("UPDATE execution.worker_run_grants SET revoked_at=clock_timestamp() WHERE id=%s", (dispatch.run_grant_id,))
+            return denied
+
+        recovery_probes[str(dispatch.assignment_id)] = revoke_before_schedule
+        try:
+            async with manager_poller, asyncio.timeout(45):
+                await denied.wait()
+                assert wake_dispatcher is not None
+                waker = AssignedPlanDispatchWaker(wake_dispatcher, deadline=timedelta(seconds=2))
+                assert await _deliver_page(factory, waker, org, w.p1, None, 2) is None
+                assert w.rows("""
+                    SELECT invalidate,delivered_at IS NOT NULL FROM platform.plan_dispatch_wakes WHERE dispatch_id=%s
+                """, dispatch.assignment_id) == [(True, True)]
+                while True:
+                    history = candidate_history(w.iam.pg, workflow_run)
+                    scheduled = [e.activity_task_scheduled_event_attributes.activity_type.name for e in history
+                                 if e.HasField("activity_task_scheduled_event_attributes")]
+                    assert "execute_worker_run" not in scheduled
+                    if scheduled.count("read_plan_worker_dispatch") >= 2:
+                        break
+                    await asyncio.sleep(0.1)
+                assert checks == 2
+                assert w.count("platform.worker_activity_receipts", "assignment_id=%s", dispatch.assignment_id) == 0
+                await Replayer(workflows=[PlanExecutionWorkflow]).replay_workflow(WorkflowHistory(workflow_id_for(operation.id), history))
+        finally:
+            recovery_probes.pop(str(dispatch.assignment_id))
+        return
+
+    for _ in range(2):
+        assert await delivery_backend.wake_plan_dispatch(
+            organization_id=org, project_id=w.p1, dispatch_id=dispatch.assignment_id, invalidate=False,
+        )
+    wake_id, = w.rows("SELECT id FROM platform.plan_dispatch_wakes WHERE dispatch_id=%s", dispatch.assignment_id)[0]
+    with pytest.raises(RPCError) as denied_wake:
+        await AssignedPlanDispatchWaker(manager, deadline=timedelta(seconds=2)).signal(
+            operation.id, workflow_run, PlanDispatchWake(str(wake_id)),
+        )
+    assert denied_wake.value.status is RPCStatusCode.PERMISSION_DENIED
+
+    evidence = {"objectType": "RequirementVersion", "objectId": str(requirement_id), "versionId": str(requirement_version_id),
+                "checksum": item.content_digest}
+    admitted_input = envelope() | {
+        "workerRunId": str(run.id), "organizationId": str(org), "projectId": str(w.p1), "taskId": str(task.id), "epicId": str(epic),
+        "workerDefinitionId": str(definition_id), "correlationId": str(plan.correlation_id),
+        "contextPackageVersionId": str(context.version_id), "contextChecksum": context.content_hash, "inputRefs": [evidence],
+        "expectedOutputSchema": {"schemaId": "test.output", "schemaVersion": "1"},
+        "planVersionId": str(assessment.plan_version_id) if assessment.plan_version_id else None,
+    }
+    finding = {"findingId": "F-1", "classification": "FACT", "statement": "Synthetic native evidence", "evidenceRefs": [evidence]}
+    result_payload = valid_result(run, findings=[finding])
+    notice_id = uuid4()
+    notice_payload = {"contractVersion": "1.1", "workerRunId": str(run.id), "noticeId": str(notice_id),
+                      "noticeType": "MISSING_INFORMATION", "severity": "LOW", "message": "Synthetic native notice",
+                      "createdAt": utc_now().isoformat(), "evidenceRefs": [evidence]}
+    coordination_notice_id = uuid4()
+    coordination_notice = notice_payload | {
+        "noticeId": str(coordination_notice_id), "noticeType": "CONSULTATION_REQUEST",
+        "coordinationRequest": _coordination_proposal(admitted_input),
+    }
+    ttl = timedelta(seconds=20)
+    limits = PlatformCredentialLimits(ttl, timedelta(0), 4096, 2048)
+    worker_key = Ed25519PrivateKey.generate()
+    issuer = WorkerPlatformCredentialIssuer(worker_key, limits)
+    worker_role = "ai_res_worker_platform_api"
+    worker_factory = create_session_factory(w.iam.engine(worker_role))
+    policy = WorkerInputPolicy(factory, policy_version="p1")
+    authority = WorkerInputAuthority(worker_factory, PlatformCredentialVerifier([], limits, worker_keys=[worker_key.public_key()]),
+                                     policy, policy_timeout_seconds=1)
+    public = directory / "worker-platform-public-keys"
+    public.write_bytes(b"WORKER_RUNTIME " + base64.b64encode(worker_key.public_key().public_bytes_raw()) + b"\n")
+    idempotency_ring = directory / "worker-platform-keyring"
+    idempotency_ring.write_bytes(b"test " + base64.b64encode(os.urandom(32)) + b"\n")
+    idempotency_ring.chmod(0o600)
+    host_ip = socket.gethostbyname(platform_host)
+    common = {"db_host": "postgres", "db_sslmode": "verify-full", "db_sslrootcert_file": w.iam.pg.sslrootcert, "environment": "test"}
+    worker_settings = Settings.model_validate(common | {
+        "db_user": worker_role, "db_password_file": COMPOSE_SECRETS / "worker_platform_api_db_password",
+        "platform_listener_bind_host": host_ip, "platform_tls_certificate_file": cert, "platform_tls_key_file": server_key,
+        "service_public_keys_file": public, "service_token_max_ttl_seconds": int(ttl.total_seconds()),
+        "platform_request_max_bytes": 4096, "platform_credential_max_bytes": 2048, "platform_listener_max_connections": 16,
+        "worker_contract_schema_file": SCHEMA, "idempotency_keyring_file": idempotency_ring,
+    })
+    storage_settings = Settings.model_validate(common | {"db_user": "ai_res_checkpointer", "db_password_file": COMPOSE_SECRETS / "checkpointer_db_password"})
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=str(ca))
+
+    input_request = WorkerPlatformRequest(WorkerPlatformAction.READ_INPUT, run.id, json.dumps({
+        "assignmentId": str(dispatch.assignment_id), "operationId": str(operation.id),
+        "readinessEvaluationId": str(gate), "runGrantId": str(grant.id),
+    }).encode())
+
+    class FixtureExecutor:
+        first_digest: bytes | None = None
+        checkpoint_id: str | None = None
+
+        async def submit_result(self, digest: bytes, *, first: bool) -> UUID:
+            async def check_trace(response: httpx.Response) -> None:
+                assert re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}", response.headers["traceparent"])
+
+            async with httpx.AsyncClient(
+                base_url=checkpoint_origin, verify=tls, trust_env=False, event_hooks={"response": [check_trace]},
+            ) as client:
+                platform = HttpWorkerRunPlatform(WorkerPlatformTransport(
+                    client, issuer, dispatch, task_token_digest=digest, ttl=ttl, timeout_seconds=3, max_response_bytes=16_384,
+                ))
+                key = f"result:{run.id}"
+                assert await platform.record_notice(dispatch, notice_payload, idempotency_key=f"notice:{notice_id}") == notice_id
+                assert await platform.record_notice(dispatch, coordination_notice, idempotency_key="native-consultation") == coordination_notice_id
+                if not first:
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await platform.record_notice(dispatch, notice_payload | {"noticeId": str(uuid4())}, idempotency_key="late-notice")
+                    assert self.first_digest is not None
+                    stale = HttpWorkerRunPlatform(WorkerPlatformTransport(
+                        client, issuer, dispatch, task_token_digest=self.first_digest, ttl=ttl, timeout_seconds=3, max_response_bytes=16_384,
+                    ))
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await stale.record_notice(dispatch, coordination_notice, idempotency_key="native-consultation")
+                if first:
+                    forged = evidence | {"versionId": str(uuid4())}
+                    invalid = valid_result(run, findings=[finding | {"evidenceRefs": [forged]}])
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await platform.record_result(dispatch, invalid, idempotency_key=key)
+                    bare_credential = issuer.issue_bound(input_request, assignment_id=dispatch.assignment_id, ttl=ttl, task_token_digest=digest)
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await platform.record_result(dispatch, result_payload | {"summary": bare_credential}, idempotency_key=key)
+                    assert w.count("agents.worker_results", "worker_run_id=%s", run.id) == 0
+                assert w.count("agents.worker_notices", "worker_run_id=%s", run.id) == 2
+                assert w.count("agents.worker_coordination_requests", "source_worker_run_id=%s", run.id) == 1
+                assert w.count("audit.outbox_events", "envelope #>> '{data,sourceWorkerRunId}'=%s", str(run.id)) == 1
+                return await platform.record_result(dispatch, result_payload, idempotency_key=key)
+
+        async def checkpoint_roundtrip(self, digest: bytes, result_id: UUID, *, first: bool) -> None:
+            async with httpx.AsyncClient(base_url=checkpoint_origin, verify=tls, trust_env=False) as client:
+                port = HttpWorkerCheckpointPort(WorkerPlatformTransport(
+                    client, issuer, dispatch, task_token_digest=digest, ttl=ttl, timeout_seconds=3, max_response_bytes=16_384,
+                ))
+                if first:
+                    self.first_digest = digest
+                    invalid = empty_checkpoint()
+                    invalid["channel_values"] = {"result_id": "not an admitted result reference"}
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await port.put(WorkerCheckpoint(invalid, {"source": "loop", "step": 0}, None), {})
+
+                    class GraphState(TypedDict, total=False):
+                        result_id: str
+
+                    graph = StateGraph(GraphState)
+                    graph.add_node("produce_result", lambda _: {"result_id": str(result_id)})
+                    graph.add_edge(START, "produce_result")
+                    graph.add_edge("produce_result", END)
+                    saver = WorkerCheckpointSaver(run.id, port, page_limit=2, write_wait_seconds=5)
+                    config = {"configurable": {"thread_id": str(run.id)}}
+                    assert await graph.compile(checkpointer=saver).ainvoke({}, config) == {"result_id": str(result_id)}
+                    last = await port.get(None)
+                    assert last is not None
+                    self.checkpoint_id = last.state["id"]
+                else:
+                    assert self.first_digest is not None
+                    stale = HttpWorkerCheckpointPort(WorkerPlatformTransport(
+                        client, issuer, dispatch, task_token_digest=self.first_digest, ttl=ttl, timeout_seconds=3, max_response_bytes=16_384,
+                    ))
+                    with pytest.raises(PlatformPermanentError, match="rejected"):
+                        await stale.get(self.checkpoint_id)
+                restored = await port.get(self.checkpoint_id)
+                assert restored is not None and restored.state["channel_values"] == {"result_id": str(result_id)}
+                page = [row async for row in port.list(None, 2)]
+                assert page[0].state["id"] == self.checkpoint_id and page[1].pending_writes[0][1:] == ("result_id", str(result_id))
+
+        async def execute(self, request: WorkerDispatch) -> WorkerExecutionReceipt:
+            assert request == dispatch
+            attempt = activity.info().attempt
+            digest = hashlib.sha256(activity.info().task_token).digest()
+            assert attempt in {1, 2}
+            assert w.count("platform.worker_activity_receipts", "assignment_id=%s AND attempt=%s", dispatch.assignment_id, attempt) == 1
+            heartbeat = await worker.workflow_service.record_activity_task_heartbeat(RecordActivityTaskHeartbeatRequest(
+                namespace=worker.namespace, identity="ai-res-worker-runtime", task_token=activity.info().task_token,
+            ), timeout=timedelta(seconds=2))
+            assert not heartbeat.cancel_requested
+            ar2 = issuer.issue(
+                input_request, assignment_id=dispatch.assignment_id, ttl=ttl, task_token_digest=hashlib.sha256(activity.info().task_token).digest(),
+            )
+            if attempt == 1:
+                with w.iam.pg.connect() as connection:
+                    connection.execute("UPDATE requirements.requirements SET status='ARCHIVED',row_version=row_version+1 WHERE id=%s", (requirement_id,))
+                with pytest.raises(ProblemError) as archived:
+                    await authority.authorize(run.id, ar2, input_request.body, method="POST", path=input_request.path.encode(), query=b"")
+                assert archived.value.code is ErrorCode.RESOURCE_NOT_FOUND
+                with w.iam.pg.connect() as connection:
+                    connection.execute("UPDATE requirements.requirements SET status='ACTIVE',row_version=row_version+1 WHERE id=%s", (requirement_id,))
+                ar2 = issuer.issue(
+                    input_request, assignment_id=dispatch.assignment_id, ttl=ttl,
+                    task_token_digest=hashlib.sha256(activity.info().task_token).digest(),
+                )
+            authorized = await authority.authorize(run.id, ar2, input_request.body, method="POST", path=input_request.path.encode(), query=b"")
+            assert authorized.dispatch == dispatch
+            assert (authorized.organization_id, authorized.project_id) == (org, w.p1)
+            if attempt == 1:
+                assert isinstance(authorized, AuthorizedWorkerFirstInput) and authorized.lease == lease
+                async with UnitOfWork(worker_factory) as uow:
+                    assert await authority.lock_first(uow.session, authorized) == authorized
+                async with UnitOfWork(factory) as uow:
+                    await uow.with_tenant(org, w.p1)
+                    runs = WorkerRunRepository(uow.session)
+                    current = await runs.get(run.id)
+                    assert current is not None
+                    await uow.session.execute(text("""
+                        SELECT set_config('app.revalidated_worker_dispatch_lease', :lease, true),
+                               set_config('app.worker_start_assignment', :assignment, true),
+                               set_config('app.worker_start_token_digest', :digest, true)
+                    """), {"lease": str(authorized.lease.id), "assignment": str(authorized.proof.assignment_id),
+                           "digest": authorized.proof.token_digest.hex()})
+                    await record_worker_result_input_scope(
+                        uow.session, dispatch, WorkerContracts.from_file(SCHEMA), admitted_input, persist_worker_envelope=True,
+                    )
+                    await runs.confirm_first_execution(
+                        current, gate, replace(event_spec("worker_run.started"), from_status="WAITING_FOR_GATE", to_status="RUNNING", data={
+                            "startedWithReadinessEvaluationId": str(gate), "workflowId": workflow_id_for(operation.id),
+                            "workflowRunId": str(workflow_run), "workerDefinitionVersionId": str(definition),
+                        }),
+                        workflow_id=workflow_id_for(operation.id), workflow_run_id=workflow_run,
+                    )
+                saved_result = await self.submit_result(digest, first=True)
+                await self.checkpoint_roundtrip(digest, saved_result, first=True)
+                raise PlatformTransientError("Synthetic loss of Activity completion after result commit")
+            assert isinstance(authorized, AuthorizedWorkerResume) and authorized.existing_result_id is not None
+            admitted = await authority.read_authorized_worker_envelope(authorized, contracts=WorkerContracts.from_file(SCHEMA))
+            _, expected_envelope = WorkerContracts.from_file(SCHEMA).check_snapshot(
+                "envelope", admitted_input, ValidationPoint.PRE_EXECUTION,
+            )
+            assert admitted.envelope == expected_envelope and admitted.existing_result_id == authorized.existing_result_id
+            assert await self.submit_result(digest, first=False) == authorized.existing_result_id
+            await self.checkpoint_roundtrip(digest, authorized.existing_result_id, first=False)
+            async with UnitOfWork(factory) as uow:
+                await uow.with_tenant(org, w.p1)
+                await uow.session.execute(text("""
+                    UPDATE execution.worker_run_grants SET revoked_at=clock_timestamp() WHERE id=:grant
+                """), {"grant": grant.id})
+            with pytest.raises(RPCError) as revoked:
+                await worker.workflow_service.record_activity_task_heartbeat(RecordActivityTaskHeartbeatRequest(
+                    namespace=worker.namespace, identity="ai-res-worker-runtime", task_token=activity.info().task_token,
+                ), timeout=timedelta(seconds=2))
+            assert revoked.value.status is RPCStatusCode.PERMISSION_DENIED
+            with pytest.raises(ProblemError) as replay_denied:
+                await authority.read_authorized_worker_envelope(authorized, contracts=WorkerContracts.from_file(SCHEMA))
+            assert replay_denied.value.code is ErrorCode.RESOURCE_NOT_FOUND
+            async with UnitOfWork(factory) as uow:
+                await uow.with_tenant(org, w.p1)
+                ops = OperationRepository(uow.session)
+                active = await ops.get(operation.id)
+                assert active is not None
+                await ops.transition(active, "SUCCEEDED", event_spec("operation.succeeded"))
+            return WorkerExecutionReceipt(run.id, authorized.existing_result_id)
+
+    worker_poller = Worker(worker, task_queue=WORKER_TASK_QUEUE, activities=[WorkerActivities(FixtureExecutor()).execute_worker_run],
+                           build_id="ai-res-worker-g03-v1", disable_eager_activity_execution=True)
+    with socket.socket() as api_socket:
+        api_socket.bind((host_ip, 0))
+        port = api_socket.getsockname()[1]
+        checkpoint_origin = f"https://{platform_host}:{port}"
+        checkpoint_server = uvicorn.Server(create_worker_checkpoint_listener(
+            worker_settings, storage_settings, policy, checkpoint_max_bytes=4096, checkpoint_max_page=4, port=port, output_contracts=_OUTPUT,
+            enable_notice_submission=True,
+            coordination_limits=CoordinationLimits(
+                2, 2, timedelta(minutes=1), CoordinationBudget(timedelta(seconds=10), 100, Decimal("1.00"), "USD"),
+            ),
+        ))
+        serving = asyncio.create_task(checkpoint_server.serve(sockets=[api_socket]))
+        try:
+            async with asyncio.timeout(5):
+                while not checkpoint_server.started:
+                    await asyncio.sleep(0.01)
+            async with manager_poller, worker_poller, asyncio.timeout(25):
+                while not any(event.HasField("workflow_execution_completed_event_attributes")
+                              for event in candidate_history(w.iam.pg, workflow_run)):
+                    await asyncio.sleep(0.1)
+            history = candidate_history(w.iam.pg, workflow_run)
+            assert [
+                event.workflow_execution_signaled_event_attributes.signal_name for event in history
+                if event.HasField("workflow_execution_signaled_event_attributes")
+            ] == [PLAN_DISPATCH_WAKE_SIGNAL]
+            await Replayer(workflows=[PlanExecutionWorkflow]).replay_workflow(WorkflowHistory(workflow_id_for(operation.id), history))
+        finally:
+            checkpoint_server.should_exit = True
+            await asyncio.wait_for(serving, timeout=5)
+    assert w.rows("""
+        SELECT attempt FROM platform.worker_activity_receipts WHERE assignment_id=%s ORDER BY attempt
+    """, dispatch.assignment_id) == [(1,), (2,)]
+    assert w.count("agents.worker_results", "worker_run_id=%s", run.id) == 1
+    assert w.count("agents.worker_run_events", "worker_run_id=%s AND event_type='worker_run.started'", run.id) == 1
+    assert w.rows("""
+        SELECT w.status,w.result_ref->>'id'=r.id::text
+        FROM agents.worker_runs w JOIN agents.worker_results r ON r.worker_run_id=w.id WHERE w.id=%s
+    """, run.id) == [("RESULT_SUBMITTED", True)]
+    assert w.count("audit.outbox_events", "aggregate_id=%s AND event_type='worker_run.result_submitted'", run.id) == 1
+    assert len(w.rows("""
+        SELECT DISTINCT details->>'checkpointAction' FROM audit.audit_events
+        WHERE object_id=%s AND action='WORKER_CHECKPOINT_COMMAND' AND result='SUCCEEDED'
+    """, run.id)) == 4
+
+
 COMPOSE_CANDIDATE = os.environ.get("G02_NATIVE_COMPOSE_CANDIDATE") == "1"
 COMPOSE_NETWORK = COMPOSE_CANDIDATE and os.environ.get("G02_NATIVE_COMPOSE_NETWORK") == "1"
 COMPOSE_SECRETS = Path("/run/secrets")
@@ -126,6 +608,8 @@ class ComposePg(Pg):
         }
         if COMPOSE_NETWORK:
             self.passwords["ai_res_outbox_dispatcher"] = (COMPOSE_SECRETS / "outbox_db_password").read_text()
+            self.passwords["ai_res_worker_platform_api"] = (COMPOSE_SECRETS / "worker_platform_api_db_password").read_text()
+            self.passwords["ai_res_checkpointer"] = (COMPOSE_SECRETS / "checkpointer_db_password").read_text()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -407,9 +891,19 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
     authorization_unavailable = False
     reject_plan_materialization = False
     workflow_task_checks: list[tuple[str, str]] = []
+    recovery_probes = {}
 
     @app.middleware("http")
     async def simulate_auth_control_outage(request, call_next):
+        if recovery_probes and request.url.path == "/internal/auth-control/v1/authorize-worker-schedule":
+            probe = recovery_probes.get((await request.json()).get("assignmentId"))
+            if probe is not None:
+                denied = probe()
+                response = await call_next(request)
+                if denied is not None:
+                    assert response.status_code == 403
+                    denied.set()
+                return response
         if authorization_unavailable and request.url.path == "/internal/auth-control/v1/authorize-bound-status":
             return Response(status_code=503)
         if reject_plan_materialization and request.url.path.endswith("/plan-tasks"):
@@ -762,7 +1256,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                         ).fetchall()
                     assert rows == [(str(run_id), WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED)]
             if networked:
-                async def start_approved_plan(expected_version: int, title: str):
+                async def start_approved_plan(expected_version: int, title: str, *, workflow_major: int = 1):
                     item = str(uuid4())
                     async with await w.client("analyst") as analyst:
                         draft = await send(analyst, "post", f"/epics/{epic}/plans", {
@@ -775,21 +1269,59 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                                               {"decision": "APPROVE", "contentHash": draft.json()["contentHash"], "approvedItemIds": [item]},
                                               {**key(), "If-Match": draft.headers["ETag"]})
                         assert approval.status_code == 201
-                    async with UnitOfWork(w.services.factory) as uow:
-                        await uow.with_tenant(org, w.p1)
-                        plan = await prepare_plan_execution(uow.session, org, w.p1, version, UUID(approval.json()["decisionId"]), uuid4(),
-                                                            dispatch_namespace=reconciler.namespace)
+                    decision = UUID(approval.json()["decisionId"])
+                    approval_file = tmp_path / "plan-approval.json"
+                    approval_file.write_text(PlanApprovalSchedule(
+                        scopes=(ReconciliationScope(organization_id=org, project_id=w.p1),),
+                        interval_seconds=0.1, page_timeout_seconds=4, page_size=1, workflow_contract_version=workflow_major,
+                    ).model_dump_json())
+                    approval_app = create_app(
+                        w.settings.model_copy(update={"plan_approval_config_file": approval_file}),
+                        identity=w.services, plan_dispatch_namespace=reconciler.namespace,
+                    )
+                    async with approval_app.router.lifespan_context(approval_app), asyncio.timeout(8):
+                        while not (prepared := w.rows("SELECT operation_id FROM work.plan_executions WHERE decision_id=%s", decision)):
+                            await asyncio.sleep(0.05)
+                    (plan,), = prepared
                     plan_event, = w.rows("""
                         SELECT id,event_id,destination,aggregate_type,aggregate_id,aggregate_sequence,event_type,schema_version,
-                               envelope,attempt_count,replay_count
+                               envelope,attempt_count,replay_count,dispatch_namespace
                         FROM audit.outbox_events WHERE destination=%s AND aggregate_id=%s
                     """, START_DESTINATION, plan)
-                    plan_input, plan_type = assigned_start_request(OutboxRow(*plan_event))
-                    assert await prepare(plan_input, plan_type)
-                    plan_run = (await starter.start(plan_input, plan_type)).run_id
-                    assert await bind_verified_initial_run(w.services.factory, plan_input, operation_type=plan_type,
-                                                           namespace=publisher.namespace, run_id=plan_run)
-                    return plan, plan_input, plan_run
+                    plan_row = OutboxRow(*plan_event)
+                    locator, plan_type = assigned_start_request(plan_row)
+                    if workflow_major == PLAN_WORKFLOW_CONTRACT_VERSION:
+                        assert await prepare(replace(locator, contract_version=workflow_major), plan_type)
+                        with pytest.raises(RPCError) as wrong_major:
+                            await starter.start(locator, plan_type)
+                        assert wrong_major.value.status is RPCStatusCode.PERMISSION_DENIED
+                        accepted_runs: list[UUID] = []
+                        start = AssignedOperationStarter.start
+
+                        async def lose_plan_reply(instance, request, operation_type):
+                            outcome = await start(instance, request, operation_type)
+                            accepted_runs.append(outcome.run_id)
+                            if len(accepted_runs) == 1:
+                                raise TimeoutError("fixture lost the accepted Plan Start reply")
+                            return outcome
+
+                        binding = "SELECT workflow_run_id FROM platform.operation_execution_assignments WHERE operation_id=%s"
+                        with monkeypatch.context() as patch:
+                            patch.setattr(AssignedOperationStarter, "start", lose_plan_reply)
+                            with pytest.raises(delivery.TransientDeliveryError):
+                                await backend_delivery.publish(plan_row)
+                            assert w.rows(binding, plan) == [(None,)]
+                            await backend_delivery.publish(plan_row)
+                            await backend_delivery.publish(plan_row)
+                        assert len(accepted_runs) == 2 and accepted_runs[0] == accepted_runs[1]
+                        plan_run, = w.rows(binding, plan)[0]
+                        assert plan_run == accepted_runs[0]
+                    else:
+                        assert await prepare(locator, plan_type)
+                        plan_run = (await starter.start(locator, plan_type)).run_id
+                        assert await bind_verified_initial_run(w.services.factory, locator, operation_type=plan_type,
+                                                               namespace=publisher.namespace, run_id=plan_run)
+                    return plan, replace(locator, contract_version=workflow_major), plan_run
 
                 plan, plan_input, plan_run = await start_approved_plan(0, "Native Plan fixture")
                 assignment = UUID(plan_input.assignment_id)
@@ -898,7 +1430,9 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                               cancel_operation, CANCEL_DESTINATION) == [("PUBLISHED", 2)]
 
                 reject_plan_materialization = False
-                cancel_plan, cancel_plan_input, cancel_plan_run = await start_approved_plan(1, "Native Plan cancellation fixture")
+                cancel_plan, cancel_plan_input, cancel_plan_run = await start_approved_plan(
+                    1, "Native Plan cancellation fixture", workflow_major=PLAN_WORKFLOW_CONTRACT_VERSION,
+                )
                 async with assigned_manager_worker(runtime, ManagerHttpPlatform(control, model_context), ManagerReasoning(gateway),
                                                    build_id="ai-res-manager-probe-1"):
                     async with asyncio.timeout(15):
@@ -929,6 +1463,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                     assert (status, attempts, generation, namespace) == ("QUARANTINED", 1, 0, reconciler.namespace)
                     cancel_bound = BoundExecutionObservationRequest(
                         UUID(cancel_plan_input.assignment_id), cancel_plan, PLAN_EXECUTION_WORKFLOW, cancel_plan_run, reconciler.namespace,
+                        cancel_plan_input.contract_version,
                     )
                     assert (await reconciliation.observe(cancel_bound)).state is ExecutionState.RUNNING
                     cli_settings = {
@@ -1054,6 +1589,14 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                 await assert_assigned_delivery_processes(
                     w, epic, storage, client_dir, f"{frontend_host}:{native_port}", platform_host, ca, cert, server_key,
                 )
+            assert w.count("agents.worker_runs") == 0
+            if networked and not any((lose_start_response, replay_exhausted_start, manager_timeout, paginate_history)):
+                worker = await client(client_dir, native_port, "worker", host=frontend_host, lazy=False, rpc_identity="ai-res-worker-runtime")
+                await exercise_worker_transport(w, epic, runtime, worker, backend_delivery, control=control, directory=tmp_path,
+                                                platform_host=platform_host, ca=ca, cert=cert, server_key=server_key)
+                await exercise_worker_transport(w, epic, runtime, worker, backend_delivery, control=control, directory=tmp_path,
+                                                platform_host=platform_host, ca=ca, cert=cert, server_key=server_key,
+                                                recovery_probes=recovery_probes, wake_dispatcher=publisher)
         finally:
             if process is not None:
                 process.terminate()
@@ -1069,7 +1612,6 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
     assert w.rows("SELECT goal FROM work.manager_proposal_versions") == [("Native fixture draft",)]
     assert len(gateway.transport.calls) == 1
     assert w.count("platform.task_issuance_receipts", "operation_id=%s", oid) >= 2
-    assert w.count("agents.worker_runs") == 0
     if candidate:
         with storage.connect("temporal", dbname="temporal_db") as history_db:
             assert history_db.execute("SELECT count(*) FROM history_node").fetchone()[0] > 0

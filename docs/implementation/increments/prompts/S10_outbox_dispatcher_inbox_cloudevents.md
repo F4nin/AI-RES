@@ -20,10 +20,10 @@
 
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
-- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` — §4, §8, §9 Outbox, Inbox, доставка и порядок, §10, §12, §13, §15, §17
+- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` — §4, §8, §9 Outbox, Inbox, доставка и порядок, §10, §12, §13, §15, §17
 - `docs/architecture/AI_RES_Domain_Events_AsyncAPI_v1.6.yaml` — envelope, сообщения
 - `docs/architecture/AI_RES_PostgreSQL_Physical_Model_and_Transactions_v1.2.md` — §8, §9
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §13 Domain event contract
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §13 Domain event contract
 - `docs/architecture/AI_RES_Resilience_and_Recovery_Requirements_v1.0.md` — §1
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (canonical версии и статусы); BASELINED ≠ реализовано, WORKING ≠ утверждено.

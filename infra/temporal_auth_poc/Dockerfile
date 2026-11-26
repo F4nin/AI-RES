@@ -1,5 +1,5 @@
 # ADR-129 native authorization probe. The executable enforces loopback, mTLS and disposable SQLite storage.
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS builder
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2
 
@@ -23,7 +23,7 @@ ENV GOFLAGS="-mod=readonly -modfile=/src/security.mod"
 RUN go mod download && go mod verify && sha256sum -c /tmp/expected-locks.sha256
 
 COPY assigned_completion.go assigned_completion_test.go assigned_failure.go assigned_failure_test.go assigned_poll.go assigned_start.go assigned_start_test.go \
-     main.go main_test.go probe_main.go receipts.go reconciliation_describe.go /src/cmd/aires-auth-poc/
+     assigned_worker.go main.go main_test.go probe_main.go receipts.go reconciliation_describe.go /src/cmd/aires-auth-poc/
 COPY Dockerfile .dockerignore security-locks.patch /tmp/build-inputs/
 
 RUN --network=none \

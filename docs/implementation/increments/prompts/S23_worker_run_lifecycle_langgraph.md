@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Inc. 7 (LangGraph), Add. v1.1 Inc. 14, Add. v1.15 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: PENDING_DEPS.** Исполнять только после перевода всех зависимостей в DONE.
+> **СТАТУС ПРОМПТА: IN_PROGRESS, технический срез.** Подключение защищённого runtime ожидает интеграции S22. [Отчёт](../S23_worker_run_lifecycle_langgraph_REPORT.md).
 
 ## 1. Роль и полномочия
 
@@ -20,10 +20,10 @@ WorkerRun state machine, Temporal schedule/start, LangGraph thread per WorkerRun
 
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json` — WorkerRun states
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — Дополнение v1.2
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json` — WorkerRun states
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.8.md` — Дополнения v1.2 и v1.8
 - `docs/architecture/AI_RES_Process_Design_and_Algorithms_v1.9.md` — §8, §9
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §8, §9, §10 LangGraph contracts
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §8, §9, §10 LangGraph contracts
 - `docs/architecture/AI_RES_Agent_Architecture_Concept_v4.6.md` — Workers (9 специализаций)
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — Add. v1.15; Add. v1.2
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
@@ -33,7 +33,7 @@ WorkerRun state machine, Temporal schedule/start, LangGraph thread per WorkerRun
 
 - **Этапы-зависимости (должны быть DONE):** S22 (Readiness Gate), S15 (LLMGatewayPort и Model Registry (провайдер-нейтрально))
 - **Решения владельца:**
-- Нет блокирующих решений владельца.
+- NCP-23 и NCP-25 утверждены. Реальный профиль и egress требуют отдельного допуска по OD-21.
 
 Порядок старта:
 1. Прочитай `CLAUDE.md`, все `.claude/rules/*.md` (включая `ecc-precedence.md`), `docs/implementation/IMPLEMENTATION_CHARTER.md` и `docs/implementation/CONTEXT_HANDOFF.md`; инструменты контекста — `docs/implementation/tooling/README.md` (Context7 через `docs-lookup`, Serena для навигации по коду).

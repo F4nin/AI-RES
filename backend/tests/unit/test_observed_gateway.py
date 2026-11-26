@@ -71,6 +71,12 @@ class Authority:
             self.blocked = True
             raise ModelProfileNotApproved(possibly_billed=True)
 
+    async def claim_dispatch(self, call):
+        self.calls.append("claim")
+
+    async def abort_before_dispatch(self, call):
+        self.calls.append("abort")
+
 
 def gateway(p, adapter, admission):
     ledger = InMemoryBudgetLedger()
@@ -99,6 +105,72 @@ async def test_default_or_denied_authority_never_dispatches():
             with pytest.raises(error):
                 await gw.chat(request(p))
     assert sent == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_exact_profile_retired_after_observed_admission_never_dispatches(stream):
+    p = profile()
+    registry = ModelRegistry([p])
+    sent = []
+
+    class RetiringAuthority(Authority):
+        async def begin(self, selected, req):
+            nonlocal registry
+            admitted = await super().begin(selected, req)
+            registry = ModelRegistry([profile(status=ProfileStatus.RETIRED)])
+            return admitted
+
+    authority = RetiringAuthority()
+    ledger = InMemoryBudgetLedger()
+    ledger.establish("test-run", Budget(max_total_tokens=10_000))
+    async with BifrostTransport(virtual_key="synthetic-vk", allow_observed=True,
+                               http_transport=httpx.MockTransport(lambda r: sent.append(r))) as adapter:
+        gw = GovernedLLMGateway(registry=lambda: registry, transport=adapter, ledger=ledger, admission=authority)
+        call = request(p, require_exact_profile=True, stream=stream)
+        with pytest.raises(ModelProfileNotApproved):
+            if stream:
+                await anext(gw.stream_chat(call))
+            else:
+                await gw.chat(call)
+    assert sent == [] and ledger.usage("test-run") == (0, 0)
+    assert authority.calls == ["begin", "abort"] and not authority.blocked
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_repeated_cancellation_during_exact_claim_finishes_prepared_cleanup_without_charging(stream):
+    p = profile()
+    claiming = asyncio.Event()
+    closing = asyncio.Event()
+    finish_closure = asyncio.Event()
+    sent = []
+
+    class WaitingAuthority(Authority):
+        async def claim_dispatch(self, call):
+            claiming.set()
+            await asyncio.Event().wait()
+
+        async def abort_before_dispatch(self, call):
+            closing.set()
+            await finish_closure.wait()
+            await super().abort_before_dispatch(call)
+
+    authority = WaitingAuthority()
+    async with BifrostTransport(virtual_key="synthetic-vk", allow_observed=True,
+                               http_transport=httpx.MockTransport(lambda r: sent.append(r))) as adapter:
+        gw, ledger = gateway(p, adapter, authority)
+        call = request(p, require_exact_profile=True, stream=stream)
+        task = asyncio.create_task(anext(gw.stream_chat(call)) if stream else gw.chat(call))
+        await asyncio.wait_for(claiming.wait(), timeout=1)
+        task.cancel()
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        finish_closure.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert sent == [] and ledger.usage("test-run") == (0, 0)
+    assert ledger._accounts["test-run"].held_tokens == 0 and authority.calls == ["begin", "abort"]
 
 
 async def test_complete_keeps_actual_observation_and_finalizes_before_return():

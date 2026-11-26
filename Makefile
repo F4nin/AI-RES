@@ -85,7 +85,8 @@ reset:
 # The migration job (Blueprint §10): the only place `alembic upgrade head` runs. Needs a running Postgres (`make up`); never called from API startup.
 .PHONY: migrate test-integration
 migrate:
-	$(COMPOSE) run --rm --no-deps migrate
+	$(COMPOSE) run --rm --no-deps postgres-provision
+	$(COMPOSE) run --rm --no-deps --build migrate
 
 # PostgreSQL 16 integration suites (Testcontainers; needs Docker).
 test-integration:

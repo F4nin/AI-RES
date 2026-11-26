@@ -14,10 +14,10 @@ from ai_res.modules.operations.execution_authority import assigned_input_digest
 from ai_res.modules.operations.reconciliation import ExecutionObservation, ExecutionState
 from ai_res.orchestration.contracts import (
     ASSIGNED_WORKFLOW_TYPES,
-    MANAGER_INTAKE_WORKFLOW,
+    CONTRACT_VERSION,
     MANAGER_TASK_QUEUE,
-    PLAN_EXECUTION_WORKFLOW,
     AssignedWorkflowInput,
+    supports_assigned_workflow_major,
     workflow_id_for,
 )
 
@@ -38,6 +38,7 @@ class BoundExecutionObservationRequest:
     workflow_type: str
     workflow_run_id: UUID
     namespace: str
+    workflow_contract_version: int = CONTRACT_VERSION
 
 
 class TemporalExecutionObserver:
@@ -50,7 +51,7 @@ class TemporalExecutionObserver:
 
     async def observe(self, request: BoundExecutionObservationRequest) -> ExecutionObservation:
         workflow_id = workflow_id_for(request.operation_id)
-        if request.namespace != self._client.namespace or request.workflow_type not in {MANAGER_INTAKE_WORKFLOW, PLAN_EXECUTION_WORKFLOW}:
+        if request.namespace != self._client.namespace or not supports_assigned_workflow_major(request.workflow_type, request.workflow_contract_version):
             return ExecutionObservation(request.assignment_id, ExecutionState.SCOPE_MISMATCH)
         execution = WorkflowExecution(workflow_id=workflow_id, run_id=str(request.workflow_run_id))
         try:
@@ -75,7 +76,7 @@ class TemporalExecutionObserver:
     ) -> UUID | None:
         """Identify a lost Start acknowledgement by the exact first history event."""
         workflow_type = ASSIGNED_WORKFLOW_TYPES.get(operation_type)
-        if workflow_type is None or namespace != self._client.namespace:
+        if workflow_type is None or namespace != self._client.namespace or not supports_assigned_workflow_major(workflow_type, request.contract_version):
             return None
         workflow_id = workflow_id_for(UUID(request.operation.operation_id))
         try:

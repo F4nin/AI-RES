@@ -48,6 +48,8 @@ class BoundStartSchedule(BaseModel):
     certificate_file: Path
     private_key_file: Path = Field(repr=False)
     include_post_ack: bool = False
+    plan_dispatch_wake: bool = False
+    worker_review_findings: bool = False
 
     @model_validator(mode="after")
     def _check_schedule(self) -> "BoundStartSchedule":
@@ -56,6 +58,10 @@ class BoundStartSchedule(BaseModel):
         if (not self.admitted_operation_types or len(set(self.admitted_operation_types)) != len(self.admitted_operation_types)
                 or not set(self.admitted_operation_types) <= set(ASSIGNED_WORKFLOW_TYPES)):
             raise ValueError("reconciliation operation types must be a unique non-empty admitted set")
+        if self.plan_dispatch_wake and ("PLAN_EXECUTION" not in self.admitted_operation_types or self.page_size >= 2**31 - 1):
+            raise ValueError("Plan dispatch wake requires explicitly admitted Plan execution and a bounded page")
+        if self.worker_review_findings and "PLAN_EXECUTION" not in self.admitted_operation_types:
+            raise ValueError("Worker review findings require explicitly admitted Plan execution")
         if self.page_timeout_seconds <= self.page_size * self.rpc_timeout_seconds:
             raise ValueError("reconciliation page budget must exceed the sum of its RPC deadlines")
         return self
@@ -68,13 +74,13 @@ def load_bound_start_schedule(settings: Settings) -> BoundStartSchedule:
         raw = settings.reconciliation_config_file.read_bytes()
         # Reject ambiguous trusted configuration before Pydantic's JSON parser
         # (which otherwise accepts the last occurrence of a duplicate key).
-        json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+        json.loads(raw, object_pairs_hook=reject_duplicate_keys)
         return BoundStartSchedule.model_validate_json(raw)
     except (OSError, ValueError, ValidationError):
         raise ConfigError("invalid reconciliation configuration file") from None
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:

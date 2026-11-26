@@ -14,6 +14,8 @@ import yaml
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
+from ai_res.modules.events import delivery
+from ai_res.modules.events.contract import EventContract
 from ai_res.modules.events.envelope import (
     OPERATION_EVENT_TYPES,
     WORKER_RUN_EVENT_TYPES,
@@ -24,11 +26,9 @@ from ai_res.modules.events.envelope import (
 from ai_res.platform.clock import utc_now
 
 ROOT = Path(__file__).resolve().parents[3] / "contracts"
-ASYNCAPI = ROOT / "asyncapi" / "AI_RES_Domain_Events_AsyncAPI_v1.6.yaml"
+ASYNCAPI = ROOT / "asyncapi" / "AI_RES_Domain_Events_AsyncAPI_v1.7.yaml"
 STATE_MACHINE = ROOT / "json-schema" / "common" / "AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json"
 TYPE = re.compile(r"^com\.aires\.((?:operation|worker_run)\.[a-z_]+)\.v1$")
-# Normative conflict recorded in KNOWN_GAPS G-56: State Machine v1.2 lists this event type, AsyncAPI v1.6 has no canonical message for it.
-LISTED_BUT_NOT_MODELLED = {"worker_run.created"}
 
 
 @pytest.fixture(scope="module")
@@ -68,17 +68,22 @@ def aggregate_of(short: str) -> str:
     return "OPERATION" if short.startswith("operation.") else "WORKER_RUN"
 
 
-def test_registries_equal_state_machine_v1_2_and_asyncapi_gap_is_exactly_the_recorded_one(canonical: dict[str, str]):
+def test_event_catalog_matches_state_machine_v1_2(canonical: dict[str, str]):
     sm = json.loads(STATE_MACHINE.read_text())
     assert set(sm["operationEventTypes"]) == OPERATION_EVENT_TYPES and set(sm["workerRunEventTypes"]) == WORKER_RUN_EVENT_TYPES
     registry = OPERATION_EVENT_TYPES | WORKER_RUN_EVENT_TYPES
-    assert set(canonical) <= registry, "AsyncAPI models an event type that the registry does not know"
-    assert registry - set(canonical) == LISTED_BUT_NOT_MODELLED, "the AsyncAPI/State Machine gap changed: update G-56 and this test deliberately"
+    assert set(canonical) == registry
+
+
+def test_readiness_asyncapi_preserves_every_legacy_component(asyncapi: dict[str, Any]):
+    legacy = yaml.safe_load((ROOT / "asyncapi" / "AI_RES_Domain_Events_AsyncAPI_v1.6.yaml").read_text())
+    for key, definitions in legacy["components"].items():
+        assert all(asyncapi["components"][key][name] == before for name, before in definitions.items())
 
 
 @pytest.mark.parametrize("full", [False, True], ids=["minimal", "all-optionals"])
 def test_every_canonical_event_type_builds_a_valid_cloudevent(asyncapi: dict[str, Any], canonical: dict[str, str], full: bool):
-    assert len(canonical) == 14 + 22  # all canonical Operation and WorkerRun messages are exercised, none skipped silently
+    assert len(canonical) == 14 + 23
     for short, pointer in sorted(canonical.items()):
         built = envelope(short, aggregate_of(short), full=full)
         errors = sorted(validator(asyncapi, pointer).iter_errors(built), key=str)
@@ -103,6 +108,62 @@ def test_worker_run_events_carry_the_owning_operation_and_derived_subject():
     built = envelope("worker_run.started", "WORKER_RUN", full=False)
     assert built["source"] == "urn:aires:worker-runs" and built["subject"] == f"worker-runs/{built['data']['aggregateId']}"
     assert built["data"]["aggregateType"] == "WORKER_RUN" and built["data"]["operationId"] != built["data"]["aggregateId"]
+
+
+def test_only_the_result_submitted_detail_accepts_a_sha256_content_checksum(asyncapi):
+    contract = EventContract(asyncapi)
+    submitted = envelope("worker_run.result_submitted", "WORKER_RUN", full=False)
+    details = {"resultRef": str(uuid4()), "outputContractVersion": "1.1", "contentChecksum": "a" * 64}
+    submitted["data"]["details"] = details
+    contract.check(submitted)
+
+    started = envelope("worker_run.started", "WORKER_RUN", full=False)
+    started["data"]["details"] = details
+    with pytest.raises(delivery.PermanentDeliveryError) as wrong_event:
+        contract.check(started)
+    assert wrong_event.value.code == delivery.FORBIDDEN_CONTENT
+
+    for replacement in ({"contentChecksum": "arbitrary content"}, {"nested": {"contentChecksum": "a" * 64}}, {"payload": "content"}):
+        submitted["data"]["details"] = details | replacement
+        with pytest.raises(delivery.PermanentDeliveryError) as unsafe:
+            contract.check(submitted)
+        assert unsafe.value.code == delivery.FORBIDDEN_CONTENT
+
+
+def test_coordination_requested_uses_referenced_message_and_metadata_only(asyncapi):
+    contract = EventContract(asyncapi)
+    event_id = str(uuid4())
+    good = {
+        "specversion": "1.0", "id": event_id, "source": "urn:aires:worker-coordination-requests",
+        "type": "aires.worker.coordination.requested.v1", "subject": f"worker-coordination-requests/{event_id}",
+        "time": utc_now().isoformat(), "datacontenttype": "application/json",
+        "dataschema": "urn:aires:schemas:aires.worker.coordination.requested.v1", "correlationid": str(uuid4()),
+        "data": {
+            **{key: str(uuid4()) for key in ("projectId", "epicId", "taskId", "coordinationRequestId", "sourceWorkerRunId")},
+            "requestType": "CONSULTATION", "targetCapability": "SYSTEM_ANALYSIS", "aggregateVersion": 1,
+        },
+    }
+    contract.check(good)
+    with pytest.raises(delivery.PermanentDeliveryError) as wrong_major:
+        contract.check(good | {"type": "aires.worker.coordination.requested.v2"})
+    assert wrong_major.value.code == delivery.UNKNOWN_MAJOR_VERSION
+    for key in ("purpose", "rationale", "inputRefs", "idempotencyKey"):
+        with pytest.raises(delivery.PermanentDeliveryError) as unsafe:
+            contract.check(good | {"data": good["data"] | {key: "Extra proposal content"}})
+        assert unsafe.value.code == delivery.SCHEMA_REJECTED
+    with pytest.raises(delivery.PermanentDeliveryError) as extra_attribute:
+        contract.check(good | {"proposalText": "Extra proposal content"})
+    assert extra_attribute.value.code == delivery.SCHEMA_REJECTED
+    traceparent = f"00-{'1' * 32}-{'2' * 16}-01"
+    contract.check(good | {"traceparent": traceparent})
+    for changed in (
+        good | {"traceparent": f"00-{'0' * 32}-{'2' * 16}-01"},
+        good | {"data": good["data"] | {"targetCapability": "Unstructured content"}},
+        good | {"data": good["data"] | {"aggregateVersion": 2}},
+    ):
+        with pytest.raises(delivery.PermanentDeliveryError) as invalid_metadata:
+            contract.check(changed)
+        assert invalid_metadata.value.code == delivery.SCHEMA_REJECTED
 
 
 @pytest.mark.parametrize("aggregate_type, short, version, actor", [

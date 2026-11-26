@@ -4,6 +4,7 @@ CANCELLED is written only by reconciliation, a terminal fact is never overwritte
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.errors import IntegrityConstraintViolation
 
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.operations.cancellation import request_cancellation
@@ -84,6 +85,10 @@ async def test_active_worker_run_keeps_the_operation_cancel_requested_until_it_i
         run = new_run(c, ORG, PRJ, UUID(ref.operation_id), task)
     await cancel(env, ref)
     assert (await env.platform().confirm_cancellation(ref)).status == "CANCEL_REQUESTED"  # branch still active: no false CANCELLED
+    with env.pg.connect() as c:
+        with pytest.raises(IntegrityConstraintViolation, match="cannot create a WorkerRun during cancellation"):
+            new_run(c, ORG, PRJ, UUID(ref.operation_id), task)
+        assert c.execute("SELECT count(*) FROM agents.worker_runs WHERE operation_id=%s", [ref.operation_id]).fetchone() == (1,)
     with env.pg.connect() as c:
         c.execute("UPDATE agents.worker_runs SET status='CANCELLED', finished_at=now(), row_version=row_version+1 WHERE id=%s", [run])
     assert (await env.platform().confirm_cancellation(ref)).status == "CANCELLED"

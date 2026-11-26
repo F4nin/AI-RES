@@ -21,7 +21,7 @@ Manager и Worker Runtime процессы (task queues `ai-res-manager`, `ai-re
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
 - `docs/architecture/AI_RES_Infrastructure_Deployment_Operations_v1.7.md` — §3, §4
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §9 Temporal contracts
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §9 Temporal contracts
 - `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — §2, §4, §5
 - `docs/architecture/AI_RES_Process_Design_and_Algorithms_v1.9.md` — §2, §13
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §4 Increment 7; Add. v1.13 п.2, 14

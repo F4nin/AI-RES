@@ -1,5 +1,74 @@
 # DECISIONS_PENDING — только решения владельца проекта / security owner
 
+## G03 · NCP-30 · рассмотрение WorkerResult в Manager Runtime
+
+**Решено владельцем · вариант A · 2026-11-26.** Утверждены два отдельных
+подписанных действия точного Plan v2 для чтения WorkerResult/записанной QA
+и записи Manager acceptance/rework/escalation, а также соответствующее
+обновление canonical contract, DOC-068, Registry и manifest. Scope и
+отрицательные случаи — [NCP-30](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-30--назначенное-рассмотрение-результата-worker-в-manager-runtime).
+Новые Runtime действия реализуются в G03; human approval, модельный допуск,
+данные/egress и бюджет этим решением не выдаются. Приёмка ещё не выполнена.
+
+## G03 · NCP-27, NCP-28 и NCP-29
+
+**Решено владельцем · рекомендованные варианты · 2026-11-25.**
+Для первичного допуска утверждена отдельная подписанная команда Manager
+Plan v2. Для rework утверждён производный `PRIMARY` с серверной сверкой
+lineage и собственными Gate, grant и бюджетом. Для координации утверждён
+отдельный сигнал в точный активный Plan v2 с ID сохранённого события.
+Статус реализации и приёмки ведётся в [паспорте G03](groups/G03_WORK.md).
+
+## G03 · Решения по штатному Worker execution
+
+**Решено владельцем · 2026-11-25.** Владелец утвердил рекомендации по
+NCP-23 (private read готового dispatch), NCP-24 (отдельные private
+read/decision по точной заявке) и NCP-25 (единое событие подтверждённого
+первого старта для нового защищённого входа). Реализация опирается на
+DOC-001 §3.1 и §3.6. Manager оценивает готовность и принимает
+содержательное решение. Backend проверяет Policy, полномочия, актуальный
+Gate и точное назначение. Worker выполняет назначение в пределах grant,
+а независимый QA остаётся отдельным Run.
+
+Ранее записанные `STARTING` требуют отдельного правила reconciliation.
+Включение реального профиля требует отдельного допуска точной managed-версии
+через MFA и подтверждения состава данных и egress по OD-21.
+[Утверждённые NCP](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-25--единственное-событие-подтверждённого-старта-workerrun).
+
+## G03 · NCP-26 · восстановление Plan v2
+
+**Решено владельцем · 2026-11-25.** Для пробуждения защищённого Plan v2
+и повторного чтения после отзыва допуска разрешён один
+строго привязанный сигнал доверенного Backend. Он оставляет в силе
+обязательные проверки перед планированием и запуском Worker.
+[NCP-26](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-26--пробуждение-и-повторное-чтение-dispatch-в-plan-v2).
+
+## G03 · NCP-22 · полномочия защищённого Worker dispatch
+
+**Решено владельцем · вариант A · 2026-11-24.** Выделить Backend-роль
+Worker Platform API и использовать точную Worker Activity в защищённом
+`PlanExecutionWorkflow`. Границы решения зафиксированы в
+[NCP-22](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-22--полномочия-защищённого-worker-dispatch-и-platform-api).
+Включение producer требует реализации и приёмки по ADR-129.
+
+## G03 · Worker Runtime и контракт результата
+
+**Решено владельцем, 2026-11-24.** Утверждён точный scope DOC-088 для
+входа, Notice, Result и checkpoints собственного назначенного WorkerRun с
+актуальными Gate и grant. Утверждён BASELINED DOC-007 v1.1 с серверной
+привязкой точной схемы результата по WorkerDefinition и Gate. См. NCP-21 и
+решение по NCP-04.
+
+## OD-22 · политика семантической готовности G03
+
+**Решено владельцем, 2026-11-24.** Оценка Manager обязательна для всех
+классов MVP. Оценка привязана к версии политики и точным Task/Plan/Context
+refs с evidence. Детерминированный отказ сохраняет силу при любой оценке
+Manager. Правило закреплено в DOC-055 v1.7 §дополнение.
+События и nullable-поля истории отдельно утверждены в
+[NCP-20](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-20--события-и-представление-ошибок-readinessevaluation).
+[Паспорт G03](groups/G03_WORK.md).
+
 ## G02 — техническое закрытие и включение MANAGER_INTAKE
 
 **ACCEPTED владельцем, 2026-11-24.** Технический объём S17/S20/S21
@@ -441,3 +510,19 @@ ECC: `verification-loop` применён как явно прочитанный
 PLAN_EXECUTION того же Epic. Отсутствие совпадения или несколько совпадений
 возвращают 409. Redline Task.operationId и rework отдельных этапов в это
 решение не входят. [Отчёт S21](increments/S21_plan_task_orchestration_REPORT.md)
+
+
+## G03 · NCP-31 · восстановление Result receipt · 2026-11-27
+
+**ACCEPTED владельцем: вариант A**, scope [NCP-31](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-31--восстановление-ссылки-result-после-потери-temporal-receipt).
+Только узкая новая private action для exact assigned tuple; без payload/платного
+повтора/нового signal. NCP-30A уже утверждён и повторного решения не требует.
+Основание запроса — AGENTS§9: текущий canonical требует известный result ID.
+
+
+## G03 · NCP-32 · readiness input / coordination event · 2026-11-27
+
+Ожидает owner-решения [NCP-32](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-32--назначенный-вход-readiness-и-разрешение-coordination-event), вариант A.
+Конкретные два private action scope и negative cases подготовлены. Основание —
+AGENTS§9 и отсутствие связей в текущих DOC-089v1.1/DOC-090v1.0; NCP-29 даёт только eventId.
+NCP-30A/31A уже приняты и повторного решения не требуют.

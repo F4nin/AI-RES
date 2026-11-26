@@ -14,8 +14,9 @@ from ai_res.orchestration.client import temporal_runtime
 from ai_res.orchestration.manager_workflows import BoundWorkflowCall
 from ai_res.orchestration.platform_port import PlatformPermanentError
 from ai_res.platform.config import ConfigError, Settings
-from ai_res.runtime.manager_activities import assigned_manager_worker
+from ai_res.runtime.manager_activities import ManagerReviewInputBuilder, assigned_manager_worker
 from ai_res.runtime.manager_reasoning import ManagerReasoning, ManagerReasoningInput
+from ai_res.runtime.manager_worker_review_reasoning import ManagerWorkerReviewReasoning
 from ai_res.runtime.platform_control_client import ManagerHttpPlatform, PlatformControlClient
 
 # Must match the exact poll/command authorization in the native frontend.
@@ -29,6 +30,7 @@ type ManagerInputBuilder = Callable[[BoundWorkflowCall, str], Awaitable[ManagerR
 async def compose_assigned_manager(
     settings: Settings, *, temporal_tls: TLSConfig, platform_ca_file: Path, signing_key: Ed25519PrivateKey, credential_ttl: timedelta,
     build_input: ManagerInputBuilder, gateway: LLMGatewayPort,
+    build_review_input: ManagerReviewInputBuilder | None = None, review_max_bytes: int | None = None,
 ) -> AsyncIterator[Worker]:
     """Own the private transport for a Worker configured by a trusted host.
 
@@ -37,6 +39,10 @@ async def compose_assigned_manager(
     """
     if not callable(build_input) or gateway is None or isinstance(gateway, UnconfiguredLLMGateway):
         raise ConfigError("assigned Manager requires trusted intake and model authority")
+    if (build_review_input is not None or review_max_bytes is not None) and (
+        not callable(build_review_input) or type(review_max_bytes) is not int or review_max_bytes <= 0
+    ):
+        raise ConfigError("assigned Manager review requires trusted input and explicit byte limits")
     if settings.db_host is not None or settings.db_user is not None or settings.db_password_file is not None:
         raise ConfigError("assigned Manager cannot have database credentials")
     address = settings.temporal_address
@@ -58,6 +64,10 @@ async def compose_assigned_manager(
         temporal = await Client.connect(address, namespace=settings.temporal_namespace, tls=temporal_tls,
                                         identity=_IDENTITY, runtime=temporal_runtime(settings))
         platform = ManagerHttpPlatform(control, current_message_input, epic_context=True)
-        yield assigned_manager_worker(temporal, platform, ManagerReasoning(gateway), build_id=_BUILD_ID)
+        yield assigned_manager_worker(
+            temporal, platform, ManagerReasoning(gateway), build_id=_BUILD_ID,
+            review_reasoning=ManagerWorkerReviewReasoning(gateway) if build_review_input is not None else None,
+            build_review_input=build_review_input, review_max_bytes=review_max_bytes,
+        )
     finally:
         await control.aclose()

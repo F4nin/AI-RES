@@ -54,6 +54,15 @@ _tracer = trace.get_tracer("ai_res.rules")
 _counter = metrics.get_meter("ai_res.rules").create_counter("ai_res.rules.operations", description="Rules operations by fixed outcome")
 
 
+def sealed_context_facts(context: ContextPackageSnapshot) -> FactSnapshot:
+    kinds = {item.ref.kind.value for item in context.manifest.items}
+    facts = FactSnapshot(uuid5(_FACT_NS, str(context.version_id)), context.version_number, context.version_id,
+        (("context_item_count", len(context.manifest.items)), ("context_has_source", "SOURCE_VERSION" in kinds),
+         ("context_has_artifact", "ARTIFACT_VERSION" in kinds), ("context_has_requirement", "REQUIREMENT_VERSION" in kinds)), context.content_hash)
+    FACT_SCHEMA.validate(facts)
+    return facts
+
+
 def _not_found() -> ProblemError:
     return ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
 
@@ -332,7 +341,7 @@ class RulesApplicationService:
                         result = RuleException(new_id(), target.version_id, target.content_hash, payload["effectHash"], UUID(payload["permissionRef"]), scope,
                             at, require_utc(datetime.fromisoformat(payload["validTo"])), actor.user_id, at, payload["reasonCode"],
                             tuple(UUID(x) for x in payload["riskRefs"]), tuple(UUID(x) for x in payload["compensationRefs"]))
-                        evaluated = evaluate_rules(await registry.snapshots(), self._facts(context), scope, at, (result,))
+                        evaluated = evaluate_rules(await registry.snapshots(), sealed_context_facts(context), scope, at, (result,))
                         if not any(item.exception_id == result.id for item in evaluated.waived):
                             raise ProblemError(ErrorCode.ACCESS_DENIED, "No active higher-level rule permits this exact exception.")
                         await repo.save_exception(result)
@@ -352,15 +361,6 @@ class RulesApplicationService:
             await self._failure_audit(actor, project, "exception", exc)
             raise
 
-    @staticmethod
-    def _facts(context: ContextPackageSnapshot) -> FactSnapshot:
-        kinds = {item.ref.kind.value for item in context.manifest.items}
-        facts = FactSnapshot(uuid5(_FACT_NS, str(context.version_id)), context.version_number, context.version_id,
-            (("context_item_count", len(context.manifest.items)), ("context_has_source", "SOURCE_VERSION" in kinds),
-             ("context_has_artifact", "ARTIFACT_VERSION" in kinds), ("context_has_requirement", "REQUIREMENT_VERSION" in kinds)), context.content_hash)
-        FACT_SCHEMA.validate(facts)
-        return facts
-
     def _evaluation_record(self, row: Mapping[str, Any]) -> RuleEvaluationRecord:
         inputs = row["input_snapshot"]
         if inputs.get("engineVersion") != ENGINE_VERSION or inputs.get("schemaVersion") != "1.0":
@@ -371,7 +371,7 @@ class RulesApplicationService:
                        previous_evaluation_id: UUID | None = None) -> RuleEvaluationRecord:
         self._human(actor)
         context = await self._context.retrieve(actor, project, context_version_id)
-        facts = self._facts(context)
+        facts = sealed_context_facts(context)
         scope = EvaluationScope(actor.organization_id, project, "CONTEXT_PACKAGE_VERSION", context_version_id, "CONTEXT_ASSESSMENT")
         try:
             with _tracer.start_as_current_span("rules.evaluate", record_exception=False, set_status_on_exception=False):

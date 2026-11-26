@@ -1,5 +1,6 @@
 """Exact-version approval and idempotent Task materialization in PostgreSQL."""
 import asyncio
+import json
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock
@@ -12,18 +13,21 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ai_res.api.app import create_app
 from ai_res.application import plan_execution
-from ai_res.application.plan_execution import create_approved_task, prepare_approved_plan_page, prepare_plan_execution
+from ai_res.application.plan_execution import create_approved_task, prepare_approved_plan_event, prepare_approved_plan_page, prepare_plan_execution
 from ai_res.application.reconcile_operations import TerminalWorkflowEvidence, apply_reconciled_failure, reconcile_bound_start_page
 from ai_res.db.session import UnitOfWork, create_session_factory
 from ai_res.modules.events.aggregate_events import EventSpec
 from ai_res.modules.events.envelope import DOMAIN_DESTINATION
-from ai_res.modules.operations.execution_authority import OperationAssignments
+from ai_res.modules.events.outbox_repository import OutboxRow
+from ai_res.modules.events.temporal_start import assigned_start_request
+from ai_res.modules.iam.platform_credentials import PlatformAction
+from ai_res.modules.operations.execution_authority import OperationAssignments, assigned_input_digest
 from ai_res.modules.operations.orchestration_service import OperationOrchestrationService
 from ai_res.modules.operations.reconciliation import ExecutionObservation, ExecutionState
 from ai_res.modules.operations.repository import OperationRepository
 from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot, PlanVersionRepository
 from ai_res.modules.tasks.repository import NewEpic, TaskRepository
-from ai_res.orchestration.contracts import OperationRef, workflow_id_for
+from ai_res.orchestration.contracts import CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION, OperationRef, workflow_id_for
 from ai_res.platform.clock import utc_now
 from ai_res.platform.config import ConfigError
 from ai_res.platform.ports import Effect, PolicyDecision, Principal, ServiceIdentity, ServiceName
@@ -37,7 +41,7 @@ pytestmark = pytest.mark.postgres
 
 
 @pytest.mark.parametrize(("scenario", "expected"), [
-    ("empty_failed", "FAILED"), ("partial_failed", "RUNNING"), ("empty_completed", "RUNNING"),
+    ("empty_failed", "FAILED"), ("v2_empty_failed", "RUNNING"), ("partial_failed", "RUNNING"), ("empty_completed", "RUNNING"),
     ("all_materialized", "RUNNING"), ("revoked", "RUNNING"), ("foreign", "RUNNING"), ("version_changed", "CANCEL_REQUESTED"),
     ("cancel_empty", "CANCELLED"), ("cancel_partial", "CANCEL_REQUESTED"), ("cancel_then_failed", "FAILED"),
     ("unrequested_cancel", "RUNNING"), ("audit_unavailable", "RUNNING"), ("requeued", "QUEUED"), ("concurrent", "FAILED"),
@@ -58,6 +62,7 @@ async def test_reconcile_plan_after_ack_requires_exact_local_effects(world, engi
         PlanItemSpec(id=second, title="Second", task_type="ANALYSIS", predecessors=(first,)),
     ), entries=(first,))
     run, correlation = uuid4(), uuid4()
+    major = PLAN_WORKFLOW_CONTRACT_VERSION if scenario == "v2_empty_failed" else CONTRACT_VERSION
     factory = create_session_factory(engine_for("ai_res_api"))
     async with UnitOfWork(factory) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
@@ -66,7 +71,10 @@ async def test_reconcile_plan_after_ack_requires_exact_local_effects(world, engi
         version, digest = await repo.propose(ORG_A, PRJ_A, epic, snapshot)
         decision = await repo.decide(ORG_A, PRJ_A, version, digest, actor, policy, decision="APPROVE",
                                      approved=frozenset({first, second}), comment=None)
-        operation = await prepare_plan_execution(uow.session, ORG_A, PRJ_A, version, decision, correlation, dispatch_namespace="fixture")
+        operation = await prepare_plan_execution(
+            uow.session, ORG_A, PRJ_A, version, decision, correlation,
+            dispatch_namespace="fixture", workflow_contract_version=major,
+        )
         assignment = (await uow.session.execute(text(
             "SELECT id FROM platform.operation_execution_assignments WHERE operation_id=:id",
         ), {"id": operation})).scalar_one()
@@ -109,6 +117,7 @@ async def test_reconcile_plan_after_ack_requires_exact_local_effects(world, engi
     class Observer:
         async def observe(self, request):
             assert (request.operation_id, request.assignment_id, request.workflow_run_id, request.namespace) == (operation, assignment, run, "fixture")
+            assert request.workflow_contract_version == major
             if scenario in {"partial_failed", "all_materialized", "revoked", "version_changed"}:
                 async with UnitOfWork(factory) as uow:
                     await uow.with_tenant(ORG_A, PRJ_A)
@@ -168,6 +177,10 @@ async def test_reconcile_plan_after_ack_requires_exact_local_effects(world, engi
         assert connection.execute("""
             SELECT count(*) FROM audit.audit_events WHERE action='OPERATION_POST_ACK_RECONCILED' AND object_id=%s
         """, [operation]).fetchone() == (int(corrected),)
+        if scenario == "v2_empty_failed":
+            assert connection.execute("""
+                SELECT reason_code FROM audit.audit_events WHERE action='OPERATION_RECONCILIATION_REQUIRED' AND object_id=%s
+            """, [operation]).fetchall() == [("DOMAIN_OUTCOME_REQUIRED",)]
         assert connection.execute("""
             SELECT count(*) FROM audit.outbox_events WHERE aggregate_id=%s AND event_type IN ('operation.failed','operation.cancelled')
         """, [operation]).fetchone() == (int(corrected),)
@@ -280,12 +293,12 @@ async def test_committed_approval_page_is_scoped_and_idempotent(world, engine_fo
     monkeypatch.setattr(plan_execution, "_APPROVALS_PREPARED", committed)
     called = []
 
-    async def block_second(session, event_id, *, dispatch_namespace):
+    async def block_second(session, event_id, *, dispatch_namespace, workflow_contract_version):
         called.append(event_id)
         if len(called) == 2:
             second_started.set()
             await asyncio.Future()
-        return await original(session, event_id, dispatch_namespace=dispatch_namespace)
+        return await original(session, event_id, dispatch_namespace=dispatch_namespace, workflow_contract_version=workflow_contract_version)
 
     with monkeypatch.context() as patch:
         patch.setattr(plan_execution, "prepare_approved_plan_event", block_second)
@@ -333,7 +346,11 @@ async def test_committed_approval_page_is_scoped_and_idempotent(world, engine_fo
         """).fetchone() == (3, 3)
 
 
-async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_world, tmp_path):
+@pytest.mark.parametrize(("configured_major", "expected_major"), [
+    (None, CONTRACT_VERSION), (PLAN_WORKFLOW_CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION),
+    (3, None), ("2", None), (True, None), (2.0, None), ("duplicate", None),
+], ids=["default", "plan-v2", "unknown-major", "string", "boolean", "float", "duplicate"])
+async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_world, tmp_path, configured_major, expected_major):
     fixture = World(iam_world, tmp_path)
     org, project = iam_world.org_a, fixture.p1
     actor = Principal(user_id=str(fixture.u["analyst"]), session_id=str(uuid4()), mfa_verified=True, expires_at=utc_now() + timedelta(minutes=2))
@@ -349,10 +366,16 @@ async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_
             decision="APPROVE", approved=frozenset({item}), comment=None,
         )
     config = tmp_path / "plan-approval.json"
-    config.write_text(f"""{{
-        "scopes":[{{"organization_id":"{org}","project_id":"{project}"}}],
-        "interval_seconds":0.05,"page_timeout_seconds":2.0,"page_size":1
-    }}""")
+    config_data = {
+        "scopes": [{"organization_id": str(org), "project_id": str(project)}],
+        "interval_seconds": 0.05, "page_timeout_seconds": 2.0, "page_size": 1,
+    }
+    if configured_major == "duplicate":
+        config.write_text(json.dumps(config_data)[:-1] + ', "workflow_contract_version": 1, "workflow_contract_version": 2}')
+    else:
+        if configured_major is not None:
+            config_data["workflow_contract_version"] = configured_major
+        config.write_text(json.dumps(config_data))
     settings = fixture.settings.model_copy(update={"plan_approval_config_file": config})
     blocked = create_app(settings, identity=fixture.services, manager_dispatch_namespace="fixture")
     with pytest.raises(ConfigError, match="requires separate Plan dispatch admission"):
@@ -361,7 +384,39 @@ async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_
     assert fixture.count("work.plan_executions") == 0
 
     app = create_app(settings, identity=fixture.services, plan_dispatch_namespace="fixture")
+    if expected_major is None:
+        with pytest.raises(ConfigError, match="invalid plan approval consumer configuration"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("consumer started with invalid workflow major")
+        assert fixture.count("work.plan_executions") == 0
+        return
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         while not fixture.count("work.plan_executions", "decision_id=%s", decision):
             await asyncio.sleep(0.05)
     assert fixture.count("work.plan_executions") == 1
+    [(operation, assignment, major, actions, input_digest)] = fixture.rows("""
+        SELECT a.operation_id,a.id,a.workflow_contract_version,a.allowed_actions,a.input_digest
+        FROM platform.operation_execution_assignments a JOIN work.plan_executions e ON e.operation_id=a.operation_id
+        WHERE e.decision_id=%s
+    """, decision)
+    assert major == expected_major
+    assert (PlatformAction.RECORD_WORKER_READINESS.value in actions) == (expected_major == PLAN_WORKFLOW_CONTRACT_VERSION)
+    [row] = fixture.rows("""
+        SELECT id,event_id,destination,aggregate_type,aggregate_id,aggregate_sequence,event_type,schema_version,
+               envelope,attempt_count,replay_count
+        FROM audit.outbox_events WHERE aggregate_id=%s AND destination='orchestration.operation-start'
+    """, operation)
+    locator, kind = assigned_start_request(OutboxRow(*row))
+    assert locator.assignment_id == str(assignment)
+    [event] = fixture.rows("SELECT event_id FROM work.plan_version_events WHERE plan_version_id=%s AND event_type='plan.version.approved'", version)
+    alternate = PLAN_WORKFLOW_CONTRACT_VERSION if expected_major == CONTRACT_VERSION else CONTRACT_VERSION
+    async with UnitOfWork(fixture.services.factory) as uow:
+        await uow.with_tenant(org, project)
+        assert await prepare_approved_plan_event(
+            uow.session, event[0], dispatch_namespace="fixture", workflow_contract_version=alternate,
+        ) == operation
+        request = await OperationAssignments(uow.session).start_input(locator, namespace="fixture", operation_type=kind)
+        assert request is not None and request.contract_version == expected_major
+        assert assigned_input_digest(request) == bytes(input_digest)
+    assert fixture.count("audit.outbox_events", "aggregate_id=%s AND destination='orchestration.operation-start'", operation) == 1
+    assert fixture.count("audit.audit_events", "object_id=%s AND action='PLAN_EXECUTION_PREPARED'", operation) == 1

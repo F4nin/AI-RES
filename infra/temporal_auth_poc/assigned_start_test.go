@@ -45,6 +45,28 @@ func newAssignedFixture() *workflowservice.StartWorkflowExecutionRequest {
 	}
 }
 
+func TestAssignedStartAllowsOnlyPlanToUseMajorTwo(t *testing.T) {
+	request := newAssignedFixture()
+	for _, tc := range []struct {
+		kind  string
+		major int
+		allow bool
+	}{
+		{"ManagerIntakeWorkflow", 1, true},
+		{"ManagerIntakeWorkflow", 2, false},
+		{"PlanExecutionWorkflow", 1, true},
+		{"PlanExecutionWorkflow", 2, true},
+		{"PlanExecutionWorkflow", 3, false},
+	} {
+		request.WorkflowType.Name = tc.kind
+		request.Input = commandPayload(t, assignedInput{sampleID, tc.major, assignedOperation{sampleID, sampleID, sampleID}})
+		intent, ok := exactAssignedStart(request, namespace)
+		if ok != tc.allow || ok && intent.WorkflowContractVersion != tc.major {
+			t.Errorf("unexpected Start decision for %s major %d", tc.kind, tc.major)
+		}
+	}
+}
+
 func TestAssignedStartResultRequiresMatchingInitialEvent(t *testing.T) {
 	request := newAssignedFixture()
 	intent, ok := exactAssignedStart(request, namespace)

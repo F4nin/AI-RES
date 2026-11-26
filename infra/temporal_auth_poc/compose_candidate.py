@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 PASSWORD_FILES = (
     "postgres_superuser_password", "temporal_db_password", "checkpointer_db_password", "migrator_db_password",
     "api_db_password", "platform_api_db_password", "outbox_db_password", "consumer_db_password", "auditor_db_password", "backup_db_password",
+    "worker_platform_api_db_password",
 )
 
 
@@ -35,6 +36,9 @@ def check_isolation(config: dict, fixture: Path, *, networked: bool = False, run
     networks = config.get("networks", {})
     if networked and (set(networks) != {"data", "workflow", "platform"} or any(not net.get("internal") or net.get("external") for net in networks.values())):
         raise RuntimeError("the networked candidate requires its three internal networks")
+    worker_secret_services = {"postgres-provision"} if networked else set()
+    if networked and not runtime:
+        worker_secret_services.add("candidate-probe")
     for name, service in services.items():
         expected_mode = None if networked else "none" if name == "postgres" else "service:postgres"
         expected_networks = set()
@@ -43,12 +47,17 @@ def check_isolation(config: dict, fixture: Path, *, networked: bool = False, run
         if (service.get("network_mode") != expected_mode or set(service.get("networks", {})) != expected_networks
                 or service.get("ports") or service.get("privileged")):
             raise RuntimeError(f"unexpected network or privileged access for {name}")
+        sources = {secret["source"] for secret in service.get("secrets", [])}
+        if ("worker_platform_api_db_password" in sources) != (name in worker_secret_services):
+            raise RuntimeError(f"unexpected Worker Backend secret mount for {name}")
+        allow_worker = service.get("environment", {}).get("AI_RES_POSTGRES_ALLOW_WORKER_PLATFORM_API")
+        if allow_worker != ("1" if networked and name == "postgres" else None):
+            raise RuntimeError(f"unexpected Worker Backend PostgreSQL admission for {name}")
         writable_fixture = fixture / ("active-certs" if runtime else "native")
         for mount in service.get("volumes", []):
             if mount["type"] != "bind" or (not mount.get("read_only") and (name, mount["source"]) != ("candidate-probe", str(writable_fixture))):
                 raise RuntimeError(f"unexpected writable mount for {name}")
         if name == "candidate-native":
-            sources = {secret["source"] for secret in service.get("secrets", [])}
             mounts = {(mount["source"], mount["target"]) for mount in service["volumes"]}
             expected_sources = {"postgres_tls_ca_cert"}
             expected_mounts = {(str(fixture / "native-user"), "/etc/passwd")}

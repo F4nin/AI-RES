@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -43,6 +44,79 @@ func TestBoundCancellationRequestShape(t *testing.T) {
 			mutate(invalid)
 			if _, allowed := exactBoundCancellation(invalid, namespace); allowed {
 				t.Fatal("invalid cancellation shape permitted")
+			}
+		})
+	}
+}
+
+func TestPlanDispatchWakeRequestShape(t *testing.T) {
+	const operation = "90ed515f-69af-4c52-b9dd-53a0be99ee8e"
+	const run = "759b8a63-f8e7-4d4e-8c15-0ac56c88dbcf"
+	const event = "9b8d71d6-49c1-4307-aefe-d91ee4b037b9"
+	const assignment = "80699473-99c5-4895-a736-089602571e37"
+	wire, err := json.Marshal(planDispatchWakePayload{event, assignment})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "operation-" + operation, RunId: run},
+		SignalName: "refresh_plan_dispatch", RequestId: event,
+		Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: wire, Metadata: map[string][]byte{"encoding": []byte("json/plain")}}}},
+	}
+	intent, exact := exactPlanDispatchWake(request, namespace)
+	if !exact || intent != (planDispatchWakeIntent{event, assignment, operation, run, namespace}) {
+		t.Fatal("expected exact Plan dispatch wake")
+	}
+	for name, mutate := range map[string]func(*workflowservice.SignalWorkflowExecutionRequest){
+		"request ID": func(r *workflowservice.SignalWorkflowExecutionRequest) { r.RequestId = assignment },
+		"no run":     func(r *workflowservice.SignalWorkflowExecutionRequest) { r.WorkflowExecution.RunId = "" },
+		"identity":   func(r *workflowservice.SignalWorkflowExecutionRequest) { r.Identity = "fixture" },
+		"no input":   func(r *workflowservice.SignalWorkflowExecutionRequest) { r.Input = nil },
+		"two inputs": func(r *workflowservice.SignalWorkflowExecutionRequest) {
+			r.Input.Payloads = append(r.Input.Payloads, r.Input.Payloads[0])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := proto.CloneOf(request)
+			mutate(invalid)
+			if _, allowed := exactPlanDispatchWake(invalid, namespace); allowed {
+				t.Fatal("invalid Plan dispatch wake permitted")
+			}
+		})
+	}
+}
+
+func TestPlanCoordinationNoticeRequestShape(t *testing.T) {
+	const operation = "90ed515f-69af-4c52-b9dd-53a0be99ee8e"
+	const run = "759b8a63-f8e7-4d4e-8c15-0ac56c88dbcf"
+	const event = "9b8d71d6-49c1-4307-aefe-d91ee4b037b9"
+	request := &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "operation-" + operation, RunId: run},
+		SignalName: "notify_worker_coordination_v1", RequestId: event,
+		Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{
+			Data: []byte(`{"event_id":"` + event + `"}`), Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+		}}},
+	}
+	intent, exact := exactPlanCoordinationNotice(request, namespace)
+	if !exact || intent != (planCoordinationNoticeIntent{event, operation, run, namespace}) {
+		t.Fatal("expected exact Plan coordination notice")
+	}
+	for name, mutate := range map[string]func(*workflowservice.SignalWorkflowExecutionRequest){
+		"wrong event":     func(r *workflowservice.SignalWorkflowExecutionRequest) { r.RequestId = run },
+		"no run":          func(r *workflowservice.SignalWorkflowExecutionRequest) { r.WorkflowExecution.RunId = "" },
+		"wrong namespace": func(r *workflowservice.SignalWorkflowExecutionRequest) { r.Namespace = "other" },
+		"unrecognized version": func(r *workflowservice.SignalWorkflowExecutionRequest) {
+			r.SignalName = "notify_worker_coordination_v2"
+		},
+		"excess payload": func(r *workflowservice.SignalWorkflowExecutionRequest) {
+			r.Input.Payloads[0].Data = []byte(`{"event_id":"` + event + `","extra":true}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := proto.CloneOf(request)
+			mutate(invalid)
+			if _, allowed := exactPlanCoordinationNotice(invalid, namespace); allowed {
+				t.Fatal("invalid Plan coordination notice permitted")
 			}
 		})
 	}

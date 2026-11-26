@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -38,13 +39,26 @@ def new_run(c: psycopg.Connection[Any], org: UUID, prj: UUID, op: UUID, task: UU
 def new_eval(c: psycopg.Connection[Any], run: UUID, number: int = 1, status: str = "COMPLETED", outcome: str | None = "READY", **overrides: Any) -> UUID:
     """The evaluation is computed for the run's own definition/context/output contract versions unless a test overrides them (stale-evaluation cases)."""
     eid = uuid4()
+    bound = c.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='execution.readiness_evaluations'::regclass AND attname='output_contract_hash')",
+    ).fetchone()[0]
+    columns = ", output_contract_hash" if bound else ""
+    values = ", %s" if bound else ""
+    params = [eid, number, status, outcome, H, overrides.get("wdv"), overrides.get("cpv"), overrides.get("ocv"), overrides.get("without_time", False)]
+    if bound:
+        params.append(H)
     c.execute(
         "INSERT INTO execution.readiness_evaluations (id, worker_run_id, evaluation_number, evaluation_status, gate_outcome, snapshot_hash, task_version, "
         "worker_definition_version_id, context_package_version_id, ruleset_version, policy_engine_version, grant_snapshot_ref, tool_allowlist_snapshot, "
-        "output_contract_version, budget_profile_version, dependency_snapshot, evaluator_version, evaluated_at) "
+        f"output_contract_version, budget_profile_version, dependency_snapshot, evaluator_version, evaluated_at{columns}) "
         "SELECT %s, r.id, %s, %s, %s, %s, 1, coalesce(%s, r.worker_definition_version_id), coalesce(%s, r.context_package_version_id), 'r1','p1','{}','[]', "
-        "coalesce(%s, r.output_contract_version), 'b1','{}','e1', now() FROM agents.worker_runs r WHERE r.id = %s",
-        [eid, number, status, outcome, H, overrides.get("wdv"), overrides.get("cpv"), overrides.get("ocv"), run])
+        f"coalesce(%s, r.output_contract_version), 'b1','{{}}','e1', CASE WHEN %s THEN NULL ELSE now() END{values} FROM agents.worker_runs r WHERE r.id = %s",
+        [*params, run])
+    if bound and status == "COMPLETED" and outcome in {"READY", "READY_WITH_LIMITATIONS"} and overrides.get("lease", True):
+        c.execute(
+            "INSERT INTO execution.readiness_dispatch_leases(id,worker_run_id,evaluation_id,snapshot_hash,issued_at,expires_at) "
+            "VALUES (%s,%s,%s,%s,now(),now()+interval '1 hour')", [uuid4(), run, eid, H],
+        )
     return eid
 
 
@@ -61,8 +75,16 @@ def run_event_sql(seq: int) -> str:
 
 
 def start(c: psycopg.Connection[Any], run: UUID, ev: UUID | None, status: str = "STARTING") -> Any:
-    return c.execute("UPDATE agents.worker_runs SET started_with_readiness_evaluation_id = %s, status = %s, started_at = now(), row_version = row_version + 1 "
-                     "WHERE id = %s", [ev, status, run])
+    # This fixture tests the constraints below the trusted Backend admission UoW.
+    with c.transaction() if c.autocommit else nullcontext():
+        if c.execute("SELECT to_regclass('execution.readiness_dispatch_leases')").fetchone()[0] is not None:
+            c.execute("""
+                SELECT set_config('app.revalidated_worker_dispatch_lease', COALESCE((
+                    SELECT id::text FROM execution.readiness_dispatch_leases WHERE worker_run_id=%s AND evaluation_id=%s
+                ), ''), true)
+            """, [run, ev])
+        return c.execute("UPDATE agents.worker_runs SET started_with_readiness_evaluation_id = %s, status = %s, started_at = now(), row_version = row_version + 1 "
+                         "WHERE id = %s", [ev, status, run])
 
 
 @pytest.fixture
@@ -89,8 +111,17 @@ def test_audits_clean_and_tables_exist(world):
     with pg.connect() as c:
         assert run_audit(c, "rls_coverage.sql") == [] and run_audit(c, "grants_audit.sql") == [] and run_audit(c, "postflight.sql") == []
         tables = {r[0] for r in c.execute("SELECT schemaname || '.' || tablename FROM pg_tables WHERE schemaname IN ('agents','execution')")}
-    assert tables == {"agents.worker_runs", "agents.worker_run_events", "agents.worker_results", "agents.worker_definitions", "agents.worker_definition_versions",
-                      "agents.worker_tool_grants", "execution.readiness_evaluations", "execution.readiness_check_results"}
+    assert tables == {
+        "agents.worker_runs", "agents.worker_run_events", "agents.worker_results", "agents.worker_definitions",
+        "agents.worker_definition_versions", "agents.worker_tool_grants", "agents.worker_coordination_requests", "agents.worker_notices",
+        "agents.worker_coordination_manager_decisions", "agents.worker_coordination_policy_decisions", "agents.worker_coordination_executions",
+        "execution.readiness_evaluations", "execution.readiness_check_results", "execution.readiness_event_streams",
+        "execution.readiness_evaluation_events", "execution.readiness_dispatch_leases", "execution.legacy_worker_run_starts",
+        "execution.worker_run_grants", "execution.worker_run_budgets", "execution.worker_budget_reservations",
+        "execution.worker_budget_settlements", "execution.product_model_budget_reservations", "execution.product_model_budget_settlements",
+        "execution.worker_result_input_scopes", "execution.worker_result_submission_receipts", "execution.worker_notice_submission_receipts",
+        "execution.assigned_worker_model_hold_bindings",
+    }
 
 
 @pytest.mark.parametrize("table", ["agents.worker_runs", "agents.worker_run_events", "agents.worker_results", "execution.readiness_evaluations", "execution.readiness_check_results"])
@@ -384,7 +415,8 @@ def test_worker_result_is_immutable_single_per_run_and_secret_free_shape(world):
             c.rollback()
             c.execute("SELECT set_config('app.organization_id', %s, true)", [str(ORG_A)])
     with pg.connect() as c:
-        for sql in ("UPDATE agents.worker_results SET contract_version='x'", "DELETE FROM agents.worker_results", "TRUNCATE agents.worker_results"):
+        # Include referencing tables in this disposable database so the immutable trigger runs after FK validation.
+        for sql in ("UPDATE agents.worker_results SET contract_version='x'", "DELETE FROM agents.worker_results", "TRUNCATE agents.worker_results CASCADE"):
             with pytest.raises(errors.IntegrityConstraintViolation):
                 c.execute(sql)
     with api(pg, ORG_B, PRJ_B) as c, pytest.raises(errors.ForeignKeyViolation):  # a result for a run of another tenant: FK error, never a unique-violation oracle

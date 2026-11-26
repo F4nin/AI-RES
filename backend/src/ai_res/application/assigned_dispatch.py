@@ -6,16 +6,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from temporalio.client import Client
 from temporalio.service import TLSConfig
 
+from ai_res.application.plan_dispatch_wake import publish_plan_dispatch_wake
 from ai_res.application.reconcile_operations import (
     bind_verified_initial_run,
     has_confirmed_start,
     has_settled_cancellation,
     prepare_assigned_start,
 )
+from ai_res.db.session import UnitOfWork
 from ai_res.modules.events import delivery
 from ai_res.modules.events.outbox_repository import OutboxRow, validate_assigned_namespace
 from ai_res.modules.events.temporal_start import AssignedTemporalCancelPublisher, AssignedTemporalStartPublisher
-from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter
+from ai_res.modules.operations.execution_authority import OperationAssignments
+from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter, AssignedPlanDispatchWaker
 from ai_res.orchestration.contracts import CANCEL_DESTINATION, START_DESTINATION, AssignedCancellation, AssignedWorkflowInput
 from ai_res.platform.config import ConfigError
 
@@ -50,9 +53,10 @@ class AssignedDeliveryBackend:
         self._factory = factory
         self._namespace = start_client.namespace
         self._start = AssignedTemporalStartPublisher(
-            AssignedOperationStarter(start_client), self._bind_start, self._confirmed_start, self._prepare_start,
+            AssignedOperationStarter(start_client), self._bind_start, self._confirmed_start, self._prepare_start, self._resolve_start,
         )
         self._cancel = AssignedTemporalCancelPublisher(AssignedOperationCanceller(cancel_client, deadline=cancel_deadline), self._settled_cancel)
+        self._plan_wake = AssignedPlanDispatchWaker(start_client, deadline=cancel_deadline)
 
     @property
     def namespace(self) -> str:
@@ -69,8 +73,23 @@ class AssignedDeliveryBackend:
         else:
             raise delivery.PermanentDeliveryError(delivery.NO_CONSUMER)
 
+    async def wake_plan_dispatch(self, *, organization_id: UUID, project_id: UUID, dispatch_id: UUID, invalidate: bool) -> bool:
+        """Called by the trusted producer or reconciler for one stored dispatch."""
+        return await publish_plan_dispatch_wake(
+            self._factory, self._plan_wake, organization_id=organization_id, project_id=project_id, dispatch_id=dispatch_id,
+            invalidate=invalidate,
+        )
+
     async def _prepare_start(self, request: AssignedWorkflowInput, operation_type: str) -> bool:
         return await prepare_assigned_start(self._factory, request, operation_type=operation_type, namespace=self._namespace)
+
+    async def _resolve_start(self, locator: AssignedWorkflowInput, operation_type: str) -> AssignedWorkflowInput:
+        async with UnitOfWork(self._factory) as uow:
+            await uow.with_tenant(UUID(locator.operation.organization_id), UUID(locator.operation.project_id))
+            request = await OperationAssignments(uow.session).start_input(locator, namespace=self._namespace, operation_type=operation_type)
+        if request is None:
+            raise delivery.PermanentDeliveryError(delivery.ENVELOPE_MISMATCH)
+        return request
 
     async def _bind_start(self, request: AssignedWorkflowInput, operation_type: str, run_id: UUID) -> bool:
         return await bind_verified_initial_run(

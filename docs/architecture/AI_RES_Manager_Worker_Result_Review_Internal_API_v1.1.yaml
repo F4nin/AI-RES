@@ -1,0 +1,421 @@
+openapi: 3.1.0
+info:
+  title: AI RES private assigned Manager Worker result review
+  version: 1.1.0
+  description: >
+    Owner-approved NCP-30 option A. Read one exact Worker result review snapshot
+    and record one immutable Manager orchestration decision in its active Plan v2.
+    Recover the unique immutable Result ID for an exact assigned Worker dispatch after lost completion.
+    This is a design baseline, not runtime verification or producer activation.
+x-status: BASELINED
+x-source: Owner-approved NCP-30 option A (2026-11-26) and NCP-31 option A (2026-11-27), DOC-002 section 9, DOC-006, DOC-068 v1.14, DOC-084.
+security:
+  - platformAr2: []
+paths:
+  /internal/v4/operations/{operationId}/worker-result-review-input:
+    post:
+      operationId: readAssignedWorkerResultReview
+      summary: Read one assigned Worker result and the existing independent QA evidence.
+      description: >
+        Backend resolves the assignment and tenant from the signed credential and
+        verifies the exact active Plan v2 Workflow Run, source Run/Result lineage,
+        approved PlanItem, review phase, Context, current Policy, classification
+        and per-reference ACL. Policy must explicitly permit the projected text.
+        The response and all nested text are bounded by an explicit configured byte
+        budget. An oversized projection is refused rather than silently truncated.
+        inputHash is the SHA-256 of canonical JSON containing every response field
+        except inputHash. No listing or arbitrary Result selection is authorized.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.read_worker_result_review
+      parameters:
+        - $ref: '#/components/parameters/OperationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewReadRequest'
+      responses:
+        '200':
+          description: Exact authorized immutable-content projection with the current Run version.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewSnapshot'
+        '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '413': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /internal/v4/operations/{operationId}/worker-result-review-decision:
+    post:
+      operationId: recordAssignedWorkerResultReview
+      summary: Record one decision against the exact authorized review projection.
+      description: >
+        Backend repeats current Policy, ACL, assignment, Run version, Context,
+        Result and QA checks in a short tenant transaction and recomputes inputHash.
+        Actor and tenant come from the service assignment, never from the body.
+        A fresh nonce may replay an identical decisionId and decision fingerprint;
+        a changed replay or stale projection is refused. Decision and audit are atomic.
+        This command grants no Worker authority and cannot write arbitrary statuses.
+        Backend computes verification separately from the Manager outcome. Missing
+        mandatory QA leaves the result unverified or blocked. UNKNOWN disagreement
+        cannot be resolved autonomously without proven LOW risk and applicable Policy.
+        Acceptance is orchestration acceptance, never human approval or approval of
+        a Requirement, Artifact or Baseline. Rework requires a new Run with its own
+        Context, grant, budget, Gate and final revalidation. No new Temporal signal
+        is authorized; history carries only decision/result IDs and compact outcomes.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.record_worker_result_review
+      parameters:
+        - $ref: '#/components/parameters/OperationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewDecisionRequest'
+      responses:
+        '200':
+          description: Original immutable decision reference; it is not a verification or human approval receipt.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionReceipt'
+        '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '413': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+  /internal/v4/operations/{operationId}/worker-result-receipt:
+    post:
+      operationId: readAssignedWorkerResultReceipt
+      summary: Recover the unique Result reference of an exact assigned Worker dispatch.
+      description: >
+        Backend checks the exact active Plan v2 parent assignment, Workflow Run,
+        approved Task/PlanItem, Worker dispatch and Gate tuple, native admitted
+        start/input scope and guarded signed-submission provenance. Tenant and actor
+        come from ar2. Current Policy and Context/evidence ACL are revalidated in a
+        short tenant transaction. The only selection is the already assigned Run;
+        no listing, payload, model call, new WorkerRun/grant or human approval is
+        authorized. WAITING reveals no Result payload or verification claim.
+        A FOUND reference resumes the existing review actions after lost Temporal
+        completion. No new Temporal signal is authorized. History carries refs only.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.read_worker_result_receipt
+      parameters:
+        - $ref: '#/components/parameters/OperationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResultReceiptRequest'
+      responses:
+        '200':
+          description: Unique immutable Result reference or authorized WAITING; never acceptance evidence.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FoundResultReceipt'
+                  - $ref: '#/components/schemas/WaitingResultReceipt'
+        '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '413': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+components:
+  securitySchemes:
+    platformAr2:
+      type: http
+      scheme: bearer
+      bearerFormat: ar2
+      description: >
+        DOC-084 private TLS and ar2 with issuer MANAGER_RUNTIME, audience PLATFORM_API,
+        exact active Plan v2 assignment, action, method, path, raw-body SHA-256, nonce
+        and expiry. Only new explicitly authorized assignments receive these actions.
+  parameters:
+    OperationId:
+      in: path
+      name: operationId
+      required: true
+      schema: {$ref: '#/components/schemas/Identifier'}
+  responses:
+    Problem:
+      description: Safe RFC 9457 problem. Foreign or unauthorized scope has no existence leak.
+      content:
+        application/problem+json:
+          schema: {type: object}
+  schemas:
+    ResultReceiptRequest:
+      type: object
+      additionalProperties: false
+      required: [workflowId, workflowRunId, workerRunId, workerDispatchAssignmentId, readinessEvaluationId]
+      properties:
+        workflowId: {$ref: '#/components/schemas/WorkflowId'}
+        workflowRunId: {$ref: '#/components/schemas/Identifier'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        workerDispatchAssignmentId: {$ref: '#/components/schemas/Identifier'}
+        readinessEvaluationId: {$ref: '#/components/schemas/Identifier'}
+    FoundResultReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, workerRunId, status, workerResultId]
+      properties:
+        operationId: {$ref: '#/components/schemas/Identifier'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        status: {const: FOUND}
+        workerResultId: {$ref: '#/components/schemas/Identifier'}
+    WaitingResultReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, workerRunId, status]
+      properties:
+        operationId: {$ref: '#/components/schemas/Identifier'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        status: {const: WAITING}
+    Identifier: {type: string, format: uuid}
+    NullableIdentifier: {type: [string, 'null'], format: uuid}
+    Hash: {type: string, pattern: '^[0-9a-f]{64}$'}
+    RunVersion: {type: integer, minimum: 1, maximum: 9223372036854775807}
+    WorkflowId: {type: string, pattern: '^operation-[0-9a-f-]{36}$'}
+    Outcome: {type: string, enum: [ACCEPT_FOR_ORCHESTRATION, REQUIRE_REWORK, ESCALATE]}
+    ReasonCode:
+      type: string
+      enum:
+        - ACCEPTANCE_CRITERIA_SATISFIED
+        - ACCEPTANCE_CRITERIA_NOT_SATISFIED
+        - MANDATORY_QA_UNAVAILABLE
+        - QA_FAILED
+        - QA_UNABLE_TO_VERIFY
+        - MATERIAL_DISAGREEMENT
+        - HUMAN_DECISION_REQUIRED
+        - EVIDENCE_UNAVAILABLE
+    ReviewReadRequest:
+      type: object
+      additionalProperties: false
+      required: [workflowId, workflowRunId, workerRunId, workerResultId]
+      properties:
+        workflowId: {$ref: '#/components/schemas/WorkflowId'}
+        workflowRunId: {$ref: '#/components/schemas/Identifier'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        workerResultId: {$ref: '#/components/schemas/Identifier'}
+    ReviewDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [workflowId, workflowRunId, decision]
+      properties:
+        workflowId: {$ref: '#/components/schemas/WorkflowId'}
+        workflowRunId: {$ref: '#/components/schemas/Identifier'}
+        decision: {$ref: '#/components/schemas/Decision'}
+    Decision:
+      type: object
+      additionalProperties: false
+      required: [decisionId, inputHash, expectedWorkerRunVersion, workerRunId, workerResultId,
+                 contextPackageVersionId, qaReviewId, outcome, evidenceRefs, rationale, reasonCodes]
+      properties:
+        decisionId: {$ref: '#/components/schemas/Identifier'}
+        inputHash: {$ref: '#/components/schemas/Hash'}
+        expectedWorkerRunVersion: {$ref: '#/components/schemas/RunVersion'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        workerResultId: {$ref: '#/components/schemas/Identifier'}
+        contextPackageVersionId: {$ref: '#/components/schemas/Identifier'}
+        qaReviewId: {$ref: '#/components/schemas/NullableIdentifier'}
+        outcome: {$ref: '#/components/schemas/Outcome'}
+        evidenceRefs:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Identifier'}
+          description: Exact authorized version identifiers from the current review snapshot, not arbitrary object identifiers.
+        rationale: {type: string, minLength: 1, maxLength: 4000}
+        reasonCodes:
+          type: array
+          minItems: 1
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ReasonCode'}
+    ReviewSnapshot:
+      type: object
+      additionalProperties: false
+      required: [operationId, inputHash, workerRunVersion, workerRunId, workerResultId,
+                 contextPackageVersionId, qaReviewId, reviewInput]
+      properties:
+        operationId: {$ref: '#/components/schemas/Identifier'}
+        inputHash: {$ref: '#/components/schemas/Hash'}
+        workerRunVersion: {$ref: '#/components/schemas/RunVersion'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        workerResultId: {$ref: '#/components/schemas/Identifier'}
+        contextPackageVersionId: {$ref: '#/components/schemas/Identifier'}
+        qaReviewId: {$ref: '#/components/schemas/NullableIdentifier'}
+        reviewInput: {$ref: '#/components/schemas/ReviewInput'}
+    ReviewInput:
+      type: object
+      additionalProperties: false
+      required: [taskId, planVersionId, planItemId, contextManifestHash, sourceResultChecksum,
+                 sourceResult, acceptanceCriteria, evidenceRefs, verificationPlan, qa]
+      properties:
+        taskId: {$ref: '#/components/schemas/Identifier'}
+        planVersionId: {$ref: '#/components/schemas/Identifier'}
+        planItemId: {$ref: '#/components/schemas/Identifier'}
+        contextManifestHash: {$ref: '#/components/schemas/Hash'}
+        sourceResultChecksum: {$ref: '#/components/schemas/Hash'}
+        sourceResult: {$ref: '#/components/schemas/ResultProjection'}
+        verificationPlan: {$ref: '#/components/schemas/VerificationPlan'}
+        acceptanceCriteria:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/AcceptanceCriterion'}
+        evidenceRefs:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/EvidenceReference'}
+        qa:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/IndependentQA'}
+    VerificationPlan:
+      type: object
+      additionalProperties: false
+      required: [riskTier, verificationMode, independentQaRequired, verificationPlanHash]
+      properties:
+        riskTier: {type: string, enum: [UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL]}
+        verificationMode: {type: string, enum: [STANDARD, ELEVATED, CRITICAL, HUMAN]}
+        independentQaRequired: {type: boolean}
+        verificationPlanHash: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+      description: >
+        Backend-owned obligations from the exact stored pre-run verification plan.
+        Absence is exposed as UNKNOWN, CRITICAL, mandatory QA and a null plan hash;
+        this conservative response is not evidence that the RISK Gate passed.
+        A non-null qaReviewId with qa=null means pending or unavailable findings,
+        never an implicit QA PASS.
+    EvidenceReference:
+      type: object
+      additionalProperties: false
+      required: [objectType, objectId, versionId]
+      properties:
+        objectType: {type: string, enum: [RequirementVersion, SourceVersion, ArtifactVersion]}
+        objectId: {$ref: '#/components/schemas/Identifier'}
+        versionId: {$ref: '#/components/schemas/Identifier'}
+        checksum: {$ref: '#/components/schemas/Hash'}
+      description: Authorized whole-version reference without inline quote, locator or fragment.
+    AcceptanceCriterion:
+      type: object
+      additionalProperties: false
+      required: [criterionId, description, verificationMethod]
+      properties:
+        criterionId: {type: string, minLength: 1}
+        description: {type: string, minLength: 1}
+        verificationMethod:
+          type: string
+          enum: [MANAGER_REVIEW, INDEPENDENT_QA, SCHEMA_VALIDATION, TEST_EXECUTION, HUMAN_REVIEW, OTHER]
+        mandatory: {type: boolean, default: true}
+    ResultProjection:
+      type: object
+      additionalProperties: false
+      required: [contractVersion, workerRunId, taskId, workerRole, resultStatus, summary, outcome,
+                 findings, proposedChanges, artifactRefs, questions, blockers, risks, limitations, completedAt]
+      properties:
+        contractVersion: {const: '1.1'}
+        workerRunId: {$ref: '#/components/schemas/Identifier'}
+        taskId: {$ref: '#/components/schemas/Identifier'}
+        workerRole:
+          type: string
+          enum: [ELICITATION, RESEARCH, BUSINESS_ANALYSIS, REQUIREMENTS, SYSTEM_ANALYSIS, API_INTEGRATION,
+                 MODELING_DIAGRAM_VALIDATION, QUALITY_ASSURANCE, TRACEABILITY_CHANGE]
+        resultStatus: {type: string, enum: [COMPLETED, PARTIAL, BLOCKED, FAILED, CANCELLED]}
+        summary: {type: string}
+        outcome: {type: [string, 'null']}
+        findings:
+          type: array
+          items: {$ref: '#/components/schemas/Finding'}
+        proposedChanges:
+          type: array
+          items: {$ref: '#/components/schemas/ProposedChange'}
+        artifactRefs:
+          type: array
+          items: {$ref: '#/components/schemas/EvidenceReference'}
+        questions: {$ref: '#/components/schemas/TextList'}
+        blockers: {$ref: '#/components/schemas/TextList'}
+        risks: {$ref: '#/components/schemas/TextList'}
+        limitations: {$ref: '#/components/schemas/TextList'}
+        completedAt: {type: string, format: date-time}
+    TextList:
+      type: array
+      items: {type: string}
+    Finding:
+      type: object
+      additionalProperties: false
+      required: [findingId, classification, statement, evidenceRefs]
+      properties:
+        findingId: {type: string}
+        classification: {type: string, enum: [FACT, SOURCE_ASSERTION, CONCLUSION, HYPOTHESIS, ASSUMPTION, UNKNOWN]}
+        statement: {type: string}
+        evidenceRefs:
+          type: array
+          items: {$ref: '#/components/schemas/EvidenceReference'}
+        rationale: {type: [string, 'null']}
+        uncertainty: {type: [string, 'null']}
+        limitations: {$ref: '#/components/schemas/TextList'}
+    ProposedChange:
+      type: object
+      additionalProperties: false
+      required: [proposalId, targetObjectType, targetObjectId, changeType, rationale]
+      properties:
+        proposalId: {type: string}
+        targetObjectType: {type: string}
+        targetObjectId: {$ref: '#/components/schemas/Identifier'}
+        expectedVersionId: {$ref: '#/components/schemas/NullableIdentifier'}
+        changeType:
+          type: string
+          enum: [CREATE_CANDIDATE, PROPOSE_NEW_VERSION, ADD_LINK, REMOVE_LINK_PROPOSAL, UPDATE_METADATA_PROPOSAL, CREATE_ARTIFACT_PROPOSAL]
+        rationale: {type: string}
+        impactHints: {$ref: '#/components/schemas/TextList'}
+      description: Authorized target references and rationale; arbitrary payloadRef and payload contents are withheld.
+    IndependentQA:
+      type: object
+      additionalProperties: false
+      required: [reviewerWorkerRunId, reviewerResultId, contextPackageVersionId, readinessEvaluationId,
+                 outcome, evidenceRefs, findingsRecordedAt, authorDisclosedAt, visibleResultReason, result]
+      properties:
+        reviewerWorkerRunId: {$ref: '#/components/schemas/Identifier'}
+        reviewerResultId: {$ref: '#/components/schemas/Identifier'}
+        contextPackageVersionId: {$ref: '#/components/schemas/Identifier'}
+        readinessEvaluationId: {$ref: '#/components/schemas/Identifier'}
+        outcome: {type: string, enum: [PASS, FAIL, NEEDS_CLARIFICATION, UNABLE_TO_VERIFY]}
+        evidenceRefs:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Identifier'}
+        findingsRecordedAt: {type: string, format: date-time}
+        authorDisclosedAt: {type: [string, 'null'], format: date-time}
+        visibleResultReason: {type: [string, 'null']}
+        result: {$ref: '#/components/schemas/ResultProjection'}
+      description: >
+        An already recorded exact independent Review finding, never the author's
+        self-assessment. Disclosure timing/reason remains independently enforced.
+    DecisionReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, decisionId, outcome]
+      properties:
+        operationId: {$ref: '#/components/schemas/Identifier'}
+        decisionId: {$ref: '#/components/schemas/Identifier'}
+        outcome: {$ref: '#/components/schemas/Outcome'}

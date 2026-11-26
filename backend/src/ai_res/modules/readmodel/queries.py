@@ -164,6 +164,21 @@ class ReadQueries:
             "w.derivation_reason, w.attempt_number, w.latest_readiness_evaluation_id, w.started_with_readiness_evaluation_id, w.started_at, w.finished_at, "
             "w.result_ref, w.problem_ref FROM agents.worker_runs w WHERE w.id = :i", {"i": run_id})
 
+    async def list_run_readiness(self, run_id: UUID, limit: int, after: list[Any] | None) -> Slice:
+        number, evaluation_id = parse_num_keyset(after)
+        return _slice(await self._all(
+            "SELECT e.id, e.worker_run_id, e.evaluation_number, e.evaluation_status, e.gate_outcome, e.evaluated_at, "
+            "coalesce(w.latest_readiness_evaluation_id = e.id, false) AS is_current, "
+            "(SELECT jsonb_agg(jsonb_build_array(c.check_code,c.result) ORDER BY c.check_code) FROM execution.readiness_check_results c "
+            "WHERE c.worker_run_id=e.worker_run_id AND c.readiness_evaluation_id=e.id) AS check_results, "
+            "(SELECT next.id FROM execution.readiness_evaluations next WHERE next.worker_run_id = e.worker_run_id "
+            "AND next.evaluation_number > e.evaluation_number ORDER BY next.evaluation_number LIMIT 1) AS superseded_by "
+            "FROM execution.readiness_evaluations e JOIN agents.worker_runs w ON w.id = e.worker_run_id "
+            "WHERE e.worker_run_id = :run AND (CAST(:n AS integer) IS NULL "
+            "OR (e.evaluation_number, e.id) > (CAST(:n AS integer), CAST(:ev AS uuid))) "
+            "ORDER BY e.evaluation_number, e.id LIMIT :lim",
+            {"run": run_id, "n": number, "ev": evaluation_id, "lim": limit + 1}), limit)
+
     # -- operations ---------------------------------------------------------------------------------------------------------------------------------
     async def get_operation(self, operation_id: UUID) -> Row | None:
         """The persisted projection only (Temporal is never asked). `root_operation_id` walks the parent chain inside the caller's tenant (RLS)."""

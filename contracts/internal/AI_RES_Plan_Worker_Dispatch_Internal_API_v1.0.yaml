@@ -1,0 +1,89 @@
+openapi: 3.1.0
+info:
+  title: AI RES internal Plan v2 Worker dispatch
+  version: 1.0.0
+  description: Read a server-prepared Worker assignment from its exact active Plan v2 Workflow Run.
+x-status: BASELINED
+x-source: Owner-approved NCP-23, DOC-068, DOC-084, ADR-129.
+security:
+  - platformAr2: []
+paths:
+  /internal/v4/operations/{operationId}/worker-dispatch:
+    post:
+      operationId: readAssignedPlanWorkerDispatch
+      summary: Read a prepared assignment or the reason to wait.
+      description: >
+        The Backend exposes the exact prepared assignment only to its active Plan v2 Run.
+        It rechecks the stored Gate evaluation, lease, grant, scope and task before returning references.
+        Scheduling and Worker input admission independently check current authority.
+      x-caller: MANAGER_RUNTIME
+      x-action: plan.read_worker_dispatch
+      parameters:
+        - in: path
+          name: operationId
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [workflowId, workflowRunId]
+              properties:
+                workflowId: {type: string, pattern: '^operation-[0-9a-f-]{36}$'}
+                workflowRunId: {type: string, format: uuid}
+      responses:
+        '200':
+          description: The exact assignment references or a typed waiting response.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Ready'
+                  - $ref: '#/components/schemas/Waiting'
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    platformAr2:
+      type: http
+      scheme: bearer
+      bearerFormat: ar2
+      description: >
+        DOC-084 ar2 with issuer MANAGER_RUNTIME and audience PLATFORM_API, an exact Plan
+        assignment ID, nonce, TTL, method, path and SHA-256 of the raw request.
+  responses:
+    Problem:
+      description: RFC 9457 problem with a safe machine code.
+      content:
+        application/problem+json:
+          schema: {type: object}
+  schemas:
+    Ready:
+      type: object
+      additionalProperties: false
+      required: [operationId, status, workerRunId, assignmentId, readinessEvaluationId, runGrantId]
+      properties:
+        operationId: {type: string, format: uuid}
+        status: {const: READY}
+        workerRunId: {type: string, format: uuid}
+        assignmentId: {type: string, format: uuid}
+        readinessEvaluationId: {type: string, format: uuid}
+        runGrantId: {type: string, format: uuid}
+    Waiting:
+      type: object
+      additionalProperties: false
+      required: [operationId, status, reason]
+      properties:
+        operationId: {type: string, format: uuid}
+        status: {const: WAITING}
+        reason: {const: NO_READY_ASSIGNMENT}

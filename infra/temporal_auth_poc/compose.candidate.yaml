@@ -36,7 +36,7 @@ services:
       - ../backend/src:/repo/backend/src:ro
       - ../backend/alembic.ini:/repo/backend/alembic.ini:ro
   candidate-native:
-    image: ai-res/temporal-auth-poc-postgres:test
+    image: ${G02_NATIVE_PROBE_IMAGE:-ai-res/temporal-auth-poc-postgres:test}
     pull_policy: never
     network_mode: service:postgres
     user: "${G02_CANDIDATE_UID:?}:${G02_CANDIDATE_GID:?}"

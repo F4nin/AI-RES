@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Add. v1.1 Inc. 13; Add. v1.13–v1.14 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: PENDING_DEPS.** Исполнять только после перевода всех зависимостей в DONE.
+> **СТАТУС ПРОМПТА: IN_PROGRESS.** Внешние зависимости DONE. NCP-20 и OD-22 утверждены. [Отчёт](../S22_readiness_gate_REPORT.md).
 
 ## 1. Роль и полномочия
 
@@ -20,12 +20,12 @@
 
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — §3 Решение по Readiness Gate, §5
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Schema_v1.0.json` — ReadinessEvaluation
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json` — Gate outcomes
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.8.md` — §3 Решение по Readiness Gate, §5
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Schema_v1.1.json` — ReadinessEvaluation
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json` — Gate outcomes
 - `docs/architecture/AI_RES_Process_Design_and_Algorithms_v1.9.md` — §7
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — Add. v1.13 п.6–12; Add. v1.2 п.11
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §7 Readiness Gate responsibilities
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §7 Readiness Gate responsibilities
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (canonical версии и статусы); BASELINED ≠ реализовано, WORKING ≠ утверждено.
 
@@ -33,7 +33,7 @@
 
 - **Этапы-зависимости (должны быть DONE):** S14 (Worker contracts: Envelope/Result/Notice), S17 (Tool Registry и Tool Gateway), S18 (Rules Registry и Rules Engine), S19 (ContextPackageVersion (минимальный Context Builder)), S21 (Plan & Task orchestration)
 - **Решения владельца:**
-- Нет блокирующих решений владельца.
+- NCP-20 и OD-22 закрыты решением владельца 2026-11-24.
 
 Порядок старта:
 1. Прочитай `CLAUDE.md`, все `.claude/rules/*.md` (включая `ecc-precedence.md`), `docs/implementation/IMPLEMENTATION_CHARTER.md` и `docs/implementation/CONTEXT_HANDOFF.md`; инструменты контекста — `docs/implementation/tooling/README.md` (Context7 через `docs-lookup`, Serena для навигации по коду).

@@ -18,6 +18,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from psycopg.types.json import Jsonb
 from testcontainers.community.postgres import PostgresContainer
 
 BACKEND = Path(__file__).resolve().parents[3]
@@ -27,6 +28,7 @@ TEMPLATE_DB = "ai_res_db_template"  # CI-01: ai_res_db migrated once per session
 LOGIN_ROLES = {
     "ai_res_migrator": "migrator_pw", "ai_res_api": "api_pw", "ai_res_platform_api": "platform_api_pw", "ai_res_outbox_dispatcher": "outbox_pw",
     "ai_res_event_consumer": "consumer_pw", "ai_res_auditor": "auditor_pw", "ai_res_backup": "backup_pw",
+    "ai_res_worker_platform_api": "worker_api_pw",
 }
 RUNTIME_ROLES = ("ai_res_api", "ai_res_outbox_dispatcher", "ai_res_event_consumer", "ai_res_auditor")
 pytestmark = pytest.mark.postgres
@@ -56,8 +58,12 @@ class Pg:
         return psycopg.connect(host=self.host, port=self.port, dbname=dbname, user=user, password=pw, autocommit=autocommit,
                                connect_timeout=10, **tls)
 
-    def provision(self) -> None:
-        sets = "".join(f"\\set {var} '{self.passwords[role]}'\n" for role, var in LOGIN_ROLES.items())
+    def provision(self, *, worker_backend_enabled: bool = True) -> None:
+        sets = "".join(
+            f"\\set {var} '{self.passwords[role]}'\n"
+            for role, var in LOGIN_ROLES.items()
+            if worker_backend_enabled or role != "ai_res_worker_platform_api"
+        )
         wrapper = sets + "\\i /tmp/provision/provision_roles.sql\n"
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -233,12 +239,14 @@ def seed_worker_definition_version(c: psycopg.Connection[Any], version: str = "w
                                   **fields: Any) -> UUID:
     """Registry rows are written by the owner/migrator only (S14, ADR-102): tests seed one as the superuser. Idempotent per (role, version)."""
     vid = vid or uuid4()
-    row = {"input_contract_version": "1.1", "output_contract_version": "1.1", "output_schema_id": "test.output", "output_schema_version": "1"} | fields
+    row = {"input_contract_version": "1.1", "output_contract_version": "1.1", "output_schema_id": "test.output", "output_schema_version": "1",
+           "acceptance_schema": {}} | fields
     c.execute(
         "INSERT INTO agents.worker_definition_versions (id, worker_definition_id, version, input_contract_version, output_contract_version, output_schema_id, "
-        "output_schema_version) SELECT %s, d.id, %s, %s, %s, %s, %s FROM agents.worker_definitions d WHERE d.worker_role = %s "
+        "output_schema_version, acceptance_schema) SELECT %s, d.id, %s, %s, %s, %s, %s, %s FROM agents.worker_definitions d WHERE d.worker_role = %s "
         "ON CONFLICT (worker_definition_id, version) DO NOTHING",
-        [vid, version, row["input_contract_version"], row["output_contract_version"], row["output_schema_id"], row["output_schema_version"], role])
+        [vid, version, row["input_contract_version"], row["output_contract_version"], row["output_schema_id"], row["output_schema_version"],
+         Jsonb(row["acceptance_schema"]), role])
     found = c.execute("SELECT v.id FROM agents.worker_definition_versions v JOIN agents.worker_definitions d ON d.id = v.worker_definition_id "
                       "WHERE d.worker_role = %s AND v.version = %s", [role, version]).fetchone()
     assert found is not None

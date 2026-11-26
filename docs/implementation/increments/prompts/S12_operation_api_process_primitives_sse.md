@@ -20,10 +20,10 @@ Operation resource (GET, cancel), state machine с валидацией пере
 
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json` — Operation states/transitions, aggregation rules
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json` — Operation states/transitions, aggregation rules
 - `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — §2; Дополнение v1.2
-- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` — §5, §11, §12
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §4; Дополнения v1.3–v1.5
+- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` — §5, §11, §12
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §4; Дополнения v1.3–v1.5
 - `docs/architecture/AI_RES_Public_API_v1.3.yaml` — getOperation, requestOperationCancellation, streamProjectEvents, completeUpload
 - `docs/architecture/AI_RES_Process_Design_and_Algorithms_v1.9.md` — §3, §13, §14
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — Add. v1.15

@@ -4,6 +4,7 @@ import base64
 import json
 import socket
 import ssl
+import sys
 from datetime import timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -23,6 +24,7 @@ from ai_res.orchestration.contracts import OperationRef, OperationState, workflo
 from ai_res.orchestration.manager_workflows import BoundWorkflowCall
 from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformTransientError
 from ai_res.platform.config import ConfigError, load_settings
+from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.runtime.manager_reasoning import ManagerReasoningInput, QuestionDisposition
 from ai_res.runtime.platform_control_client import ManagerHttpPlatform, PlatformControlClient
 from tests.integration.test_candidate_control_tls import certificates
@@ -102,12 +104,73 @@ async def test_private_platform_tls_verifies_name_and_ca_and_mints_fresh_nonce(t
                 controller.execute.return_value = AssignedManagerInput(str(operation_id), "Private intake")
                 adaptive = await client.read_adaptive_manager_input(reference)
                 assert adaptive.message == "Private intake" and adaptive.questions == () and adaptive.history_truncated is False
+
+                from ai_res.application.worker_coordination import (
+                    CoordinationRequestRef,
+                    CoordinationRunScope,
+                    ManagerCoordinationDecision,
+                    ManagerCoordinationOutcome,
+                    ManagerCoordinationProposal,
+                )
+
+                source, request, decision = uuid4(), uuid4(), uuid4()
+                digest = bytes.fromhex("a" * 64)
+                proposal = {
+                    "contractVersion": "1.1", "projectId": reference.operation.project_id,
+                    "coordinationRequestId": str(request), "sourceWorkerRunId": str(source), "requestType": "CONSULTATION",
+                    "taskId": str(uuid4()), "epicId": str(uuid4()), "targetCapability": "API_INTEGRATION",
+                    "purpose": "Assess the reference", "rationale": "The source run has a dependency.",
+                    "inputRefs": [{"objectType": "SOURCE", "objectId": str(uuid4())}],
+                    "expectedOutputSchema": {"schemaId": "test.output", "schemaVersion": "1"},
+                    "acceptanceCriteria": [{"criterionId": "scope", "description": "Check the scope", "verificationMethod": "MANAGER_REVIEW"}],
+                    "requestedAt": "2026-11-25T10:00:00Z",
+                }
+                malformed_proposals = (
+                    {key: value for key, value in proposal.items() if key != "requestType"},
+                    {key: value for key, value in proposal.items() if key != "projectId"},
+                    proposal | {"projectId": str(uuid4())},
+                    proposal | {"contractVersion": "2.0"},
+                    proposal | {"rawDocument": "Unexpected inline content"},
+                    proposal | {"idempotencyKey": str(uuid4())},
+                    proposal | {"expectedOutputSchema": proposal["expectedOutputSchema"] | {"rawDocument": "Private"}},
+                    proposal | {"acceptanceCriteria": [proposal["acceptanceCriteria"][0] | {"quote": "Private"}]},
+                    proposal | {"proposedDependency": {"locator": "Unexpected structure"}},
+                    proposal | {"requestedAt": 1760000000},
+                    proposal | {"inputRefs": [{}]},
+                    proposal | {"inputRefs": [{"objectType": "SOURCE", "objectId": "A" * 32}]},
+                    proposal | {"inputRefs": [proposal["inputRefs"][0] | {"quote": "Private"}]},
+                )
+                for malformed in malformed_proposals:
+                    controller.execute.return_value = ManagerCoordinationProposal(digest.hex(), malformed)
+                    with pytest.raises(PlatformPermanentError):
+                        await client.read_coordination_request(reference, source, request)
+                controller.execute.return_value = ManagerCoordinationProposal(digest.hex(), proposal)
+                received_proposal = await client.read_coordination_request(reference, source, request)
+                assert received_proposal.proposal == proposal and received_proposal.request_sha256 == digest.hex()
+                scope = CoordinationRunScope(uuid4(), uuid4(), operation_id, source, uuid4())
+                controller.execute.return_value = ManagerCoordinationDecision(
+                    CoordinationRequestRef(scope, request, digest), decision, ManagerCoordinationOutcome.REJECT,
+                )
+                assert await client.record_coordination_decision(
+                    reference, source, request, request_sha256=digest.hex(), outcome="REJECT", rationale="Already addressed.",
+                ) == decision
+                verified = controller.execute.await_args.args[1].coordination
+                assert verified.request_id == request and verified.decision.request_hash == digest
+                for code, error in (
+                    (ErrorCode.OPERATION_NOT_READY, PlatformTransientError),
+                    (ErrorCode.STATE_TRANSITION_NOT_ALLOWED, PlatformPermanentError),
+                ):
+                    controller.execute.side_effect = ProblemError(code)
+                    with pytest.raises(error):
+                        await client.record_coordination_decision(
+                            reference, source, request, request_sha256=digest.hex(), outcome="REJECT", rationale="Already addressed.",
+                        )
             finally:
                 await client.aclose()
             received = [call.args[0] for call in controller.execute.await_args_list]
-            assert len(received) == 3
+            assert len(received) == 7 + len(malformed_proposals)
             assert {claim.assignment_id for claim in received} == {assignment}
-            assert len({claim.nonce for claim in received}) == 3
+            assert len({claim.nonce for claim in received}) == len(received)
             assert not keylog.exists()
         finally:
             server.should_exit = True
@@ -168,6 +231,10 @@ async def test_adaptive_client_checks_bounded_wire_before_building_reasoning_inp
         with pytest.raises(PlatformPermanentError, match="Invalid Platform control response"):
             await manager.manager_input(reference)
         payload = b'{"message":"Duplicate",' + json.dumps(valid).encode()[1:]
+        with pytest.raises(PlatformPermanentError, match="Invalid Platform control response"):
+            await manager.manager_input(reference)
+        depth = sys.getrecursionlimit() + 1
+        payload = b"[" * depth + b"0" + b"]" * depth
         with pytest.raises(PlatformPermanentError, match="Invalid Platform control response"):
             await manager.manager_input(reference)
         payload = json.dumps(valid).encode()

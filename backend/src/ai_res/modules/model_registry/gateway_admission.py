@@ -20,6 +20,7 @@ class _AuthorizedCall:
     ticket: AdmissionTicket
     profile: ModelProfile
     request: LLMRequest
+    managed_versions: ManagedVersions
 
 
 class ModelRegistryAdmission:
@@ -37,10 +38,36 @@ class ModelRegistryAdmission:
         if versions.profile_id != profile.id or versions.profile_version != profile.profile_version:
             raise ModelProfileNotApproved("observed managed versions do not match the profile")
         try:
-            ticket = await self._guard.begin(profile.id, versions, request_ref=request.request_id)
+            if request.require_exact_profile:
+                ticket = await self._guard.begin(profile.id, versions, request_ref=request.request_id, track_dispatch=True)
+            else:
+                ticket = await self._guard.begin(profile.id, versions, request_ref=request.request_id)
         except (AdmissionDenied, AdmissionUnavailable):
             raise ModelProfileNotApproved("observed admission refused or is unavailable") from None
-        return ObservedAdmissionCall(versions, _AuthorizedCall(ticket, profile, request))
+        return ObservedAdmissionCall(versions, _AuthorizedCall(ticket, profile, request, versions))
+
+    async def claim_dispatch(self, call: ObservedAdmissionCall) -> None:
+        binding = self._dispatch_binding(call)
+        try:
+            await self._revalidate(binding, call.managed_versions)
+            await self._guard.claim_dispatch(binding.ticket)
+        except (ModelProfileNotApproved, AdmissionDenied, AdmissionUnavailable):
+            raise ModelProfileNotApproved("observed dispatch claim refused or is unavailable") from None
+
+    async def abort_before_dispatch(self, call: ObservedAdmissionCall) -> None:
+        binding = self._dispatch_binding(call)
+        try:
+            await self._guard.abort_before_dispatch(binding.ticket)
+        except (AdmissionDenied, AdmissionUnavailable):
+            raise ModelProfileNotApproved("observed pre-dispatch closure refused or is unavailable") from None
+
+    @staticmethod
+    def _dispatch_binding(call: ObservedAdmissionCall) -> _AuthorizedCall:
+        binding = call.ticket
+        versions = call.managed_versions
+        if not isinstance(binding, _AuthorizedCall) or not binding.request.require_exact_profile or versions != binding.managed_versions:
+            raise ModelProfileNotApproved("observed dispatch ticket is invalid")
+        return binding
 
     async def finalize(self, call: ObservedAdmissionCall, observation: IdentityObservation | bytes) -> None:
         binding = call.ticket

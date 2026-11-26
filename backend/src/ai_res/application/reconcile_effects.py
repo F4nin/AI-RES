@@ -48,7 +48,7 @@ async def reconcile_post_ack_effects(
         FOR SHARE
     """), {"assignment": request.assignment_id, "operation": request.operation_id, "workflow": workflow_id_for(request.operation_id),
            "run": request.workflow_run_id, "namespace": request.namespace, "type": request.workflow_type,
-           "queue": MANAGER_TASK_QUEUE, "major": CONTRACT_VERSION})).scalar_one_or_none()
+           "queue": MANAGER_TASK_QUEUE, "major": request.workflow_contract_version})).scalar_one_or_none()
     if correlation is None:
         return EffectReconciliation.STALE
     metadata = (await session.execute(text("""
@@ -62,7 +62,10 @@ async def reconcile_post_ack_effects(
         return EffectReconciliation.STALE
     if row.status not in TERMINAL and (row.row_version != expected_version or row.status not in POST_ACK_STATUSES):
         return EffectReconciliation.STALE
-    outcome = await _reconcile_current_effect(session, repo, row, correlation, metadata.result_id, state)
+    if row.operation_type == "PLAN_EXECUTION" and request.workflow_contract_version != CONTRACT_VERSION and row.status not in TERMINAL:
+        outcome = EffectReconciliation.DOMAIN_OUTCOME_REQUIRED
+    else:
+        outcome = await _reconcile_current_effect(session, repo, row, correlation, metadata.result_id, state)
     if outcome in {EffectReconciliation.DOMAIN_OUTCOME_REQUIRED, EffectReconciliation.PLAN_MATERIALIZED}:
         observation_id = uuid5(row.id, f"post-ack:{request.assignment_id}:{request.workflow_run_id}:{row.row_version}:{state.value}:{outcome.value}")
         await SqlAuditWriter(session).write_once(AuditRecord(

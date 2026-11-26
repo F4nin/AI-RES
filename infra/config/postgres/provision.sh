@@ -41,6 +41,11 @@ SQL
 for s in migrator api platform_api outbox consumer auditor backup; do
   test -s "/run/secrets/${s}_db_password" || { echo "missing or empty secret ${s}_db_password" >&2; exit 1; }
 done
+worker_secret=/run/secrets/worker_platform_api_db_password
+if [[ -e "$worker_secret" && ( ! -r "$worker_secret" || ! -s "$worker_secret" ) ]]; then
+  echo "unreadable or empty secret worker_platform_api_db_password" >&2
+  exit 1
+fi
 psql -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<'SQL'
 \set migrator_pw `cat /run/secrets/migrator_db_password`
 \set api_pw `cat /run/secrets/api_db_password`
@@ -49,6 +54,11 @@ psql -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<'SQL'
 \set consumer_pw `cat /run/secrets/consumer_db_password`
 \set auditor_pw `cat /run/secrets/auditor_db_password`
 \set backup_pw `cat /run/secrets/backup_db_password`
+\set has_worker_backend `test -s /run/secrets/worker_platform_api_db_password && echo true || echo false`
+\if :has_worker_backend
+\set worker_api_pw `cat /run/secrets/worker_platform_api_db_password`
+\endif
 \i /provision/provision_roles.sql
 SQL
+psql -v ON_ERROR_STOP=1 -h postgres -U postgres -d ai_res_db -f /provision/worker_checkpoints.sql
 echo "provisioning complete"

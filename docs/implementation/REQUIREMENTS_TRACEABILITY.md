@@ -1,5 +1,204 @@
 # REQUIREMENTS_TRACEABILITY
 
+**G03 · S22/S23/S25 · ADR-277–283 · 2026-11-27.** DOC-055 и DOC-002 Gate:
+acceptance/expected output, exact version binding COMPLETENESS, risk/QA obligation,
+configured runtime и transactional final start покрыты целевыми PostgreSQL-тестами
+(последний combined regression59PG). DOC-007 independent QA: отдельные Run/Review,
+content first entry, grant/budget и owned scanner12PG; source content66PG/41unit.
+DOC-091 review/receipt:45PG consumer/receipt +1actual HTTP replay, recovery88unit/8Temporal.
+Сквозные Task/DAG/Operation completion и S24 runtime ещё не покрыты общей приёмкой.
+Статусы S22–S25 не повышены. [Checkpoint](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md).
+
+**G03 · S22 · ADR-276 / DOC-055.** PostgreSQL-сценарии в
+`test_plan_primary_producer.py` проверяют запись технической ошибки
+без допуска, историю повторов, смену verdict Rules и отказ по устаревшему
+ID, а также продолжение сканера при retry и потере полномочий.
+[Отчёт](increments/S22_readiness_gate_REPORT.md#явная-повторная-оценка-primary).
+
+**G03 · S22 · ADR-275 / DOC-002 §7, DOC-055.** `test_plan_primary_producer.py`
+проверяет реальные Rules facts и отказ без lease/dispatch при недоказанных
+обязательных входах, а также несовпадение фактического бюджета. Покрытие
+положительного допуска и финальной ревалидации этим срезом не заявлено.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#первый-fail-closed-gate-в-plan-v2).
+
+**G03 · S22/S23 · ADR-274.** Идемпотентная выдача grant и producer
+grant+budget покрыты поведенческими PostgreSQL-тестами: повтор и конкуренция
+не создают второй grant или audit, отказ budget восстанавливается без нового
+grant, отклоняются неверные scope, tools, Policy и Model lifecycle. Финальная
+Policy revalidation подтверждена отдельным сценарием. Это частичное покрытие
+ Gate и WorkerRun lifecycle; полный producer остаётся следующей работой.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#opencode--идемпотентный-grant-и-подготовка-budget).
+
+**G03 · ADR-256–258.** NCP-27 покрыт подписанной записью точного решения
+и отказами assignment, ACL и Policy. NCP-28 покрыт подписанным первым
+входом, повтором, изоляцией дочернего grant и бюджета. NCP-29 покрыт
+точным native запросом, контролем получателя, потерей ответа и
+идемпотентным ACK. Штатная сквозная композиция остаётся в приёмке G03.
+[Паспорт](groups/G03_WORK.md).
+
+**G03 · S24 · ADR-255.** Подписанный сценарий проверяет отказ
+для кандидата с корректными ролью, схемой и Task, но без версий
+из заявки. Корректный кандидат одобряется, повтор воспроизводится.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#сверка-версий-данных-кандидата-перед-одобрением).
+
+**G03 · S24 · ADR-254.** Подписанный DOC-090 отклоняет
+кандидатов с неверной версией схемы, Task в PROPOSED,
+неактивной или занятой Operation до фиксации решения.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-кандидата-до-записи-решения-manager).
+
+**G03 · S24 · ADR-253.** Проверены привязка ответа к назначенному
+проекту, запрет вложенных полей вне проекции и чтение актуальной
+заявки штатным клиентом по маршруту сохранённого события.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-проекции-doc-090-в-manager-runtime).
+
+**G03 · S24 · ADR-252.** Проверены маршрут от сохранённого события
+к активному Plan v2, отказ при неизвестном событии, чужом tenant или
+namespace, недостающих действиях, отзыве и записанном решении.
+Проверка Policy остаётся частью подписанного чтения.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#маршрут-уведомления-о-заявке-к-активному-plan-v2).
+
+**G03 · S24 · ADR-251.** Проверены канонический checksum и
+отказ до Policy при несоответствии сохранённой заявки. Штатный путь
+и повтор решения проверены в том же сценарии.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-целостности-заявки-перед-policy).
+
+**G03 · S24 · ADR-250.** PostgreSQL проверяет, что ожидающий
+доменный resolver DOC-090 не занимает Operation. Проверены scope,
+чужой Workflow Run, отзыв привязки и отказы Policy в том же сценарии.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#порядок-блокировок-команды-координации-manager).
+
+**G03 · S22/S25 · ADR-249.** PostgreSQL проверяет, что новый
+rework Run получает собственный Gate, проигравший конкурентный запрос
+отклоняется, а BLOCKED сохраняет запрет на исполнение. События двух
+агрегатов и tenant UoW покрыты интеграционным тестом.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельная-начальная-оценка-gate-для-доработки).
+
+**G03 · S25 · ADR-248.** PostgreSQL покрывает создание одного
+WorkerRun для конкурентных вызовов команды, отказ при чужом scope и
+смене кандидата, а также создание в новой корневой Operation после
+завершения исходной. Исходный результат сохраняется.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#создание-производного-run-по-решению-о-доработке).
+
+**G03 · S25 · ADR-247.** Backend атомарно применяет точный
+STANDARD Manager Review к исходному WorkerRun. PostgreSQL покрывает
+откат, повтор, tenant, коллизию с независимым QA и точную lineage
+нового Run, сохранённого существующим репозиторием.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#атомарное-применение-standard-решения-manager).
+
+**G03 · S25 · ADR-246.** Интеграционная проверка lifespan подтверждает
+явное включение QA consumer, запись точного finding и audit в PostgreSQL
+и штатную отмену при остановке. Доказательство относится к Backend listener.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#проверка-запуска-обработчика-qa-через-delivery-control).
+
+**G03 · S25 · ADR-246.** Покрыта запись независимого QA finding
+из защищённой отправки с точным Review, Gate и результатом. Повторы и
+конкурирующие consumer сохраняют единственный finding и audit. Проверена
+изоляция namespace и проекта. Manager acceptance проверяется отдельно.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#обработка-подписанного-результата-qa).
+
+**G03 · S25 · ADR-245.** Частичное покрытие независимого QA:
+первый подписанный вход сохраняет blind-first контекст, отдельную
+политику допуска и единственное событие старта при конкурентном повторе.
+[Evidence S25](increments/S25_independent_qa_rework_REPORT.md#первый-подписанный-вход-независимого-qa).
+
+**G03 · S23 · ADR-244.** PostgreSQL проверяет подписанный первичный
+вход, отказ на неподтверждённых фактах Gate и профиля, откат до
+события старта и один commit при конкурентном повторе.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#первый-подписанный-read_input-для-primary).
+
+**G03 · S23 · ADR-243.** Частичное покрытие модельного допуска:
+точный сохранённый конверт PRIMARY, отдельная Policy, резерв Run
+и продукта, финальная проверка открытой пары перед транспортом.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#два-бюджета-для-точного-запроса-primary).
+
+**G03 · S23 · ADR-242.** Подписанный повтор возвращает закреплённый
+PRIMARY вход, текущую серверную привязку к модели и доступный ID
+результата. PostgreSQL проверяет отказ устаревшему receipt и
+отзыв профиля между чтениями. [Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подписанный-повтор-первичного-read_input).
+
+**G03 · S23 · ADR-241.** Частичное покрытие первичного WorkerRun:
+утверждённая PlanItem, её точные критерии, методы из неизменяемого
+Gate, sealed Context и подтверждённая Activity. PostgreSQL проверяет
+отказ при расхождении полей и повтор исходного конверта под выделенной ролью.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#первичный-конверт-из-утверждённого-planitem).
+
+**PROC-MVP-009/010 · частичное покрытие ADR-240.** Первичный Gate
+и назначение фиксируются атомарно. Проверены несовпадение выходной схемы,
+повтор, отказ замены оценки этой командой и доставка wake внутри tenant.
+[Evidence S22](increments/S22_readiness_gate_REPORT.md#первичное-назначение-worker-в-одной-транзакции).
+
+**G03 / NCP-26.** Восстановление защищённого Plan v2 после
+отклонённого schedule прослеживается через ADR-239, миграцию 0112,
+точный private native auth-control и тест replay Workflow.
+
+## G03 · частичное покрытие S22–S25
+
+| Требование | Evidence |
+|---|---|
+| EXEC-MVP, Gate перед каждым WorkerRun | `test_repositories.py` проверяет точный Context, grant, budget, срок lease и совпадение сохранённых вердиктов при выдаче lease и первом старте Plan v2. Авторизация попытки покрыта в `test_native_auth_control.py`. Штатная выдача для Plan v2 открыта. [Отчёт S22](increments/S22_readiness_gate_REPORT.md#точная-сверка-оценки-ready) |
+| SEC-MVP, отдельный Worker Runtime и гранты | Role/RLS deny, отзыв grant, архивирование и устаревшая выдача через Worker Backend и выделенное хранилище checkpoints. [S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#автономное-продолжение-g03) |
+| PROC-MVP, immutable WorkerResult | 0083–0085 и real PostgreSQL проверяют входные refs, schema binding, атомарные результат/переход/событие/Outbox/аудит и повтор по HMAC-ключу. [ADR-208](ARCHITECTURE_DECISION_LOG.md#adr-208--допущенный-input-scope-и-атомарная-приёмка-workerresult) |
+| PROC-MVP, typed WorkerNotice | 0087 покрывает подписанный приём обычного Notice, привязку evidence к первому допуску, идемпотентность и атомарность аудита. Регрессии в `test_worker_notice_submission.py` и отдельном native Temporal fixture. [ADR-210](ARCHITECTURE_DECISION_LOG.md#adr-210--защищённая-запись-workernotice) |
+| PROC-MVP, координация и risk-tier | Типизированный приём DOC-088 с живым допуском, атомарный Outbox и точная привязка подготовленного Run. Общий лимит освобождается по подтверждённому успешному завершению. Штатный Manager Runtime, доставка результата, остальные исходы и handoff остаются открыты. [S24](increments/S24_manager_worker_coordination_REPORT.md) |
+| PROC-MVP, независимый QA и rework | Защищённый QA-допуск Plan v2 связан с Review. При первом старте Backend собирает blind-first envelope из утверждённых критериев и точных ссылок Context. Итог QA из LangGraph сохраняется под тем же Gate. Решение Manager атомарно сохраняет терминальный переход. Новый Run для доработки имеет собственные Gate и Result. Штатная композиция QA и rework открыта. [S25](increments/S25_independent_qa_rework_REPORT.md) |
+| PROC-MVP, точный вход при повторе QA | 0097 хранит неизменяемый вход и связывает подписанный повтор с точным Review, Gate и действующим Run grant. Сохранённый результат возвращается по ID без повторной генерации. [Проверки S25](increments/S25_independent_qa_rework_REPORT.md#повторная-выдача-сохранённого-входа-qa) |
+| SEC/PROC-MVP, приватный повтор QA по DOC-088 | 0098 и ADR-223 повторно связывают HTTP-выдачу с текущим grant и независимым подтверждением параметров модели. Проверены подмена профиля, egress, fingerprint и лимитов, отказ при отзыве grant после resolver. [Проверки S25](increments/S25_independent_qa_rework_REPORT.md#приватный-http-повтор-входа-qa) |
+| S25 · ADR-229 | Resolver точного профиля проверяет живой QA grant, а 0102 перечитывает версию, lifecycle и лимиты перед ответом DOC-088. HTTP-тест подтверждает отказ при отзыве во время запроса. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#выбор-модели-для-выдачи-входа-qa). |
+| SEC-MVP, точный модельный профиль WorkerRun | ADR-224 удерживает попытки на назначенном профиле, сверяет его lifecycle перед отправкой и отклоняет чужой Result до записи. [Проверки S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#точный-профиль-модели-worker) |
+| SEC-MVP, отказ до отправки observed-вызова | ADR-225 и 0099 требуют одноразовый claim и записывают известный отказ до claim с аудитом. После неоднозначного commit receipt сохраняет неизвестный исход. [Проверки S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#закрытие-допуска-модели-до-отправки) |
+| SEC-MVP и OD-21, резерв назначенного QA | ADR-226 и 0100 проверяют отдельную модельную Policy, текущую попытку и профиль перед совмещённым резервом. Проверены отзыв grant, истечение допуска при ожидании блокировки и отсутствие частичных записей. [Проверки S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#резерв-бюджета-точной-попытки-qa) |
+| S23 · ADR-227 | Gateway передаёт фактический запрос и выбранный профиль до вызова транспорта. PostgreSQL-тест подтверждает резерв и списание на обоих уровнях. |
+| S23 · ADR-228 | После observed claim Gateway сверяет действующую модельную Policy и открытые резервы Run и продукта. 0101 проверяет актуальные receipt, Gate, grant, профиль и срок. PostgreSQL-тест подтверждает освобождение обоих резервов без вызова транспорта при отзыве grant с сохранением claim. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#повторная-проверка-перед-транспортом). |
+| S23 · ADR-230 | Точный QA prompt формируется из сохранённого DOC-007 envelope. PostgreSQL и gateway отклоняют подмену запроса и согласованную подмену конверта с digest. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#привязка-запроса-модели-к-сохранённому-конверту-qa). |
+| S23 · ADR-231 | 0103 записывает отпечаток запроса и допуска атомарно с бюджетом QA. SQL отклоняет одинаковые по сумме резервы другого запроса или другой Activity. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#сохранённая-привязка-резерва-модели). |
+| S23 · ADR-232 | Backend требует текущую запись observed claim для фактического запроса под общей блокировкой с проверкой Worker и резерва. При блокировке или смене поколения транспорт не вызывается. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#сверка-observed-claim-перед-отправкой). |
+| S23 · ADR-233 | Отмена во время claim закрывает известный PREPARED с аудитом. Сохранённый CLAIMED остаётся для сверки. PostgreSQL-тесты покрывают chat и streaming. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#отмена-во-время-observed-claim). |
+
+**S23 · частичное покрытие ADR-129 и NCP-22.** ADR-192 → PostgreSQL
+проверяет время и scope grant для действующего назначения, фиксирует
+одну запись выдачи на точную попытку и сверяет WorkerResult текущей
+выдачи. ADR-193 подключает эти проверки к native Temporal, ограничивает
+poll точным SAN и очередью, добавляет отзыв для heartbeat. ADR-194
+закрепляет отдельный major для допуска Worker Activity по ADR-129 §2.3,
+проверку исходного Run при повторной доставке и сохранение replay v1.
+ADR-195 требует точную последнюю выдачу и живой grant в транзакции
+финального Gate. ADR-196 связывает проверку с подписанным nonce
+и выделенной ролью. ADR-197 покрывает повтор технической попытки
+и точную привязку существующего Result по DOC-055 §3.6 и DOC-088.
+ADR-198 связывает перепроверку актуальной выдачи, grant и результата
+с транзакцией Worker Backend после ожидания блокировок.
+ADR-199 повторно проверяет receipt, grant и lease первого входа
+в той же границе роли и транзакции.
+ADR-200 → DOC-055 §3.5 → точный источник Run grant и блокировка отзыва
+при выдаче lease и первом старте Plan v2. Внешнее решение Policy
+относится к дальнейшей интеграции.
+ADR-201 → NCP-21/22 и IAM §6–7 → обязательный `ALLOW` для точного
+назначения, сверка Policy version с grant/Gate и повторная проверка после
+блокировок для обоих путей входа.
+Целевые тесты проверяют отзыв, конкурентные повторы, подмену
+подписанных ссылок и изоляцию.
+SEC-MVP-003 и PROC-MVP-031 требуют живой выдачи, проверки в runtime и
+полного native запуска. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md).
+
+**S22 · частичное покрытие PROC-MVP-031.** DOC-055 §3.3–3.5 и DOC-002 §7
+→ ADR-186 → детерминированная агрегация и unit-тесты отказов для каждого
+кода, отсутствующих проверок, недопустимого формата и повторов. ADR-189 →
+PostgreSQL-проверки Task/Plan/Context/предшественников, первый старт под
+текущим Gate и PostgreSQL-защита от нового Run во время отмены.
+ADR-209 → сравнение всех вердиктов Plan v2 с неизменяемой оценкой `READY`.
+ADR-269 → проверка профиля и записи бюджета, срока и отзыва точного Run grant
+и состава его ресурсов до записи первичной оценки Plan v2.
+ADR-270 → DOC-055 §C/D → новая оценка того же корневого PRIMARY
+после `BLOCKED` при неизменном назначении и действующих полномочиях.
+ADR-271 → DOC-055 §C и NCP-27 → подготовка корневого кандидата
+из последнего решения для утверждённой Task до выдачи разрешений.
+ADR-272 → DOC-055 §C / DOC-061 §6 → причинный переход корневого
+PRIMARY к подготовке и запись лимита до первой оценки.
+ADR-273 → DOC-055 §C/D / DOC-061 §6 → первый Gate из доказанного
+`PREPARING`, атомарный запрос и повтор после `EVALUATOR_ERROR`.
+Native entry и живые Policy/grant остаются открыты.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md).
+
 **G02 · S17/S20/S21 VERIFIED.** Правила Tool Gateway, защищённый Manager
 intake и оркестрация утверждённого плана приняты в [PR #36](https://github.com/F4nin/AI-RES/pull/36).
 ADR-129 и G-107 покрыты для `MANAGER_MESSAGE` и `PLAN_EXECUTION`.
@@ -1059,3 +1258,22 @@ DOC076§5/7, DOC015§8/9, secrets/runtime boundaries → fresh exact inputs+comp
   nonce и execution assignment boundary. Registry/manifest обновлены по
   scoped одобрению владельца, public contract сохранил прежние версии.
   Runtime подтверждение ADR-129/G-107 остаётся отдельным gate.
+
+
+### G03 · DOC-001 §3.1 и §3.6 · ADR-234/235
+
+Действие чтения Plan v2 выдает только ссылки на готовое назначение
+доверенного Backend. Финальный Gate заново проверяется при первом
+защищённом старте. Транзакция связывает событие, проекцию и допущенные
+ссылки входа с текущей Activity. Реализация S24/S25 продолжает отдельные
+решения и допуски для каждого производного Run.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подтверждённый-старт-и-чтение-назначения-plan-v2).
+
+
+### G03 · S24 · NCP-24
+
+Manager получает точную неизменяемую заявку по Policy, возвращает
+решение по её hash и может подтвердить только подготовленного
+доменным Backend кандидата в своём Epic. Права нового Run,
+лимиты и Readiness Gate проверяются отдельно.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанные-команды-manager).

@@ -1,6 +1,502 @@
 # NORMATIVE_CHANGE_PROPOSALS — предложения по изменению нормативных документов
 
-Статус по умолчанию — **PROPOSED**. Явные решения владельца действуют в объёме, указанном в соответствующих разделах. Для NCP-14 принят описанный scope внутреннего Platform API. Для NCP-16 принят вариант B. Для NCP-17 принят узкий допуск статуса по делегированию владельца. Остальные предложения остаются открытыми.
+Статус по умолчанию — **PROPOSED**. Явные решения владельца действуют в объёме, указанном в соответствующих разделах. Для NCP-14 принят описанный scope внутреннего Platform API. Для NCP-16 принят вариант B. Для NCP-17 принят узкий допуск статуса по делегированию владельца. Действующее состояние остальных предложений указано в их разделах.
+
+## NCP-32 — Назначенный вход readiness и разрешение coordination event
+
+**PROPOSED · 2026-11-27 · G03 S22/S24.** Проверка штатной композиции выявила
+две отсутствующие связи в существующих private контрактах:
+
+1. DOC-089v1.1 принимает решение readiness, но не предоставляет Manager Runtime
+   утверждённый PlanItem/Task и точные Definition/Context для этого решения.
+   AssignedWorkflowInput содержит только Operation/assignment refs; DB credentials
+   или browser session Runtime запрещены. Заменять семантический анализ готовым READY нельзя.
+2. NCP-29 доставляет только ID сохранённого coordination event. DOC-090v1.0 требует
+   sourceWorkerRunId+coordinationRequestId; Runtime не имеет права разрешить event ID
+   в эти ссылки. Чтение события через arbitrary domain/Temporal API не допускается.
+
+**Вариант A — две узкие private проекции текущего назначения.**
+
+| POST exact Operation | ar2 action | Вход кроме workflowId/workflowRunId | Ответ |
+|---|---|---|---|
+| `/internal/v4/operations/{operationId}/worker-readiness-input` | `plan.read_worker_readiness_input` | Без tenant/actor IDs, selectors и свободного поиска | Один следующий одобренный PlanItem/Task с текущей версией, PlanVersion/hash, exact configured WorkerDefinition/Context/hash, критериями/expectedOutput и допустимыми evidence либо WAITING |
+| `/internal/v4/operations/{operationId}/worker-coordination-event` | `manager.read_coordination_event` | Только `eventId`, полученный по NCP-29 | Exact eventId/sourceWorkerRunId/coordinationRequestId и PENDING/RESOLVED, без текста proposal |
+
+Первое чтение допускает только Task текущей Operation из одобренной человеком
+ветки Plan DAG, готовый по детерминированным prerequisites. Селектор Definition/Context
+принадлежит текущей доверенной Backend конфигурации; Runtime/model не расширяет выбор.
+Возвращается один конкретный immutable input, его hash и refs; byte budget и разрешение
+на текст/evidence задаются явно. Начальный content scope может быть Requirement-only;
+недоступный/неподдерживаемый источник не превращается в факты. Current Policy/ACL,
+classification/egress, точный assignment/Workflow Run и полная tuple перепроверяются
+перед выдачей и записью существующего readiness decision. Manager/LangGraph возвращает
+только semantic READY/NOT_READY/NEEDS_CLARIFICATION в существующем DOC-089 формате;
+Backend сам вычисляет Gate и не заменяет его этим мнением. Ни grant, ни human approval
+это чтение/решение не выдаёт. Уже оценённая неизменная tuple не вызывает новый платный
+анализ автоматически; новый анализ требует изменённого авторитетного input.
+
+Второе чтение разрешает только уже сохранённый `worker.coordination.requested` v1,
+точно связанный с этим Plan v2 и source Run. Безопасный404 одинаков для чужой области;
+current Policy и ACL перепроверяются в tenant UoW. PENDING разрешает перейти к уже
+утверждённым двум действиям DOC-090; RESOLVED позволяет восстановить состояние без
+повторного модельного решения. Текст proposal выдаётся только прежним отдельным
+разрешением, Backend сохраняет проверку кандидата/Policy перед положительным исходом.
+
+Обе проекции используют private TLS, ar2 method/path/raw-body hash/nonce/expiry,
+no-store и новые явно разрешённые Plan v2 assignments. Старые назначения автоматически
+не расширяются. Manager/Worker не получают DB credentials, Platform-role не получает
+прямой domain SELECT/DML. Новые Temporal signals не вводятся: существующий NCP-29
+signal несёт лишь eventId; назначенные Activities — refs-only, полный текст вне history.
+Платные Activity retries запрещены; недоступная Policy/evidence даёт ожидание/отказ.
+
+Approval варианта A разрешает DOC-089v1.2, DOC-090v1.1, соответствующие DOC-068/Registry/
+manifest/зеркала, одну новую immutable Alembic revision action allowlist и реализацию
+этих связей в G03. Публичный API, бизнес-цели, полномочия human approval, model/data/egress/
+budget и release/deployment approval этим не меняются. Числовые бизнес-defaults не вводятся.
+
+**Вариант B:** оставить обе связи выключенными и G03 IN_PROGRESS, без утверждения
+штатного S22/S24 runtime исполнения. Остальные разрешённые части можно проверять.
+
+Приёмка: approved Task/Plan DAG только текущей Operation, stale Task/Context/Definition/
+Policy, foreign/cross-project selectors и eventId, content/byte/secret/Unicode negative
+cases, неподдерживаемое evidence, неизменная tuple без повторного modelcall, event replay/
+RESOLVED без второго решения, typed Manager reasoning, собственный Gate производного
+Run, refs-only history/native exact binding, legacy replay, независимое security review/CI.
+
+## NCP-31 — Восстановление ссылки Result после потери Temporal receipt
+
+**ACCEPTED владельцем · вариант A · 2026-11-27 · G03 S25.**
+Владелец явно утвердил вариант A и перечисленные canonical обновления в текущей сессии.
+Design approval не заменяет runtime verification или допуск модели.
+ Действия NCP-30 требуют известного
+`workerResultId`. Независимое review выявило допустимый сбой: Backend сохраняет
+Result, но Temporal Activity завершается timeout/failure без доставленной квитанции.
+Workflow знает точный назначенный WorkerRun, а ID уже сохранённого Result не знает.
+Повторный платный анализ или произвольное перечисление Results для восстановления
+не допускаются. Текущий NCP-30 не даёт полномочия выбирать ID вместо вызывающего.
+
+**Вариант A — отдельное узкое чтение квитанции в DOC-091 v1.1.**
+
+- Private POST `/internal/v4/operations/{operationId}/worker-result-receipt`;
+  ar2 action `manager.read_worker_result_receipt`, только новые явно назначенные Plan v2.
+- Вход: точные Workflow ID/Run, `workerRunId`, `workerDispatchAssignmentId` и
+  `readinessEvaluationId`, уже известные Workflow из назначенной Worker Activity.
+  Ни tenant/actor ID, ни параметры поиска, ни произвольный Result selector не принимаются.
+- Backend связывает tuple с текущим parent assignment и Task/PlanItem этой Operation,
+  native dispatch/start/input scope и immutable signed-submission provenance;
+  повторяет current Policy/ACL в коротком tenant UoW. Platform/Manager не получают DB grants.
+- Ответ `operationId,workerRunId,workerResultId` для единственного immutable Result
+  этого Run либо компактный `WAITING` без payload. `no-store`; чужой scope — безопасный404.
+  Сам ID не доказывает validation, independent QA или Manager acceptance.
+- Назначенная refs-only Manager Activity вызывает это чтение после неоднозначного
+  Worker Activity completion. Затем используются существующие два действия NCP-30.
+  Никакого платного вызова, нового WorkerRun/grant или human approval чтение не создаёт.
+- Новые Temporal signals не вводятся; восстановление — повторное чтение внутри Plan v2.
+  Ошибка/недоступность даёт ожидание/отказ, не новый анализ. Старые истории сохраняются
+  через тот же узкий versioned patch и отдельную проверку native Activity payload/receipt.
+
+Approval варианта A разрешает эту additive private поверхность, DOC-091v1.1,
+соответствующие DOC-068/Registry/manifest и зеркала, одну новую immutable Alembic
+revision для action allowlist, implementation/tests в G03. Старые assignments не
+расширяются автоматически; публичный API, business authority, egress/model/budget
+и release permissions не меняются. Числовые business defaults не вводятся.
+
+**Вариант B:** оставить сценарий fail-closed и документировать незавершённую
+автоматическую сверку результата; G03 S25 не объявлять VERIFIED/DONE.
+
+Приёмка: committed Result + lost/failed Temporal receipt без второго modelcall;
+WAITING без Result; foreign tenant/Operation/Run/dispatch/Gate/Workflow, revoked
+assignment/Policy, checksum mismatch, payload secrecy, idempotent refs-only replay,
+legacy workflow/native authorization compatibility. Независимые security review,
+общие gates и Linux CI сохраняются.
+
+## NCP-30 — Назначенное рассмотрение результата Worker в Manager Runtime
+
+**ACCEPTED владельцем · вариант A · 2026-11-26 · G03 S25.** В текущем поручении
+владелец явно утвердил вариант A и соответствующие canonical contract,
+DOC-068, Registry и manifest. Разрешена реализация описанного scope;
+design approval не означает runtime verification или допуск модели.
+
+**Проблема.** DOC-002 §9 разделяет независимую QA, Manager orchestration
+acceptance и human approval. В Backend уже есть `record_worker_verification`,
+`record_manager_rework_review` и `materialize_rework_run`, принимающие доверенные
+факты Manager. У штатного Manager Runtime нет разрешённого способа получить
+результат и вернуть такие факты: DOC-089 v1.1 разрешает только dispatch/readiness,
+DOC-090 v1.0 — только рассмотрение заявки координации. Использовать их для
+WorkerResult или подставлять `ManagerVerification(passed=True)` нельзя.
+
+**Рекомендуемый вариант A: два отдельных подписанных действия точного Plan v2.**
+
+| Private POST | Новое действие | Ограниченный scope |
+|---|---|---|
+| `/internal/v4/operations/{operationId}/worker-result-review-input` | `manager.read_worker_result_review` | Один назначенный WorkerRun, его точный immutable Result, критерии из утверждённого PlanItem, допустимые evidence refs и уже записанные независимые QA findings |
+| `/internal/v4/operations/{operationId}/worker-result-review-decision` | `manager.record_worker_result_review` | Одно неизменяемое решение по точным Result/Context/Review refs, без записи произвольных статусов или выдачи grant |
+
+Оба запроса используют действующие TLS, ar2, nonce и body hash. Назначение,
+tenant, Workflow ID/Run и Operation сверяются на сервере, действия добавляются
+только в **новые** назначения Plan v2. Старые назначения и DOC-089/090 не
+получают новые полномочия. Доверенный Backend сначала авторизует чтение/запись,
+а затем повторно проверяет Policy и версии в коротком tenant UoW. Platform
+DB-role не получает SELECT/UPDATE по доменным таблицам; Runtime не получает
+credentials БД. Общие списки, поиск и произвольный выбор Result исключены.
+
+Чтение принимает `workerRunId` и `workerResultId` внутри точного назначения.
+Backend проверяет lineage к утверждённому PlanItem этой Operation, текущую фазу
+review и ACL/classification каждого возвращаемого объекта. Возвращается
+ограниченная проекция, её hash и версия review; полные prompts, hidden reasoning,
+секреты и raw provider responses исключены. Содержимое источников выдаётся только
+по отдельному действующему разрешению, в пределах существующего byte budget.
+Blind-first disclosure независимого QA сохраняется: эта команда не раскрывает
+авторский Result самому QA до разрешённой стадии и не заменяет findings QA.
+
+Запись принимает `decisionId`, hash/version прочитанной проекции, точные
+`workerRunId`, `workerResultId`, `contextPackageVersionId`, nullable `qaReviewId`,
+исход `ACCEPT_FOR_ORCHESTRATION | REQUIRE_REWORK | ESCALATE`, evidence refs,
+ограниченный rationale и фиксированные reason codes. Сохранённый actor берётся
+из service assignment, не из тела. Backend сам вычисляет verification status
+по сохранённым QA/риску/политике; переданный Manager исход его не переопределяет.
+Для UNKNOWN обязательная QA сохраняется, disagreement без доказанного LOW
+не разрешается Manager самостоятельно. `ACCEPT_FOR_ORCHESTRATION` не означает
+human approval, утверждение требования, Artifact или Baseline. При недоступной
+QA результат остаётся unverified/blocked. Требование доработки создаёт отдельный
+Run существующим Backend producer с собственными Context/grant/budget/Gate.
+
+Решение, audit и необходимые доменные события фиксируются атомарно. Точный
+повтор `decisionId + fingerprint` возвращает прежнее решение; изменённый повтор,
+устаревший Result/Review/assignment и несоответствие Policy отклоняются. Temporal
+получает только ID решения/результата и компактный исход; текст рассмотрения
+остаётся в PostgreSQL. Новый Temporal signal этим предложением не разрешается:
+доставка использует действующую назначенную Activity и повторное чтение в Plan v2.
+
+**Альтернатива B.** Оставить новые Runtime actions выключенными и проводить
+рассмотрение только доверенным Backend/human механизмом с отдельным согласованным
+источником решения. Это не завершает требуемую штатную Manager цепочку G03.
+
+**После owner approval:** отдельный версионированный canonical private contract,
+новая редакция DOC-068, Registry/manifest и зеркала; затем реализация в G03.
+Конкретные bounded limits задаются явной конфигурацией, без новых численных
+бизнес-порогов. Сохранение публичных API и старых private путей обязательно.
+
+**Приёмка:** cross-project/foreign Result, подмена source/QA/Context, отзыв
+assignment или Policy между чтением и записью, повтор/изменённый повтор,
+параллельные решения, stale projection, mandatory QA отсутствует/FAIL,
+UNKNOWN disagreement, blind-first disclosure, откат audit, отсутствие текста
+в history/logs и новый rework без собственного Gate. Linux CI и независимые
+security/profile review сохраняются. Предложение не утверждает model profile,
+данные/egress, бюджет или release/deployment.
+
+## NCP-29 — Доставка уведомления о координации в Plan v2
+
+**ACCEPTED владельцем · рекомендованный вариант · 2026-11-25 · G03 S24.** NCP-24 допускает доверенное
+уведомление о сохранённой заявке с одним идентификатором события.
+Native авторизация Temporal сейчас различает подтверждённую отмену и
+пробуждение Worker dispatch по NCP-26. Полномочие доставки новой заявки
+в точный Plan v2 не задано. Backend уже может определить маршрут по
+сохранённому ID события и текущему назначению.
+
+Рекомендуемый вариант — отдельный versioned тип уведомления для
+активного Plan v2, привязанный к единственному исходному
+`worker.coordination.requested` v1 и точным namespace, assignment и
+Workflow Run. В history хранится только ID события. Доверенный отправитель
+повторяет отправку с устойчивым ID, native auth-control проверяет запись,
+а Manager повторно проверяет права доступа по DOC-090 после разрешения
+маршрута. За пределами этого пути действуют прежние permissions
+и отдельный Gate любого производного Run.
+
+Альтернатива — доверенная доставка через отдельную Backend очередь
+рассмотрения. Вариант требует определить жизненный цикл получения и
+подтверждения, новый private контракт и точную привязку к активному
+Manager assignment.
+
+Приёмка покрывает повтор, отозванное или замещённое назначение,
+ошибочный namespace или Workflow Run, уже решённую заявку, потерю
+подтверждения доставки и отсутствие содержимого заявки в history.
+
+## NCP-28 — Защищённый первый вход Worker для доработки
+
+**ACCEPTED владельцем · рекомендованный вариант · 2026-11-25 · G03 S23/S25.** DOC-002 §9 требует
+новый WorkerRun для rework. DOC-007 и DOC-006 §4 задают закрытый перечень
+`runPurpose` без `REWORK`. Существующий защищённый первый вход PRIMARY
+проверяет отсутствие родительского запуска и номер первой попытки.
+Вход INDEPENDENT_QA предназначен для отдельного blind-first Review.
+Точная lineage нового rework Run и отдельная оценка Gate в Backend
+уже возможны. Не определена форма выдачи входа такого Run.
+
+Рекомендуемый вариант — закрепить за rework производный
+`PRIMARY` с обязательным `parentWorkerRunId`. Точное решение сверяется
+по внутренней lineage, а ContextPackageVersion, Task, критерии, Gate,
+модельный допуск, grant и бюджет берутся только из нового назначения.
+Связь должна перепроверяться при выдаче и повторном чтении закреплённого
+конверта. Внешние формы DOC-088 и публичный API сохраняются. Требуется
+уточнение DOC-006/DOC-007 и проверка правил native dispatch, replay и
+budget. Исходные полномочия, результат и QA evidence не наследуются.
+
+Альтернатива — новый версионированный `runPurpose: REWORK`.
+Потребуются отдельные compatibility и replay проверки для точных
+закреплённых версий DOC-007/DOC-088 и runtime.
+Приёмка покрывает неправильное решение или родителя, чужой tenant,
+закрытую Operation, свежесть собственного Gate, отдельные бюджет и grant,
+точный повтор и отсутствие исходного результата в новом входе.
+
+## NCP-27 — Передача решения Manager для первичного допуска Worker
+
+**ACCEPTED владельцем · рекомендованный вариант · 2026-11-25 · G03 S22/S23.** DOC-002 §2 поручает Manager
+выбор Worker. OD-22 требует его оценки по точным Task/Plan/Context
+и evidence. DOC-085 разрешает `plan-tasks` материализовать утверждённые
+задачи и вернуть OperationStatus. DOC-089 читает только уже готовое
+назначение. Для штатного producer нужен авторизованный способ передать
+решение Manager между материализацией задач и проверкой Backend.
+
+Рекомендуемый вариант — отдельная версионированная private команда
+передачи оценки Manager и предложенной версии WorkerDefinition.
+Запрос относится к одной одобренной PlanItem в активном Plan v2.
+Backend связывает ar2, nonce, assignment и Workflow Run с точной версией
+Task, PlanVersion, ContextPackageVersion и evidence. Он валидирует scope,
+доступ к источникам и актуальность решения. Повтор того же решения
+возвращает ссылку на сохранённый immutable факт, а изменение требует
+нового решения. Gate, grant, бюджет, lease, dispatch и допуск первого
+старта остаются командами доверенного Backend с отдельной Policy.
+В Temporal history передаются компактные ссылки.
+
+Альтернатива — версионированное доверенное хранилище решений с отдельной
+доставкой из Manager и чтением в Backend. Ей потребуются согласованные
+права записи, reconciliation доставки и схема тех же точных привязок.
+Обе схемы требуют уточнения карты DOC-068, private контракта, Registry и
+manifest. Публичная поверхность не требуется.
+
+Приёмка включает чужую Operation/попытку/tenant, отклонённый PlanItem,
+утративший актуальность Context/ACL/Policy, ошибку оценки, повтор после
+потери ответа, отсутствие гранта при одном лишь решении Manager и
+повторную сверку перед первым DOC-088 `READ_INPUT`.
+
+## NCP-26 — Пробуждение и повторное чтение dispatch в Plan v2
+
+**ACCEPTED владельцем · 2026-11-25 · G03 S23.** В приватном чтении по NCP-23 допускается
+записать READY в Temporal history. Если grant, Gate или lease теряют
+актуальность после READY, native auth-control отвергает команду schedule.
+До нового доверенного события replay снова получает тот же READY.
+После исчерпания окна опроса штатный Plan v2 ждёт сигнала отмены.
+Текущий native ingress разрешает `request_cancel` только для реальной
+отмены. Сверка после ACK обрабатывает терминальные исходы.
+
+Рекомендуемый вариант. Расширить native ingress и контракт Plan v2
+одним сигналом от доверенного Backend для повторного приватного чтения.
+Сигнал привязан к точной Operation, assignment и Workflow Run, допускается
+по текущей доменной записи и ключу дедупликации. Его эффект ограничен
+пробуждением и инвалидированием ещё не запланированного READY.
+Он не содержит Worker envelope, grant либо входных данных. Получение
+сигнала не является допуском. Новое чтение выполняется с новым ar2 nonce.
+Native проверка schedule, receipt и первый Gate остаются обязательными.
+Доверенный Backend публикует событие при появлении готовой работы или
+при сохранённой сверке устаревшего READY с отсутствующим стартом.
+Доставка повторяется идемпотентно. Отозванный Plan assignment нельзя
+пробудить. Для старых историй без сигнала порядок команд сохраняется.
+
+Альтернативы. Постоянный опрос увеличивает историю и не меняет уже
+записанный READY после отказа Workflow Task. Завершение с последующим
+запуском другого Workflow Run требует нового допуска, восстановления
+связей назначения и отдельного контракта переноса незавершённой работы.
+До решения сохранён текущий fail-closed путь.
+
+Приёмка перед включением. PostgreSQL и native Temporal воспроизводят
+READY → отзыв до schedule → отказ → доставка сигнала → повторное чтение.
+Отдельно проверяются ожидание после окна опроса, дубликат и чужой Workflow
+Run, отмена, устаревший сигнал и одновременная фактическая выдача Activity.
+Повтор не выдаёт новый Run или grant и не запускает уже выданный Run.
+History содержит только компактную ссылку и восстанавливается replay.
+Точные schema, роль публикатора и поведение в момент отзыва фиксируются
+в versioned private contract после решения владельца.
+
+## NCP-25 — Единственное событие подтверждённого старта WorkerRun
+
+**ACCEPTED владельцем · вариант A · 2026-11-25 · G03 S23.** DOC-055 v1.7 §C различает
+`STARTING` без подтверждённого начала исполнения и `RUNNING` с таким
+подтверждением. DOC-061 §6–8 связывает `worker_run.started` с фактическим
+стартом и атомарной записью проекции, истории и Outbox. Текущий доверенный
+путь `start_worker_run` пишет `worker_run.started` при переходе в `STARTING`.
+`worker_run.resumed` относится к возобновлению исполнения после ожидания.
+Штатные резерв бюджета Worker и приём Result требуют `RUNNING`.
+
+Вариант A, рекомендованный. Для нового защищённого входа публиковать один
+`worker_run.started` при подтверждении первой точной Activity и фиксации
+`RUNNING`. В событие входят утверждённые ссылки на Gate, Workflow и
+WorkerDefinition. У ранее записанного `STARTING` сохранять оригинальную
+историю и отдельно согласовать reconciliation. Повтор `READ_INPUT`
+возвращает тот же immutable envelope и доступный Result ID.
+
+Вариант B. Сохранить опубликованный факт допуска и утвердить отдельное
+каноническое событие подтверждения исполнения с правилом обработки
+старых строк. Потребуются явная версия схемы, Registry/manifest и проверка
+потребителей OpenAPI/AsyncAPI и Outbox.
+
+Оба варианта используют действующий NCP-22 и требуют актуальные ar2,
+receipt, Gate, grant, Policy и проверку отмены. Критерии приёмки включают
+отзыв и смену попытки, повтор и конкуренцию, откат проекции при ошибке
+истории или Outbox, сохранение ранее опубликованных событий и сквозной
+прогон PostgreSQL с native Temporal. Отдельного действия Worker не требуется.
+
+## NCP-24 — Чтение и решение по заявке координации в Manager Runtime
+
+**ACCEPTED владельцем · отдельные private actions · 2026-11-25 · G03 S24.** DOC-006 требует показать
+сохранённую заявку Manager и принять отдельное содержательное решение.
+DOC-008 уже описывает `aires.worker.coordination.requested.v1`. Событие
+предоставляет метаданные заявки. Текущая карта действий DOC-068 и
+контракты DOC-084/085/086 охватывают другие команды Manager. NCP-23
+относится к выдаче `WorkerDispatch`.
+
+Предлагаются отдельные версионированные private actions для чтения
+одной заявки `REQUESTED` и передачи решения по её точной версии.
+Допуск связывается с активным Plan v2, серверным assignment и точным
+Workflow Run. Backend проверяет ar2, nonce, текущую Policy для действия,
+tenant, ACL исходной заявки и каждого предоставляемого input ref.
+Backend учитывает неизменяемую запись ранее принятого решения и допускает
+выдачу текста заявки по проверенной классификации и правилам redaction.
+Доверенный сигнал о наличии
+заявки может содержать только идентификатор сохранённого события.
+Backend проверяет право чтения вновь при извлечении. Запись решения
+идемпотентна и относится к точному immutable запросу. Policy проверяет
+доступ отдельно до выдачи нового назначения.
+
+Альтернатива — оставить чтение и запись решения в доверенном Backend,
+передавая Manager только связанную с активным Workflow задачу на решение.
+Тогда потребуется утвердить точный private контракт такого обмена и
+полномочие Backend-публикатора. Для обеих схем требуются обновление
+DOC-068 и private контракта, exact routing, отказ чужому Workflow Run,
+проверки отмены/устаревания и идемпотентности. Заявка и сообщение о ней
+сами по себе подтверждают только запрос на рассмотрение.
+
+## NCP-23 — Передача готового Worker dispatch в Plan v2
+
+**ACCEPTED владельцем · private read · 2026-11-25 · G03 S22–S25.** NCP-22 разрешает Backend
+оформлять назначение и планировать Worker Activity в защищённом Plan Workflow.
+Действующая команда Manager `plan-tasks` из DOC-085 возвращает только
+`OperationStatus`. Дополнение v1.3 к DOC-068 v1.8 исключает выдачу grant
+и запуск Worker из её scope. DOC-088 обращается к уже назначенному WorkerRun. Нужен отдельный
+путь передачи точных ссылок штатному Plan v2.
+
+Предлагается отдельная версионированная внутренняя команда чтения готового
+назначения для уже привязанного активного Plan v2. Backend самостоятельно
+подготавливает grant, Gate и lease по действующим правилам, проверяет
+предшественников и сохраняет назначение. Manager получает ровно один
+готовый dispatch либо типизированный ответ ожидания с безопасным кодом.
+У запроса — точные Operation/Assignment/Workflow Run, подпись ar2, nonce
+и серверная проверка привязки. В ответе — пять существующих UUID
+`WorkerDispatch`, без Context, model profile, подписанных grant payload
+и полномочий создавать назначение или запускать Worker напрямую.
+
+Альтернатива — отдельное доверенное сообщение в связанный Plan v2
+с теми же ссылками через Temporal. Для неё требуются утверждение нового
+signal, право Backend-публикатора, проверка ingress и replay. Обе
+альтернативы сохраняют действия NCP-22 и приёмку первого старта.
+
+Затрагиваются DOC-068, версионированный private контракт Manager,
+Registry/manifest, native auth-control и replay. До включения — отказ
+Plan v1, cross-tenant и чужим Workflow Run, отменённой Operation,
+устаревшим Gate/grant/lease, отсутствие действий из Worker queue,
+повторы полученного назначения и проверка полного цикла.
+
+## NCP-22 — полномочия защищённого Worker dispatch и Platform API
+
+**ACCEPTED владельцем, вариант A · 2026-11-24 · G03 S22/S23.** Владелец
+согласовал отдельную Backend-роль и предложенный путь запуска
+в `PlanExecutionWorkflow`. NCP-21 утверждает семь действий
+DOC-088 для уже назначенного WorkerRun. DOC-068 v1.7 ограничивает действующую
+роль Platform API ранее утверждёнными операциями. ADR-129 §3.3 требует
+уточнить карту ролей и версионированный внутренний контракт до расширения
+полномочий. В действующем native режиме защищены Manager queue и receipts,
+привязанные к Operation и Workflow Run.
+
+**Утверждённый scope.** В защищённом `PlanExecutionWorkflow` разрешить
+один тип Worker Activity в `ai-res-workers`. Backend проверяет точные
+Task, WorkerRun, WorkerDefinition, ContextPackage, Gate, dispatch lease,
+Run grant, Workflow Run и Activity. Native auth-control проверяет
+привязку при планировании команды и сохраняет receipt фактической выдачи.
+Worker identity может опрашивать только свою Activity queue и отправлять
+heartbeat, завершение, отказ или отмену по точному receipt. При входе в
+Activity Backend повторно проверяет доступ и атомарно оформляет первый старт.
+
+Для команд DOC-088 используется отдельная техническая роль Backend
+`ai_res_worker_platform_api` с точечными EXECUTE на проверку назначения,
+допуск старта, чтение входа и запись Notice/Result. Роль действует
+с проверенной Worker identity, ar2/nonce, tenant scope, текущими Policy,
+Gate и grant. Native auth-control получает узкие действия для проверки
+команды и записи/проверки receipt. Выдача и отзыв grant остаются
+у доверенного Backend с независимой Policy. Checkpoint storage использует
+права `ai_res_checkpointer` по ADR-036. Изменения ограничены приватными
+границами. Отдельный допуск профиля, данных и расходов сохраняется.
+
+Альтернатива — точечные EXECUTE в существующей Backend-роли Platform API
+с общей границей SQL-полномочий Manager и Worker. Отдельная роль ограничивает
+эффект ошибки в одном из этих контуров. До проверки native Worker producer
+остаётся закрыт. Для приёмки нужны DOC-068, версионированный private
+контракт, Registry/manifest и проверки неверных очереди, identity,
+receipt, tenant, состояния Gate/grant и повторной доставки. Полный
+Activity-entry test должен пройти на связке PostgreSQL и native Temporal.
+
+## Решение по NCP-04 · 2026-11-24
+
+**ACCEPTED владельцем.** DOC-007 v1.1 переведён в BASELINED с сохранением
+формата Envelope, Notice и Result. Для нового Run Backend выбирает output
+schema по версии WorkerDefinition. Gate фиксирует хеш точной схемы,
+версии определения и wire contract. При выдаче lease и сохранении
+результата Backend разрешает только совпадающую версию. Готовность runtime
+определяется по отдельным проверкам S22/S23.
+
+По делегированию владельца закреплено прикладное правило ADR-191 для
+G-134. Запись `FACT`, `SOURCE_ASSERTION` или `CONCLUSION` требует хотя бы
+одну ссылку из доступного данному WorkerRun контекста. Manager и QA
+проверяют, достаточно ли материалов для конкретного вывода.
+
+## NCP-21 — узкий внутренний контракт Worker Runtime
+
+**Scope ACCEPTED владельцем, 2026-11-24.** Worker Runtime получает строго
+назначенный вход и может писать Notice, Result и checkpoints собственного
+WorkerRun через приватный Platform API. Каждое действие требует текущие
+Gate и grant. Checkpoint thread выводится из WorkerRun, а backend проверяет
+назначение, nonce и права. Допуск ограничен указанным Run и действиями.
+
+DOC-088 v0.1 **WORKING** описывает семь методов под `/internal/v1/worker-runs/`.
+Подпись ar2 использует отдельные Worker keys и audience `WORKER_PLATFORM_API`.
+Для pending writes сохраняются graph task ID и индекс записи. Размеры,
+границу списка, хранилище, auth scopes и настройку transport проверяет S23
+до подключения. Оформление контракта не является runtime acceptance.
+
+## NCP-20 — события и представление ошибок ReadinessEvaluation
+
+**ACCEPTED владельцем, 2026-11-24.** DOC-061 §14 требует отдельные факты
+`readiness_evaluation.requested`, `completed`, `blocked`, `stale` и
+`evaluator_error`. DOC-008 v1.6 описывает три legacy-события
+`aires.readiness_gate.*` с `gateResultId`. Событие
+`com.aires.worker_run.created.v1` из реестра состояния WorkerRun также
+требует схемы (NCP-11). Для legacy-события создания существует отдельный
+контракт `aires.worker.run.created.v1`.
+
+Решение владельца и реализация:
+
+- Добавить в DOC-008 каноническое `com.aires.worker_run.created.v1` по
+  действующему envelope ADR-054 и пять `com.aires.readiness_evaluation.*.v1`.
+  У событий оценки собственный ID агрегата, sequence и версия. Данные
+  ограничены tenant/project/operation/task/run refs, ID и номером оценки,
+  безопасными кодами, outcome/status и хешем снимка по событию. Для `stale`
+  допускается ссылка на следующую оценку. `evaluator_error` несёт код
+  причины без outcome. История WorkerRun связывает оценку отдельным
+  `worker_run.gate_evaluation_completed`. Legacy-типы и смысл `gateResultId`
+  по ADR-023 сохраняются для совместимости.
+- Уточнить DOC-056 и DTO истории DOC-050. При `COMPLETED` outcome и
+  `evaluatedAt` обязательны и содержат реальные значения. Для
+  `EVALUATOR_ERROR` outcome равен `null`, а `evaluatedAt` содержит реальное
+  время оценки, если оно известно, или `null`. Номер, ID и порядок оценки
+  сохраняются. DOC-050 v1.4 добавляет тип
+  `application/vnd.aires.readiness-history.v1+json` на существующий маршрут
+  с cursor/limit. Legacy JSON сохраняет прежнюю схему. Страница с ошибкой
+  при запросе legacy представления отвечает 406. DOC-056 v1.1 описывает
+  nullable-поля отдельно от v1.0.
+
+Вариант с legacy-событиями покрывает completed/blocked/stale и оставляет
+requested и evaluator_error без контракта. Проекция ошибки как `BLOCKED`
+с подставленным временем меняет смысл диагностики. Приёмка покрывает обе формы DTO, регистрацию и
+доставку всех новых типов, совместимость старых сообщений, tenant ACL,
+повтор доставки, порядок и отсутствие чувствительных данных.
 
 ## NCP-19 — передача защищённой записи Outbox в Backend
 

@@ -6,6 +6,7 @@ from temporalio.worker import Worker
 from ai_res.orchestration.activities import ManagerActivities, WorkerActivities
 from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, WORKER_TASK_QUEUE
 from ai_res.orchestration.platform_port import OperationPlatform
+from ai_res.orchestration.worker_execution import WorkerRunExecutor
 from ai_res.orchestration.workflows import OperationWorkflow
 
 
@@ -15,5 +16,6 @@ def manager_worker(client: Client, platform: OperationPlatform) -> Worker:
                   activities=[acts.acknowledge_operation_start, acts.record_operation_failure, acts.confirm_operation_cancellation])
 
 
-def worker_runtime_worker(client: Client) -> Worker:
-    return Worker(client, task_queue=WORKER_TASK_QUEUE, activities=[WorkerActivities().execute_worker_run])
+def worker_runtime_worker(client: Client, executor: WorkerRunExecutor | None = None, *, build_id: str | None = None) -> Worker:
+    return Worker(client, task_queue=WORKER_TASK_QUEUE, activities=[WorkerActivities(executor).execute_worker_run],
+                  build_id=build_id, disable_eager_activity_execution=build_id is not None)

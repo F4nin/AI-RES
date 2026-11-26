@@ -26,8 +26,8 @@ Local authentication MVP, opaque server-side sessions, CSRF, privileged TOTP MFA
 - `docs/architecture/AI_RES_Security_Architecture_v1.2.md` — §2
 - `docs/architecture/AI_RES_Secrets_and_Key_Management_v1.1.md` — §3, §4, §7
 - `docs/architecture/AI_RES_Threat_Model_v1.1.md` — §5 (сценарии для auth/ACL)
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §6; Дополнение v1.7
-- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` — §10
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §6; Дополнение v1.7
+- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` — §10
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (canonical версии и статусы); BASELINED ≠ реализовано, WORKING ≠ утверждено.
 

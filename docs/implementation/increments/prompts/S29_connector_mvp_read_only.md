@@ -21,7 +21,7 @@ Connector Platform: файлы, OpenAPI import, GitHub/GitLab read-only с check
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
 - `docs/architecture/AI_RES_External_Integrations_and_Project_Context_v1.2.md` — §2, §3, §5, §7, §8, §11, §13, §15
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §12 Connector Platform contract
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §12 Connector Platform contract
 - `docs/architecture/AI_RES_Source_and_Context_Lifecycle_v1.3.md` — Дополнение §2, §3
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (canonical версии и статусы); BASELINED ≠ реализовано, WORKING ≠ утверждено.

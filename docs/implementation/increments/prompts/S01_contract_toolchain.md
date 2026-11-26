@@ -21,7 +21,7 @@
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §4 Increment 1; §7; §8 (Contracts)
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §15 Contract compatibility and versioning; §17 Contract testing and quality gates; §18
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §15 Contract compatibility and versioning; §17 Contract testing and quality gates; §18
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (DOC-006/007/008/050/056/057), §5
 - `docs/architecture/AI_RES_Architecture_Baseline_Manifest_v1.9.json` — files[].sha256
 - `.claude/rules/api-and-contracts.md` — «OpenAPI/AsyncAPI toolchain»

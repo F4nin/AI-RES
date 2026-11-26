@@ -1,8 +1,10 @@
 """Private ar2 Manager and Plan commands under the actual scoped DB principal."""
 import json
-from asyncio import gather
+from asyncio import gather, sleep, timeout
+from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,13 +16,16 @@ from sqlalchemy import text
 from ai_res.api.platform_v2 import create_platform_v2_app
 from ai_res.application import platform_manager
 from ai_res.application.manager_intake import AuthorizedIntake, persist_manager_intake
+from ai_res.application.plan_approval_consumer import start_plan_approval_consumer
 from ai_res.application.plan_execution import prepare_plan_execution
+from ai_res.application.plan_task_preparation import prepare_plan_task_page
 from ai_res.application.platform_control import PlatformOperationControl
 from ai_res.db.session import UnitOfWork, create_session_factory
 from ai_res.modules.epics.manager_interactions import ManagerMessage
 from ai_res.modules.epics.manager_question_journal import ManagerQuestionJournal
 from ai_res.modules.epics.manager_questions import AnswerDisposition, QuestionAnswered, QuestionProposed
 from ai_res.modules.events import delivery
+from ai_res.modules.events.contract import EventContract
 from ai_res.modules.events.outbox_repository import OutboxRow
 from ai_res.modules.events.temporal_start import TemporalStartPublisher, assigned_start_request
 from ai_res.modules.iam.platform_credentials import (
@@ -35,18 +40,21 @@ from ai_res.modules.operations.execution_authority import OperationAssignments, 
 from ai_res.modules.operations.orchestration_service import OperationOrchestrationService
 from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot, PlanVersionRepository
 from ai_res.modules.tasks.repository import NewEpic, TaskRepository
-from ai_res.orchestration.contracts import START_DESTINATION, OperationRef, workflow_id_for
+from ai_res.orchestration.contracts import CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION, START_DESTINATION, OperationRef, workflow_id_for
 from ai_res.platform.clock import utc_now
 from ai_res.platform.ports import Effect, PolicyDecision, Principal
 from ai_res.platform.problems import ErrorCode, ProblemError
+from ai_res.platform.telemetry import build_tracer_provider
 
 from .test_repositories import ORG_A, PRJ_A, engine_for, world  # noqa: F401
 
 pytestmark = pytest.mark.postgres
 
 
-@pytest.mark.parametrize("use_context", [False, True])
-async def test_private_manager_can_draft_and_materialize_only_approved_tasks(world, engine_for, monkeypatch, use_context):  # noqa: F811
+@pytest.mark.parametrize(("use_context", "plan_major"), [
+    (False, CONTRACT_VERSION), (True, CONTRACT_VERSION), (False, PLAN_WORKFLOW_CONTRACT_VERSION),
+])
+async def test_private_manager_can_draft_and_materialize_only_approved_tasks(world, engine_for, monkeypatch, use_context, plan_major, tmp_path):  # noqa: F811
     actor_id = uuid4()
     with world.connect() as connection:
         connection.execute(
@@ -98,8 +106,8 @@ async def test_private_manager_can_draft_and_materialize_only_approved_tasks(wor
         intake_assignment = await bind(intake, intake_run)
         root, child, excluded = uuid4(), uuid4(), uuid4()
         specification = PlanSnapshot(goal="Approved plan", items=(
-            PlanItemSpec(id=root, title="Root", task_type="ANALYSIS"),
-            PlanItemSpec(id=child, title="Child", task_type="ANALYSIS", predecessors=(root,)),
+            PlanItemSpec(id=root, title="Root", task_type="ANALYSIS", acceptance_criteria=("Root done",)),
+            PlanItemSpec(id=child, title="Child", task_type="ANALYSIS", predecessors=(root,), acceptance_criteria=("Child done",)),
             PlanItemSpec(id=excluded, title="Excluded", task_type="ANALYSIS"),
         ), entries=(root, excluded))
         plans = PlanVersionRepository(uow.session)
@@ -108,8 +116,15 @@ async def test_private_manager_can_draft_and_materialize_only_approved_tasks(wor
         authorization = PolicyDecision(effect=Effect.ALLOW, reason_code="fixture", policy_version="test")
         decision = await plans.decide(ORG_A, PRJ_A, version, digest, principal, authorization,
                                       decision="APPROVE", approved=frozenset({root, child}), comment=None)
-        plan = await prepare_plan_execution(uow.session, ORG_A, PRJ_A, version, decision, correlation, dispatch_namespace="isolated-test")
+        plan = await prepare_plan_execution(
+            uow.session, ORG_A, PRJ_A, version, decision, correlation,
+            dispatch_namespace="isolated-test", workflow_contract_version=plan_major,
+        )
         plan_assignment = await bind(plan, plan_run)
+        if plan_major == PLAN_WORKFLOW_CONTRACT_VERSION:
+            await uow.session.execute(text("""
+                UPDATE platform.operation_execution_assignments SET start_admitted=true WHERE id=:assignment
+            """), {"assignment": plan_assignment})
 
     with world.connect() as connection:
         assignments = connection.execute("""
@@ -123,7 +138,8 @@ async def test_private_manager_can_draft_and_materialize_only_approved_tasks(wor
             delivery_row = OutboxRow(*row)
             request, operation_type = assigned_start_request(delivery_row)
             assert request.assignment_id == str(intake_assignment if operation_type == "MANAGER_MESSAGE" else plan_assignment)
-            assert assigned_input_digest(request) == bytes(digest)
+            major = plan_major if operation_type == "PLAN_EXECUTION" else CONTRACT_VERSION
+            assert assigned_input_digest(replace(request, contract_version=major)) == bytes(digest)
             with pytest.raises(delivery.PermanentDeliveryError):
                 TemporalStartPublisher.request_from(delivery_row)
 
@@ -252,12 +268,25 @@ async def test_private_manager_can_draft_and_materialize_only_approved_tasks(wor
             assert (await post(intake, intake_assignment, intake_run, save, context=True, **options)).status_code == 404
         assert (await post(plan, plan_assignment, plan_run, ack)).status_code == 200
         assert (await post(plan, plan_assignment, plan_run, prepare, itemIds=[str(excluded)])).status_code == 422
+        with monkeypatch.context() as expires_during_materialization:
+            offsets = iter((timedelta(0), ttl))
+            expires_during_materialization.setattr(platform_manager, "utc_now", lambda: utc_now() + next(offsets))
+            assert (await post(plan, plan_assignment, plan_run, prepare)).status_code == 401
+        with world.connect() as connection:
+            assert connection.execute("SELECT count(*) FROM work.tasks WHERE operation_id=%s", (plan,)).fetchone() == (0,)
+            assert connection.execute("""
+                SELECT count(*) FROM audit.audit_events WHERE object_id=%s AND action='PLAN_TASKS_MATERIALIZED'
+            """, (plan,)).fetchone() == (0,)
         tasks = await post(plan, plan_assignment, plan_run, prepare)
         assert tasks.status_code == 200, tasks.json()
         assert tasks.json()["status"] == "WAITING_FOR_DEPENDENCY"
         assert (await post(plan, plan_assignment, plan_run, prepare)).json() == tasks.json()
 
     with world.connect() as connection:
+        assert connection.execute("""
+            SELECT reason_code FROM operations.operation_events
+            WHERE operation_id=%s AND event_type='operation.waiting_for_dependency'
+        """, (plan,)).fetchall() == [("PLAN_TASKS_MATERIALIZED",)]
         digest_input = {"goal": "Draft", "scope": None, "primary_question": "Who will own the work?"}
         if issued is not None:
             digest_input["context_version_id"] = str(issued)
@@ -275,4 +304,82 @@ async def test_private_manager_can_draft_and_materialize_only_approved_tasks(wor
         assert connection.execute("SELECT count(*) FROM governance.manager_proposal_decisions").fetchone() == (0,)
         assert connection.execute("SELECT title,status FROM work.tasks ORDER BY title").fetchall() == [("Child", "PROPOSED"), ("Root", "PROPOSED")]
         assert connection.execute("SELECT count(*) FROM work.task_dependencies").fetchone() == (1,)
+        assert connection.execute("SELECT count(*) FROM agents.worker_runs").fetchone() == (0,)
+    if plan_major == PLAN_WORKFLOW_CONTRACT_VERSION:
+        await _assert_plan_task_preparation(world, api, plan, tmp_path, monkeypatch)
+
+
+async def _assert_plan_task_preparation(pg, api, plan, tmp_path, monkeypatch):
+    from ai_res.application import plan_task_preparation
+
+    def tasks():
+        with pg.connect() as connection:
+            return connection.execute("SELECT title,status,id FROM work.tasks ORDER BY title").fetchall()
+
+    (_, _, child), (_, _, root) = tasks()
+    with pg.connect("ai_res_platform_api", autocommit=False) as role:
+        role.execute("""
+            SELECT set_config('app.organization_id',%s,true),set_config('app.project_id',%s,true),
+                   set_config('app.platform_operation_id',%s,true),set_config('app.platform_action','plan.materialize_tasks',true)
+        """, (str(ORG_A), str(PRJ_A), str(plan)))
+        with pytest.raises(errors.InsufficientPrivilege):
+            role.execute("""
+                INSERT INTO work.task_events(event_id,task_id,aggregate_sequence,aggregate_version,event_type,schema_version,
+                   source,subject,occurred_at,correlation_id,actor_type,data)
+                VALUES (gen_random_uuid(),%s,2,3,'task.ready',1,'urn:aires:tasks','unused',now(),gen_random_uuid(),'SYSTEM','{}')
+            """, (root,))
+        role.rollback()
+    assert await prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="other-namespace", page_size=1) is None
+    async with UnitOfWork(api) as blocked:
+        await blocked.with_tenant(ORG_A, PRJ_A)
+        await blocked.session.execute(text("SELECT id FROM operations.operations WHERE id=:plan FOR UPDATE"), {"plan": plan})
+        async with timeout(2):
+            assert await prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="isolated-test", page_size=1) == plan
+        assert [status for _, status, _ in tasks()] == ["PROPOSED", "PROPOSED"]
+    async with UnitOfWork(api) as blocked:
+        await blocked.with_tenant(ORG_A, PRJ_A)
+        await blocked.session.execute(text("SELECT id FROM work.tasks WHERE id=:task FOR UPDATE"), {"task": root})
+        async with timeout(2):
+            assert await prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="isolated-test", page_size=1) == plan
+        assert [status for _, status, _ in tasks()] == ["PROPOSED", "PROPOSED"]
+
+    async def unavailable_audit(*_args):
+        raise RuntimeError("fixture audit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plan_task_preparation.SqlAuditWriter, "write", unavailable_audit)
+        with pytest.raises(RuntimeError, match="fixture audit unavailable"):
+            await prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="isolated-test", page_size=1)
+    assert [status for _, status, _ in tasks()] == ["PROPOSED", "PROPOSED"]
+
+    config = tmp_path / "approval.json"
+    config.write_text(json.dumps({
+        "scopes": [{"organization_id": str(ORG_A), "project_id": str(PRJ_A)}], "interval_seconds": 0.05,
+        "page_size": 1, "page_timeout_seconds": 2, "workflow_contract_version": PLAN_WORKFLOW_CONTRACT_VERSION,
+    }))
+    tracer = build_tracer_provider().get_tracer(__name__)
+    async with start_plan_approval_consumer(config, api, "isolated-test", tracer), timeout(5):
+        await gather(*(prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="isolated-test", page_size=1) for _ in range(2)))
+        while [status for _, status, _ in tasks()] != ["APPROVED", "READY"]:
+            await sleep(0.05)
+        async with UnitOfWork(api) as uow:
+            await uow.with_tenant(ORG_A, PRJ_A)
+            repository = TaskRepository(uow.session)
+            parent = await repository.get_task(root)
+            assert parent is not None
+            await repository.update_task(root, parent.row_version, status="COMPLETED")
+        while [status for _, status, _ in tasks()] != ["READY", "COMPLETED"]:
+            await sleep(0.05)
+    await gather(*(prepare_plan_task_page(api, ORG_A, PRJ_A, namespace="isolated-test", page_size=1) for _ in range(2)))
+    contract = EventContract.from_file(Path(__file__).resolve().parents[4] / "contracts/asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.7.yaml")
+    with pg.connect() as connection:
+        for task in (root, child):
+            rows = connection.execute("""
+                SELECT event_type,envelope FROM audit.outbox_events WHERE aggregate_id=%s ORDER BY aggregate_sequence
+            """, (task,)).fetchall()
+            assert [kind for kind, _ in rows] == ["task.created", "task.state.changed", "task.ready"]
+            for _, envelope in rows:
+                contract.check(envelope)
+        assert connection.execute("SELECT count(*) FROM audit.audit_events WHERE action='PLAN_TASK_PREPARED'").fetchone() == (4,)
+        assert connection.execute("SELECT status FROM operations.operations WHERE id=%s", (plan,)).fetchone() == ("WAITING_FOR_DEPENDENCY",)
         assert connection.execute("SELECT count(*) FROM agents.worker_runs").fetchone() == (0,)

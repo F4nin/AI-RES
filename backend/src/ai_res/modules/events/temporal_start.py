@@ -110,13 +110,17 @@ class AssignedTemporalStartPublisher:
         self, starter: AssignedOperationStarter, bind: Callable[[AssignedWorkflowInput, str, UUID], Awaitable[bool]],
         already_bound: Callable[[AssignedWorkflowInput, str], Awaitable[bool]],
         prepare: Callable[[AssignedWorkflowInput, str], Awaitable[bool]],
+        resolve: Callable[[AssignedWorkflowInput, str], Awaitable[AssignedWorkflowInput]] | None = None,
     ) -> None:
         self._starter, self._bind, self._already_bound = starter, bind, already_bound
         self._prepare = prepare
+        self._resolve = resolve
 
     async def publish(self, row: OutboxRow) -> None:
         request, operation_type = assigned_start_request(row)
         try:
+            if self._resolve is not None:
+                request = await self._resolve(request, operation_type)
             if not await self._prepare(request, operation_type):
                 return
             result = await self._starter.start(request, operation_type)

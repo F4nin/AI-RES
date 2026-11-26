@@ -90,13 +90,17 @@ class LLMRequest:
     tool_definitions_ref: str | None = None
     stream: bool = False
     traceparent: str | None = None
+    require_exact_profile: bool = False
 
     def __post_init__(self) -> None:
         _common(self.request_id, self.purpose, self.budget_scope, self.data_classification, self.traceparent)
         if not isinstance(self.model_profile_id, UUID):
             raise InvalidRequest("model_profile_id must be a UUID")
+        if type(self.require_exact_profile) is not bool:
+            raise InvalidRequest("require_exact_profile must be a boolean")
         if not self.messages or len(self.messages) > MAX_MESSAGES or not all(isinstance(m, Message) for m in self.messages):
             raise InvalidRequest(f"1-{MAX_MESSAGES} messages are required")
+        object.__setattr__(self, "messages", tuple(self.messages))
         for ref in (self.response_schema_ref, self.tool_definitions_ref):
             if ref is not None and not _ID.match(ref):
                 raise InvalidRequest("schema and tool references are short identifiers, not inline content")

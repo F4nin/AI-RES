@@ -20,8 +20,11 @@ hostssl temporal_db,temporal_visibility_db       temporal                 all   
 hostssl ai_res_db                                ai_res_checkpointer      all   scram-sha-256
 hostssl ai_res_db                                ai_res_migrator,ai_res_api,ai_res_platform_api,ai_res_outbox_dispatcher,ai_res_event_consumer,ai_res_auditor   all   scram-sha-256
 hostssl all                                      postgres                 all   scram-sha-256
-host    all                                      all                      all   reject
 HBA
+if [[ "${AI_RES_POSTGRES_ALLOW_WORKER_PLATFORM_API:-0}" == 1 ]]; then
+  printf '%s\n' 'hostssl ai_res_db                                ai_res_worker_platform_api all  scram-sha-256' >> "$PGDATA/pg_hba.conf.new"
+fi
+printf '%s\n' 'host    all                                      all                      all   reject' >> "$PGDATA/pg_hba.conf.new"
 mv "$PGDATA/pg_hba.conf.new" "$PGDATA/pg_hba.conf"   # atomic replace: never a half-written access policy
 exec postgres -c listen_addresses='*' -c password_encryption=scram-sha-256 -c unix_socket_directories=/var/run/postgresql \
   -c ssl=on -c ssl_cert_file=/run/pgtls/server.crt -c ssl_key_file=/run/pgtls/server.key -c ssl_min_protocol_version=TLSv1.2

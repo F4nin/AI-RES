@@ -1,5 +1,182 @@
 # CONTRACT_TRACEABILITY_MAP
 
+**G03 · NCP-30A/NCP-31A · ADR-280/281.** Утверждённые DOC-091v1.1 и DOC-068v1.14
+зеркальны canonical; Registry/manifestv1.18 согласованы. Новый приватный read receipt
+возвращает только FOUND+Result ID или WAITING для точного назначенного Run, no-store.
+Old action assignments неизменны;0123 разрешает action только новым Planv2 назначениям.
+Контрактные gates81passed +validators; binding/unknown selectors/tampered body/tenant
+refusals проверены.0124 — forward SQL envelope fix существующего runtimeProfileVersion,
+нового wire поля не вводит. NCP-32 не утверждён и не входит в реализацию.
+[Checkpoint](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md).
+
+**G03 · ADR-274 / DOC-055, DOC-068, DOC-088.** `PlanWorkerGrantPolicy`
+и `PlanPrimaryProducer` сохраняют существующие приватные границы: решение
+NCP-27, действия grant и durable budget. Изменений схем, ролей, миграций,
+public/private wire contracts и событий нет. Повторная Policy и идемпотентная
+запись проверены в PostgreSQL. [Отчёт S22](increments/S22_readiness_gate_REPORT.md#opencode--идемпотентный-grant-и-подготовка-budget).
+
+**G03 · ADR-256–258.** DOC-006 v1.11 уточняет rework PRIMARY в действующих
+DOC-007/DOC-088. DOC-089 v1.1 привязывает `plan.record_worker_readiness`
+к `governance.plan_worker_readiness_decisions` (0116). Native auth-control
+v1.7 проверяет `notify_worker_coordination_v1`. Сохранённое v1 событие
+и подтверждение `platform.plan_coordination_deliveries` связаны 0117.
+Публичный OpenAPI и AsyncAPI payload для этих трёх срезов прежние.
+
+**G03 · ADR-255 / DOC-090 и DOC-007.** Запрошенные evidence refs
+сверяются с Context двух Run. Для неподходящего кандидата действует
+существующий `OPERATION_NOT_READY`.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#сверка-версий-данных-кандидата-перед-одобрением).
+
+**G03 · ADR-254 / DOC-090.** Недоступный кандидат возвращает
+существующий `OPERATION_NOT_READY`. Подписанный повтор сохранённого
+решения использует прежнюю квитанцию.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-кандидата-до-записи-решения-manager).
+
+**G03 · ADR-253 / DOC-007 и DOC-090.** Общая модель сохраняет
+форму WorkerNotice и проверяет разрешённую проекцию предложения при
+чтении Manager. TLS-сценарий проверяет отказы для неизвестной версии,
+чужого проекта и запрещённых полей.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-проекции-doc-090-в-manager-runtime).
+
+**G03 · ADR-252 / DOC-008 и DOC-090.** Наблюдаемое событие
+`worker.coordination.requested` v1 связывается с теми же ссылками Plan,
+которые принимает подписанный DOC-090. Формы сообщений сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#маршрут-уведомления-о-заявке-к-активному-plan-v2).
+
+**G03 · ADR-251 / DOC-090.** `requestSha256` проверяется
+по сохранённому каноническому содержимому заявки при чтении и решении.
+Формы private команд и ответов сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#проверка-целостности-заявки-перед-policy).
+
+**G03 · ADR-250 / DOC-090 и DOC-068.** Подписанные чтение
+и запись решения используют прежние private actions. Изменён порядок
+транзакционных блокировок на стороне Backend.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#порядок-блокировок-команды-координации-manager).
+
+**G03 · ADR-249 / DOC-061.** Событие `worker_run.gate_evaluation_requested`
+использует ID сохранённой начальной оценки rework. Подготовка, запрос
+и завершение используют существующие события v1. Представление
+защищённого входа описано в предложении NCP-28.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельная-начальная-оценка-gate-для-доработки).
+
+**G03 · ADR-248 / DOC-061.** Существующие события
+`worker_run.created` и `worker_run.derived` получают корреляцию и
+причинную связь из точного сохранённого `worker_run.rework_required`.
+Версии схем и формы payload сохранены.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#создание-производного-run-по-решению-о-доработке).
+
+**G03 · ADR-247 / DOC-061.** Атомарная команда применяет
+существующий `worker_run.rework_required` v1 с точным Manager Review.
+Повтор возвращает идентификатор сохранённого события.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#атомарное-применение-standard-решения-manager).
+
+**G03 · ADR-246 / DOC-007, DOC-088 и domain event v1.** Защищённый
+`STORE_RESULT` сохраняет текущий WorkerResult и `worker_run.result_submitted`.
+Backend сверяет существующие поля события и результат для записи Review.
+Формы сообщений и их версии сохранены.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#обработка-подписанного-результата-qa).
+
+**G03 · ADR-245 / DOC-007 и DOC-088.** Первый вход независимого QA
+использует действующие формы запроса и `WorkerRuntimeInput`.
+Ответ привязан к точному Review и сохранённому blind-first конверту.
+[Evidence S25](increments/S25_independent_qa_rework_REPORT.md#первый-подписанный-вход-независимого-qa).
+
+**G03 · ADR-244 / DOC-088.** Первый подписанный READ_INPUT готовит
+и подтверждает точное назначение PRIMARY. Ответ строится по существующему
+`WorkerRuntimeInput` и выдаётся после commit.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#первый-подписанный-read_input-для-primary).
+
+**G03 · ADR-243 / DOC-007 и DOC-076.** Внутренний бюджетный запрос
+PRIMARY воспроизводится по сохранённому DOC-007 envelope.
+Штатные DTO DOC-088 и публичные контракты сохранили формы.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#два-бюджета-для-точного-запроса-primary).
+
+**G03 · ADR-242 / DOC-088.** Существующий `WorkerRuntimeInput`
+используется и для повтора `PRIMARY`. 0113 связывает конверт и
+модельные данные с точной попыткой. [Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подписанный-повтор-первичного-read_input).
+
+**G03 · ADR-241 / DOC-007, DOC-088.** Первичный конверт валидируется
+по DOC-007 и сохраняется с первым `RUNNING`. Существующий SQL-reader
+DOC-088 возвращает точный конверт для актуального receipt.
+[Evidence S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#первичный-конверт-из-утверждённого-planitem).
+
+**G03 · ADR-240 / DOC-089.** PostgreSQL-тест проходит от атомарной
+записи первичного Gate/lease/dispatch до подписанного чтения пяти UUID
+после commit. Проверен wake ADR-239 с тестовым транспортом.
+[Evidence S22](increments/S22_readiness_gate_REPORT.md#первичное-назначение-worker-в-одной-транзакции).
+
+**NCP-26 / ADR-239.** Private native auth-control v1.6.0
+`authorize-plan-dispatch-wake` сверяет идентификатор сохранённого
+события, Operation, Workflow Run и namespace. Temporal signal несёт
+UUID и опциональный идентификатор устаревшего назначения. Следующая
+команда остаётся чтением DOC-089, допуск проверяется отдельно.
+
+## G03 · продолжение S22–S25
+
+| Контракт | Реализация и evidence |
+|---|---|
+| DOC-055 / DOC-067, Gate Plan v2 | `issue_dispatch_lease` сверяет ресурсы Context, evidence Manager, бюджет Run и каждый вердикт с сохранённой оценкой `READY`. Проверяется перед выдачей lease и первым стартом. PostgreSQL-регрессия в `test_repositories.py`. |
+| DOC-055 §3.3–3.5 / DOC-018 §6, grant и бюджет | ADR-269 проверяет привязку и срок grant, точные ресурсы запечатанного Context и запись лимита до первичной оценки Plan v2. [Отчёт S22](increments/S22_readiness_gate_REPORT.md#проверка-grant-и-бюджетной-записи-в-первичном-gate). |
+| DOC-055 §C/D / DOC-061, повторная оценка | ADR-270 использует существующий `worker_run.gate_evaluation_requested` версии 1 для перехода BLOCKED → WAITING_FOR_GATE. PostgreSQL-тест валидирует запрос и завершение по AsyncAPI. [Отчёт S22](increments/S22_readiness_gate_REPORT.md#повторная-оценка-заблокированного-primary). |
+| DOC-089 v1.1 / DOC-061 §6, кандидат PRIMARY | ADR-271 потребляет сохранённое решение NCP-27. `worker_run.created` ссылается на `task.ready`, ID решения фиксируется в аудите. Контракт подписанной команды сохраняет отдельную запись оценки Manager. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подготовка-корневого-primary-из-решения-manager). |
+| DOC-055 §C / DOC-061 §6, подготовка PRIMARY | ADR-272 использует существующее `worker_run.preparation_started` и точную ссылку на создание. Цепочка проверяется при записи лимита в ожидающем Plan v2. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#переход-primary-к-подготовке-и-фиксация-лимита). |
+| DOC-055 §C/D / DOC-061 §6, первый Gate | ADR-273 связывает `worker_run.gate_evaluation_requested` с фактической оценкой и подтверждённой подготовкой. Новый запрос после технической ошибки причинно связан с завершением предыдущей оценки. AsyncAPI проверено на сохранённых событиях. [Отчёт S22](increments/S22_readiness_gate_REPORT.md#первый-gate-из-подтверждённого-preparing). |
+| DOC-088 v0.1, Worker checkpoints | Четыре POST-команды под Worker ar2. Действие, запрос и последняя выдача проверяются под блокировками. Отдельное хранилище сохраняет только состояние фиксированного графа и ID записанного результата. |
+| DOC-088 v0.1, input/result | HTTP-клиент Worker использует request-bound transport со свежим nonce на повтор. 0083 фиксирует scope первого входа. 0084–0085 реализуют `STORE_RESULT` под отдельной ролью и возвращают UUID immutable результата. Штатный input остаётся частью композиции. |
+| DOC-007 v1.1 и DOC-088 v0.1, `STORE_NOTICE` | 0087 принимает обычные Notice. 0089 с явными лимитами принимает три типа вложенных заявок, связывает Notice и `REQUESTED` и подтверждает точные повторы. Доставка Manager остаётся открыта. [ADR-212](ARCHITECTURE_DECISION_LOG.md#adr-212--вложенная-заявка-из-защищённого-workernotice) |
+| DOC-061 / DOC-008 v1.7, `worker_run.result_submitted` | 0085 фиксирует доменный факт и запись Outbox вместе с переходом `RESULT_SUBMITTED`. Канонический `contentChecksum` допускается только в этом событии и в формате SHA-256. |
+| DOC-007 v1.1, coordination | S24 валидирует типизированную команду, Manager/Policy и точную связь производного Run. Публичный API не добавлен. |
+| DOC-008 v1.7, `aires.worker.coordination.requested.v1` | 0088 привязывает метаданные события Outbox к immutable `REQUESTED` и точному tenant. `EventContract` проверяет реальный envelope по `$ref` / `allOf`. Штатное чтение Manager Runtime открыто по NCP-24. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарное-событие-заявки-координации) |
+| DOC-008 v1.7, `aires.worker.coordination.decision_recorded.v1` | 0090 записывает метаданные решения Manager и отдельной оценки Policy в том же потоке. Проверяются Outbox, аудит, повтор, tenant и совместимость предыдущих данных. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#события-решений-manager-и-policy) |
+| DOC-008 v1.7, `aires.worker.coordination.completed.v1` | 0091 фиксирует успешное завершение принятого дочернего Run по точному WorkerResult и Gate. Outbox содержит идентификаторы, код результата, версию, correlation и causation. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#событие-успешного-завершения-координации) |
+| DOC-006 §5 и DOC-088 v0.1, лимит незакрытых заявок | 0092 унифицирует расчёт Backend и подписанного `STORE_NOTICE`, освобождает место по подтверждённому успешному завершению и сохраняет проверку квоты под блокировкой исходного Run. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#общий-лимит-незакрытых-заявок) |
+| DOC-007 v1.1, QA и DOC-023/ADR-029 | S25 связывает Review и верификацию с конкретными Result/QA Run/Context версиями. Штатный запуск и дальнейшее применение открыты. |
+| DOC-055 §E, DOC-061 и DOC-008 v1.7, rework | 0093 связывает `worker_run.derived` с исходным `worker_run.rework_required`. Проверяются точный Review, сохранённый Result, согласованность истории и проектного Outbox. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-run-для-доработки) |
+| DOC-006 доп. v1.5, DOC-061 и DOC-008 v1.7, решение о доработке | 0094 требует явного решения Manager, Review и findings. Терминальный переход и канонический `worker_run.rework_required` сохраняются вместе с Outbox и аудитом. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#запись-решения-о-доработке) |
+| DOC-006 §9, DOC-055 §E, DOC-061 и ADR-029, `STANDARD` rework | 0095 позволяет `worker_run.rework_required` ссылаться на отдельный Manager Review с точным Result, текущим Context, actor и кодами причин при сохранённой отрицательной верификации `LOW`. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доработка-в-режиме-standard) |
+| DOC-002 §9, DOC-007 v1.1 и DOC-088 v0.1, результат QA | ADR-219 формирует `WorkerResult.outcome` из строгого QA draft только для `INDEPENDENT_QA`. Запись QA finding проверяет отдельный Run, Gate и точную evidence. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#результат-независимого-qa-из-langgraph) |
+| DOC-007 v1.1 и DOC-088 v0.1, допуск QA | ADR-220 сверяет `runPurpose`, `parentWorkerRunId` и `reviewId` с сохранённым Review. Plan v2 привязывает первый старт и защищённый повтор к этому снимку. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#привязка-защищённого-допуска-qa-к-review) |
+| DOC-002 дополнение §5 и DOC-007 v1.1, blind-first QA | ADR-221 собирает `WorkerRunEnvelope` из сохранённого Review, утверждённых критериев и точных ссылок на ContextPackageVersion QA. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#сборка-blind-first-входа-qa) |
+| DOC-007 v1.1 и DOC-088 v0.1, повтор QA | ADR-222 сохраняет `WorkerRunEnvelope`. ADR-223 добавляет приватный `READ_INPUT` для канонического снимка уже начатого QA при явно настроенном источнике допуска. Тест проверяет тело ответа по OpenAPI, точный вход и `existingResultId` штатным Worker-клиентом. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#приватный-http-повтор-входа-qa) |
+| S25 · ADR-229 | Resolver точного профиля проверяет живой QA grant, а 0102 перечитывает версию, lifecycle и лимиты перед ответом DOC-088. HTTP-тест подтверждает отказ при отзыве во время запроса. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#выбор-модели-для-выдачи-входа-qa). |
+| DOC-076 и DOC-088, точный маршрут Worker | ADR-224 применяет `modelProfileId` из защищённого входа к внутреннему `LLMGatewayPort`. Gateway перепроверяет профиль перед отправкой, Worker принимает результат только с назначенным ID. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#точный-профиль-модели-worker) |
+| DOC-076, состояние observed receipt | ADR-225 добавляет внутренние команды claim и закрытия подготовленной записи через Backend. Технический аудит фиксирует `DISPATCH_CLAIMED` и `NOT_DISPATCHED` с точным receipt. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#закрытие-допуска-модели-до-отправки) |
+| DOC-076 и DOC-088, назначенный QA и бюджет | ADR-226 связывает серверные данные DOC-088 и отдельное решение для фактического `LLMRequest` с резервом QA Run и продукта. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#резерв-бюджета-точной-попытки-qa) |
+| S23 · ADR-227 | Gateway передаёт фактический запрос и выбранный профиль до вызова транспорта. PostgreSQL-тест подтверждает резерв и списание на обоих уровнях. |
+| S23 · ADR-228 | После observed claim Gateway сверяет действующую модельную Policy и открытые резервы Run и продукта. 0101 проверяет актуальные receipt, Gate, grant, профиль и срок. PostgreSQL-тест подтверждает освобождение обоих резервов без вызова транспорта при отзыве grant с сохранением claim. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#повторная-проверка-перед-транспортом). |
+| S23 · ADR-230 | Точный QA prompt формируется из сохранённого DOC-007 envelope. PostgreSQL и gateway отклоняют подмену запроса и согласованную подмену конверта с digest. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#привязка-запроса-модели-к-сохранённому-конверту-qa). |
+| S23 · ADR-231 | 0103 записывает отпечаток запроса и допуска атомарно с бюджетом QA. SQL отклоняет одинаковые по сумме резервы другого запроса или другой Activity. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#сохранённая-привязка-резерва-модели). |
+| S23 · ADR-232 | Backend требует текущую запись observed claim для фактического запроса под общей блокировкой с проверкой Worker и резерва. При блокировке или смене поколения транспорт не вызывается. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#сверка-observed-claim-перед-отправкой). |
+| S23 · ADR-233 | Отмена во время claim закрывает известный PREPARED с аудитом. Сохранённый CLAIMED остаётся для сверки. PostgreSQL-тесты покрывают chat и streaming. [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#отмена-во-время-observed-claim). |
+
+**G03 · промежуточный срез.** DOC-008 v1.7 → отдельный поток событий
+ReadinessEvaluation → 0056 и Outbox. DOC-050 v1.4 → ACL-история с legacy и
+versioned media types. DOC-007 v1.1 и NCP-04 → серверная привязка точной
+схемы → SHA-256 в 0058 и проверка до lease/result. ADR-191 связывает
+классификацию findings с обязательными ссылками на evidence. DOC-088 v0.1 → Worker ar2
+и scope checkpoints. ADR-189 связывает existing `worker_run.started`
+с актуальным Gate в одной транзакции. PostgreSQL проверяет тело события
+через DOC-008. Вариант A NCP-22 → DOC-068 v1.8 → выделенная Backend-роль
+и одноразовый Worker nonce (0062). ADR-192 → WORKING
+`platform-native-auth-control.v1.yaml` v1.3.0 → подписанные команды admission,
+issuance и reply → 0063–0064, RLS, точечный EXECUTE и события аудита.
+ADR-193 → Go frontend и WORKING v1.4.0 → heartbeat без payload
+по последней выданной попытке и действующему grant (0065).
+ADR-194 → WORKING v1.5.0 → неизменяемая пара тип/major и хеш назначения
+(0066). Outbox сохраняет schema v1. Новый Worker dispatch требует Plan v2.
+ADR-195 → точный последний receipt в транзакции первого старта (0067).
+ADR-196 → подписанный `taskTokenSha256` для `READ_INPUT` и resolver
+0068. ADR-197 → точный существующий `existingResultId` DOC-088 при
+повторе Activity (0069). ADR-198 → перепроверка выдачи и Result
+в одной транзакции Worker Backend (0070). ADR-199 → повторная проверка
+выдачи и lease до первого старта (0071). ADR-200 → внутренняя сверка
+точного grant для действия `read_input`, включая срок lease. ADR-201 →
+точный `worker_run.read_input` в Policy и повторная сверка фактов после
+блокировок (0072). Публикация
+формата ar2 в рабочей версии DOC-088 и подключение
+штатного Plan producer относятся к дальнейшей интеграции.
+[S22](increments/S22_readiness_gate_REPORT.md), [S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md).
+
 **G02 · S17/S20/S21 VERIFIED.** Версионированные приватные контракты и
 публичные WORKING overlays проверены в [PR #36](https://github.com/F4nin/AI-RES/pull/36)
 с `make contracts-check` и 51 контрактным тестом. Сценарии Operation, Outbox
@@ -164,7 +341,7 @@ unsupported isolation/trigger readiness проверены actualPG111PASS. [О�
 | streamProjectEvents | GET /projects/{projectId}/events | SSE projection | event history: `operations.operation_events`, `agents.worker_run_events`, доменные event history (ADR-016); **не** `audit.outbox_events` (очередь доставки; у API нет USAGE на `audit`, DOC-069) | Last-Event-ID | все авторизованные; retention — WORKING | S12 · S12 — IMPLEMENTED/TESTED: `test_read_api` (SSE), ADR-092; G-114, G-118 |
 | getOperation | GET /operations/{operationId} | Operation | `operations.operations` (DDL) | — | — | S12 — IMPLEMENTED/TESTED: `test_read_api`; словарь initiator — G-112 |
 | requestOperationCancellation | POST /operations/{id}/cancel | Operation | `operations.operations` | Idempotency-Key | OperationCancelRequested | S12 — IMPLEMENTED/TESTED: `test_write_api`, `test_operation_cancellation`, `temporal/test_operation_workflow`; события `operation.cancel_requested`/`operation.cancelled`; ADR-091; G-117 |
-| listWorkerRunReadinessEvaluations | GET /worker-runs/{id}/readiness-evaluations | ReadinessEvaluation | `execution.readiness_evaluations` (DDL) | — | ReadinessGate* (`gateResultId` → DR-04) | S22 |
+| listWorkerRunReadinessEvaluations | GET /worker-runs/{id}/readiness-evaluations | ReadinessEvaluation | `execution.readiness_evaluations` (DDL) | — | ReadinessGate* (`gateResultId` → DR-04) | S22, OpenAPI v1.4 и versioned history DTO |
 
 ## AsyncAPI v1.6 (78 сообщений) — группы
 
@@ -172,7 +349,7 @@ unsupported isolation/trigger readiness проверены actualPG111PASS. [О�
 |---|---|---|---|
 | Operation (16) | OperationAccepted…OperationWaitingForHuman, OperationFailedV1, OperationStateChanged, OperationChildCreated | `operations.operations`, `operations.operation_events` | S10, S12 |
 | WorkerRun (26) | WorkerRunCreated…WorkerRunWaitingForHuman, WorkerRunFailedV1, WorkerResultSubmitted (`WorkerRunAccepted` — deprecated, AsyncAPI info) | `agents.worker_runs`, `agents.worker_run_events`, `agents.worker_results` (DDL отсутствует — DR-09) | S14, S23 |
-| Readiness Gate (3) | ReadinessGateBlocked/Completed/Stale | `execution.readiness_evaluations`, `execution.readiness_check_results` | S22 |
+| Readiness Gate | ReadinessGateBlocked/Completed/Stale (legacy), отдельный ReadinessEvaluation aggregate в DOC-008 v1.7 | `execution.readiness_evaluations`, `execution.readiness_check_results` | S22 |
 | Task / Plan / Epic / Project (14) | TaskCreated…TaskStateChanged, PlanVersion*, PlanReplanned, EpicCreated, EpicGoalUpdated, ProjectCreated | ADR-016 | S09, S21 |
 | Requirements / Sources / Impact (5) | RequirementVersionCreated, SourceVersionIngested, SourceChangeDetected, ImpactAssessmentCompleted, ImpactRevalidationRequired | ADR-016 | S09, S27, S30 |
 | Artifact / CR / Baseline (7) | ArtifactVersionCreated, ArtifactValidationCompleted, ArtifactApproved, ArtifactPublished, ChangeRequestCreated/Approved, BaselineCreated | ADR-016 | S31 |
@@ -244,3 +421,18 @@ Public API/events/schema mirrors/private control wire неизменны. Host0.
 `work.plans.last_version` CAS + `work.plan_versions` →
 `aires.plan.version.proposed.v1` и audit в одной транзакции. Проверки в
 `test_planning_http.py`, `test_manager_http.py` и сетевом native-кандидате.
+
+
+### G03 · DOC-089 и подтверждённый старт
+
+| Scope | Источник и реализация | Evidence |
+|---|---|---|
+| Чтение dispatch Plan v2 | DOC-089, DOC-068 v1.9, `platform_v2.py`, `platform_control.py`, 0105 | Signed HTTP с PostgreSQL для активного и чужого Workflow, Plan v1, nonce, неизменного повтора и ожидания |
+| Подтверждение первого WorkerRun | DOC-055 v1.8, DOC-057 v1.3, DOC-061 v1.5, `readiness_dispatch.py`, 0106 | Событие v1 с точными ссылками, атомарный scope входа, проекция, audit и Outbox. Штатный `READ_INPUT` остаётся в интеграции |
+
+
+### G03 · DOC-090
+
+| Scope | Источник и реализация | Evidence |
+|---|---|---|
+| Точная заявка и решение Manager | NCP-24, DOC-068 v1.10, DOC-090, 0111, `manager_coordination_control.py`, `platform_v2.py`, `platform_control_client.py` | ar2/ACL PostgreSQL и TLS. Изолированы неизменяемое решение, отдельная Policy и каждый последующий Gate. |

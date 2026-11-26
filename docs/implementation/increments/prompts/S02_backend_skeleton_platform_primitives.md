@@ -21,7 +21,7 @@
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §4 Increment 2; §5 Required API and DTO behavior; §6
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §5 Общие HTTP правила; §6; §14 Audit, trace and correlation; §16 Error taxonomy
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §5 Общие HTTP правила; §6; §14 Audit, trace and correlation; §16 Error taxonomy
 - `docs/architecture/AI_RES_Persistence_Implementation_Blueprint_v1.0.md` — §3 Обязательная структура репозитория
 - `docs/architecture/AI_RES_Observability_Architecture_v1.2.md` — §6 Корреляция и taxonomy; §8
 - `docs/architecture/AI_RES_Identity_Access_Control_v1.5.md` — §2 Слои контроля; §7

@@ -114,7 +114,7 @@ func permittedManagerActivity(workflowType, activityType string) bool {
 			return true
 		case "complete_manager_intake":
 			return workflowType == "ManagerIntakeWorkflow"
-		case "prepare_plan_tasks":
+		case "prepare_plan_tasks", planDispatchReadActivity, managerReviewActivity, managerReceiptActivity:
 			return workflowType == "PlanExecutionWorkflow"
 		}
 	}
@@ -209,7 +209,9 @@ func (c *nativeAuthorizationClient) interceptPoll(ctx context.Context, request a
 			return nil, status.Error(codes.PermissionDenied, "task scope denied")
 		}
 	case *workflowservice.PollActivityTaskQueueRequest:
-		if !permittedManagerPoll(claims.Subject, poll.GetNamespace(), poll.GetTaskQueue()) || !exactActivityPoll(poll) {
+		valid := validWorkerPoll(claims.Subject, poll) && discardPollerCompatibilityFields(poll.ProtoReflect()) &&
+			allowedFields(poll.ProtoReflect(), "namespace", "task_queue", "identity", "task_queue_metadata", "worker_version_capabilities")
+		if !valid && (!permittedManagerPoll(claims.Subject, poll.GetNamespace(), poll.GetTaskQueue()) || !exactActivityPoll(poll)) {
 			return nil, status.Error(codes.PermissionDenied, "task scope denied")
 		}
 	default:
@@ -244,7 +246,15 @@ func (c *nativeAuthorizationClient) interceptPoll(ctx context.Context, request a
 		if len(polled.GetTaskToken()) == 0 {
 			return result, nil
 		}
-		if permittedManagerActivity(polled.GetWorkflowType().GetName(), polled.GetActivityType().GetName()) &&
+		if claims.Subject == worker {
+			accepted, available := c.registerWorkerPoll(ctx, polled)
+			if accepted {
+				return result, nil
+			}
+			if available {
+				return nil, status.Error(codes.PermissionDenied, "task scope denied")
+			}
+		} else if permittedManagerActivity(polled.GetWorkflowType().GetName(), polled.GetActivityType().GetName()) &&
 			c.registerPolledTask(ctx, polled.GetWorkflowExecution(), polled.GetTaskToken(), "ACTIVITY") {
 			return result, nil
 		}

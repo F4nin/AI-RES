@@ -1,7 +1,7 @@
 # Only used by the isolated --native-runtime smoke check.
 services:
   candidate-native:
-    image: ai-res/temporal-native:g02-local
+    image: ${G02_NATIVE_RUNTIME_IMAGE:-ai-res/temporal-native:g02-local}
     environment: !reset {}
     networks:
       data: {aliases: [temporal-data]}

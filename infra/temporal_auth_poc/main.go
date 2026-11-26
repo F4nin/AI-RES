@@ -91,7 +91,7 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 		}
 	case workflowRPC + "DescribeNamespace":
 		if request, ok := target.Request.(*workflowservice.DescribeNamespaceRequest); ok &&
-			(claims.Subject == operator || (a.native != nil && claims.Subject == manager)) &&
+			(claims.Subject == operator || (a.native != nil && (claims.Subject == manager || claims.Subject == worker))) &&
 			request.GetNamespace() == namespace && allowedFields(request.ProtoReflect(), "namespace") {
 			return allow, nil
 		}
@@ -142,6 +142,29 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 		}
 	case workflowRPC + "SignalWorkflowExecution":
 		if request, ok := target.Request.(*workflowservice.SignalWorkflowExecutionRequest); ok && a.native != nil &&
+			claims.Subject == dispatcher && target.Namespace == namespace {
+			intent, exact := exactPlanDispatchWake(request, namespace)
+			if exact {
+				accepted, available := a.native.checkExecutionAuthority(ctx, "authorize-plan-dispatch-wake", intent)
+				if !available {
+					return deny, serviceerror.NewUnavailable("plan dispatch wake authorization unavailable")
+				}
+				if accepted {
+					return allow, nil
+				}
+			}
+			notice, exact := exactPlanCoordinationNotice(request, namespace)
+			if exact {
+				accepted, available := a.native.checkExecutionAuthority(ctx, "authorize-plan-coordination-notice", notice)
+				if !available {
+					return deny, serviceerror.NewUnavailable("coordination notice authorization unavailable")
+				}
+				if accepted {
+					return allow, nil
+				}
+			}
+		}
+		if request, ok := target.Request.(*workflowservice.SignalWorkflowExecutionRequest); ok && a.native != nil &&
 			claims.Subject == cancellation && target.Namespace == namespace {
 			intent, exact := exactBoundCancellation(request, namespace)
 			if exact {
@@ -157,8 +180,8 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 	case workflowRPC + "RespondWorkflowTaskCompleted":
 		if a.native != nil {
 			if request, ok := target.Request.(*workflowservice.RespondWorkflowTaskCompletedRequest); ok &&
-				claims.Subject == manager && target.Namespace == namespace && a.native.allowWorkflowCompletion(ctx, request) {
-				return allow, nil
+				claims.Subject == manager && target.Namespace == namespace {
+				return assignedTaskDecision(a.native.allowWorkflowCompletion(ctx, request))
 			}
 			return deny, nil
 		}
@@ -175,15 +198,33 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 		}
 	case workflowRPC + "RespondActivityTaskCompleted":
 		if a.native != nil {
-			if request, ok := target.Request.(*workflowservice.RespondActivityTaskCompletedRequest); ok &&
-				claims.Subject == manager && target.Namespace == namespace && a.native.allowActivityCompletion(ctx, request) {
-				return allow, nil
+			if request, ok := target.Request.(*workflowservice.RespondActivityTaskCompletedRequest); ok && target.Namespace == namespace {
+				if claims.Subject == worker {
+					return assignedTaskDecision(a.native.completeWorker(ctx, request))
+				}
+				if claims.Subject == manager {
+					return assignedTaskDecision(a.native.allowActivityCompletion(ctx, request))
+				}
 			}
 		}
 	case workflowRPC + "RespondActivityTaskFailed":
-		if request, ok := target.Request.(*workflowservice.RespondActivityTaskFailedRequest); ok && a.native != nil &&
-			claims.Subject == manager && a.native.allowActivityFailure(ctx, request) {
-			return allow, nil
+		if request, ok := target.Request.(*workflowservice.RespondActivityTaskFailedRequest); ok && a.native != nil {
+			if claims.Subject == worker && target.Namespace == namespace {
+				return assignedTaskDecision(a.native.failWorker(ctx, request))
+			}
+			if claims.Subject == manager && a.native.allowActivityFailure(ctx, request) {
+				return allow, nil
+			}
+		}
+	case workflowRPC + "RespondActivityTaskCanceled":
+		if request, ok := target.Request.(*workflowservice.RespondActivityTaskCanceledRequest); ok && a.native != nil &&
+			claims.Subject == worker && target.Namespace == namespace {
+			return assignedTaskDecision(a.native.cancelWorker(ctx, request))
+		}
+	case workflowRPC + "RecordActivityTaskHeartbeat":
+		if request, ok := target.Request.(*workflowservice.RecordActivityTaskHeartbeatRequest); ok && a.native != nil &&
+			claims.Subject == worker && target.Namespace == namespace {
+			return assignedTaskDecision(a.native.heartbeatWorker(ctx, request))
 		}
 	case workflowRPC + "PollWorkflowTaskQueue":
 		if a.native != nil {
@@ -200,7 +241,8 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 	case workflowRPC + "PollActivityTaskQueue":
 		if a.native != nil {
 			if request, ok := target.Request.(*workflowservice.PollActivityTaskQueueRequest); ok &&
-				permittedManagerPoll(claims.Subject, target.Namespace, request.GetTaskQueue()) {
+				(permittedManagerPoll(claims.Subject, target.Namespace, request.GetTaskQueue()) ||
+					target.Namespace == namespace && validWorkerPoll(claims.Subject, request)) {
 				return allow, nil
 			}
 			return deny, nil
@@ -211,6 +253,16 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 		}
 	}
 	return deny, nil
+}
+
+func assignedTaskDecision(accepted bool, available bool) (authorization.Result, error) {
+	if !available {
+		return authorization.Result{Decision: authorization.DecisionDeny}, serviceerror.NewUnavailable("task authorization unavailable")
+	}
+	if accepted {
+		return authorization.Result{Decision: authorization.DecisionAllow}, nil
+	}
+	return authorization.Result{Decision: authorization.DecisionDeny}, nil
 }
 
 func exactFixtureHistory(request *workflowservice.GetWorkflowExecutionHistoryRequest) bool {

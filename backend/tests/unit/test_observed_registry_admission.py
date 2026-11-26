@@ -83,7 +83,7 @@ class Guard:
 
 async def fixture():
     p = (await load_model_registry(Session(row()))).resolve(UUID(int=110), NOW)
-    request = SimpleNamespace(request_id="request-1", model_profile_id=p.id)
+    request = SimpleNamespace(request_id="request-1", model_profile_id=p.id, require_exact_profile=False)
     versions = ManagedVersions("a" * 40, p.id, 1, "b" * 64, "c" * 64, None)
     return p, request, versions
 

@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Add. v1.1 Inc. 15 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: PENDING_DEPS.** Исполнять только после перевода всех зависимостей в DONE.
+> **СТАТУС ПРОМПТА: IN_PROGRESS в составе G03.** Для группы применяется §11 AGENTS.md, для отдельного поручения действуют зависимости из §4.
 
 ## 1. Роль и полномочия
 
