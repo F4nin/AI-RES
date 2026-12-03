@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import psycopg
+from ai_res.orchestration.activities import ManagerActivities
 from ai_res.orchestration.client import OperationStarter, StartOutcome
 from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, OperationRef, OperationState, OperationWorkflowInput, OperationWorkflowResult, workflow_id_for
 from ai_res.orchestration.workers import manager_worker
@@ -27,7 +28,7 @@ from temporalio.api.workflowservice.v1 import (
 )
 from temporalio.client import Client, WorkflowHistory
 from temporalio.service import RPCError, RPCStatusCode, TLSConfig
-from temporalio.worker import Replayer
+from temporalio.worker import PollerBehaviorSimpleMaximum, Replayer, Worker
 from tests.integration.temporal.fakes import FakePlatform
 
 NAMESPACE = "ai-res"
@@ -263,8 +264,18 @@ async def rollback(manifest: dict) -> None:
     waiting = Run(**manifest["pending"])
     handle = client.get_workflow_handle(waiting.workflow_id, run_id=waiting.run_id, result_type=OperationWorkflowResult)
     fixture = FakePlatform()
+    activities = ManagerActivities(fixture)
+    # The restored worker starts with an empty cache. Poll all four normal
+    # partitions of stock Temporal 1.29.7.
+    worker = Worker(
+        client, task_queue=MANAGER_TASK_QUEUE, workflows=[OperationWorkflow],
+        activities=[activities.acknowledge_operation_start, activities.record_operation_failure,
+                    activities.confirm_operation_cancellation],
+        max_cached_workflows=0,
+        workflow_task_poller_behavior=PollerBehaviorSimpleMaximum(4),
+    )
     try:
-        async with asyncio.timeout(35), manager_worker(client, fixture):
+        async with asyncio.timeout(35), worker:
             result = await handle.result()
     except TimeoutError:
         # Report only event names/positions and pending-task metadata. No payloads or tokens.
