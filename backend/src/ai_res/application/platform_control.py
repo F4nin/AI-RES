@@ -7,8 +7,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ai_res.application.manager_coordination_control import AssignedCoordinationCommand, ManagerCoordinationControl
+from ai_res.application.manager_coordination_control import AssignedCoordinationCommand, AssignedCoordinationEventCommand, ManagerCoordinationControl
 from ai_res.application.manager_readiness_control import ManagerReadinessControl, RecordedPlanWorkerDecision
+from ai_res.application.manager_readiness_input import ManagerReadinessInputControl
 from ai_res.application.manager_worker_result_receipt import AssignedWorkerResultReceiptCommand, ManagerWorkerResultReceiptControl
 from ai_res.application.manager_worker_review_control import AssignedWorkerReviewCommand, ManagerWorkerReviewControl
 from ai_res.application.platform_manager import AssignedManagerInput, ManagerCredentialExpired, execute_manager_command
@@ -47,6 +48,10 @@ class PlatformOperationCommand:
     readiness: PlanWorkerReadinessDecision | None = None
     worker_review: AssignedWorkerReviewCommand | None = None
     worker_receipt: AssignedWorkerResultReceiptCommand | None = None
+    coordination_event_id: UUID | None = None
+    readiness_input_hash: str | None = None
+    wake_event_id: UUID | None = None
+    source_worker_run_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +65,14 @@ class PlatformOperationControl:
         self, factory: async_sessionmaker[AsyncSession], *, failure_codes: frozenset[str],
         coordination: ManagerCoordinationControl | None = None, readiness: ManagerReadinessControl | None = None,
         worker_review: ManagerWorkerReviewControl | None = None, worker_receipt: ManagerWorkerResultReceiptControl | None = None,
+        readiness_input: ManagerReadinessInputControl | None = None,
     ) -> None:
         self._factory = factory
         self._nonces = PlatformRequestNonceStore(factory)
         self._failure_codes = failure_codes
         self._coordination = coordination
         self._readiness = readiness
+        self._readiness_input = readiness_input
         self._worker_review = worker_review
         self._worker_receipt = worker_receipt
 
@@ -96,9 +103,14 @@ class PlatformOperationControl:
                 return await self._read_worker_dispatch(credential, command, correlation_id)
             if command.action is PlatformAction.RECORD_WORKER_READINESS:
                 return await self._record_worker_readiness(credential, command, correlation_id)
+            if command.action is PlatformAction.READ_WORKER_READINESS_INPUT:
+                return await self._read_worker_readiness_input(credential, command, correlation_id)
+            if command.action is PlatformAction.READ_COORDINATION_EVENT:
+                return await self._read_coordination_event(credential, command, correlation_id)
             if command.action is PlatformAction.READ_WORKER_RESULT_RECEIPT:
                 return await self._execute_worker_receipt(credential, command, correlation_id)
-            if command.action in {PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW}:
+            if command.action in {PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW,
+                                  PlatformAction.RECORD_QA_RESULT_REVIEW}:
                 return await self._execute_worker_review(credential, command, correlation_id)
             if command.coordination is not None:
                 return await self._execute_coordination(credential, command, correlation_id)
@@ -176,12 +188,51 @@ class PlatformOperationControl:
                 )
             if execution is not None:
                 try:
-                    return await self._readiness.record(credential, execution, command.workflow_id, command.workflow_run_id, command.readiness)
+                    return await self._readiness.record(
+                        credential, execution, command.workflow_id, command.workflow_run_id, command.readiness,
+                        input_control=self._readiness_input, input_hash=command.readiness_input_hash,
+                    )
                 except ProblemError as error:
                     if error.code not in {ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.ACCESS_DENIED}:
                         raise
         await self.record_auth_failure(PlatformAuthFailure.ASSIGNMENT_DENIED, correlation_id)
         raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Readiness decision unavailable.")
+
+    async def _read_worker_readiness_input(
+        self, credential: VerifiedPlatformCredential, command: PlatformOperationCommand, correlation_id: UUID,
+    ) -> dict[str, object]:
+        if self._readiness_input is not None and self._readiness is not None:
+            async with UnitOfWork(self._factory) as uow:
+                bound = await OperationAssignments(uow.session).resolve(
+                    credential.assignment_id, command.operation_id, command.workflow_id, command.workflow_run_id, command.action,
+                )
+            if bound is not None:
+                try:
+                    return await self._readiness_input.read(credential, bound, command.workflow_id, command.workflow_run_id)
+                except ProblemError as error:
+                    if error.code not in {ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.ACCESS_DENIED}:
+                        raise
+        await self.record_auth_failure(PlatformAuthFailure.ASSIGNMENT_DENIED, correlation_id)
+        raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Readiness input unavailable.")
+
+    async def _read_coordination_event(
+        self, credential: VerifiedPlatformCredential, command: PlatformOperationCommand, correlation_id: UUID,
+    ) -> dict[str, object]:
+        if self._coordination is not None and command.coordination_event_id is not None:
+            async with UnitOfWork(self._factory) as uow:
+                bound = await OperationAssignments(uow.session).resolve(
+                    credential.assignment_id, command.operation_id, command.workflow_id, command.workflow_run_id, command.action,
+                )
+            if bound is not None:
+                event = AssignedCoordinationEventCommand(command.operation_id, command.workflow_id, command.workflow_run_id,
+                                                         command.coordination_event_id)
+                try:
+                    return await self._coordination.read_event(credential, event, bound.operation)
+                except ProblemError as error:
+                    if error.code not in {ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.ACCESS_DENIED}:
+                        raise
+        await self.record_auth_failure(PlatformAuthFailure.ASSIGNMENT_DENIED, correlation_id)
+        raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Coordination event not found.")
 
     async def _execute_coordination(
         self, credential: VerifiedPlatformCredential, command: PlatformOperationCommand, correlation_id: UUID,
@@ -207,6 +258,15 @@ class PlatformOperationControl:
         self, credential: VerifiedPlatformCredential, command: PlatformOperationCommand, correlation_id: UUID,
     ) -> AssignedWorkerDispatch:
         async with UnitOfWork(self._factory) as uow:
+            # Transaction-local routing inputs do not authorize access. The
+            # existing SQL entry point validates the assignment and wake.
+            if command.wake_event_id is not None or command.source_worker_run_id is not None:
+                if command.wake_event_id is None or command.source_worker_run_id is None:
+                    raise ProblemError(ErrorCode.VALIDATION_ERROR, "Active HANDOFF requires both references.")
+                await uow.session.execute(text("""
+                    SELECT set_config('app.plan_dispatch_wake_id',:wake,true),
+                           set_config('app.plan_dispatch_source_run_id',:source,true)
+                """), {"wake": str(command.wake_event_id), "source": str(command.source_worker_run_id)})
             ready = (await uow.session.execute(text("""
                 SELECT dispatch_id,worker_run_id,evaluation_id,grant_id
                 FROM platform.read_assigned_plan_worker_dispatch(:assignment,:operation,:workflow,:run)

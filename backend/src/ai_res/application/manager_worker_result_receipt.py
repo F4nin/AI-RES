@@ -3,8 +3,9 @@
 WAITING attests only absence of a saved receipt, including before first start.
 FOUND additionally requires the guarded submission function's persisted WORKER
 fact, checksum and native admitted start/input binding. The private submission
-receipt table remains inaccessible to the API pool. No liveness, verification,
-human approval, new model call, Run, grant or state transition is supplied.
+receipt table remains inaccessible to the API pool. In opt-in mode TERMINAL
+confirms a committed reconciliation of this exact Run and dispatch. This
+control only reads and applies the existing Manager receipt Policy.
 """
 
 import asyncio
@@ -19,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import context_evidence_refs, context_resources_current, worker_context_resources
+from ai_res.application.reconcile_worker_activity import WORKER_ACTIVITY_RECONCILED
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.context.repository import ContextRepository
 from ai_res.modules.iam.platform_credentials import PlatformAction, VerifiedPlatformCredential
@@ -43,6 +45,7 @@ class AssignedWorkerResultReceiptCommand:
     worker_run_id: UUID
     worker_dispatch_assignment_id: UUID
     readiness_evaluation_id: UUID
+    include_terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -57,6 +60,7 @@ class WorkerResultReceiptPolicyInput:
     resources: frozenset[str]
     worker_result_id: UUID | None
     facts_hash: str
+    terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -125,6 +129,8 @@ class ManagerWorkerResultReceiptControl:
                             "status": "WAITING" if current.worker_result_id is None else "FOUND"}
                 if current.worker_result_id is not None:
                     response["workerResultId"] = str(current.worker_result_id)
+                elif current.terminal:
+                    response["status"] = "TERMINAL"
                 # All content and mutable authority stays inside this transaction.
                 if min(grant.expires_at, credential.expires_at) <= utc_now():
                     raise _hidden()
@@ -251,6 +257,19 @@ class ManagerWorkerResultReceiptControl:
             native_hash = canonical_hash({"eventId": str(submitted[0]), "resultId": str(result.id), "checksum": bytes(result.payload_hash).hex()})
         elif run.result_ref is not None:
             raise _hidden()
+        terminal = False
+        if command.include_terminal and started and result_id is None and run.status in {"FAILED", "TIMED_OUT"}:
+            terminal = await session.scalar(text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM agents.worker_run_events
+                    WHERE worker_run_id=:run AND actor_type='SYSTEM' AND correlation_id=:correlation
+                      AND aggregate_sequence=:sequence AND aggregate_version=:version
+                      AND reason_code=:reason AND data->>'workerDispatchAssignmentId'=CAST(:dispatch AS text)
+                      AND (event_type,from_status,to_status)=(:event_type,'RUNNING',:status)
+                )
+            """), params | {"correlation": correlation, "sequence": run.last_event_sequence, "version": run.row_version,
+                           "reason": WORKER_ACTIVITY_RECONCILED, "status": run.status,
+                           "event_type": "worker_run.failed" if run.status == "FAILED" else "worker_run.timed_out"}) is True
         facts_hash = canonical_hash({
             "version": "manager-worker-result-receipt-v1", "rowVersion": run.row_version, "status": run.status,
             "taskVersion": task.row_version, "planHash": bytes(task.content_hash).hex(), "contextHash": context.content_hash,
@@ -258,4 +277,4 @@ class ManagerWorkerResultReceiptControl:
             "nativeSubmissionHash": native_hash,
         })
         return WorkerResultReceiptPolicyInput(credential.assignment_id, org, project, command, task.id, context.version_id,
-                                              run.scope_snapshot["classification"], resources, result_id, facts_hash)
+                                              run.scope_snapshot["classification"], resources, result_id, facts_hash, terminal)

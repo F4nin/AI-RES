@@ -16,6 +16,12 @@ from ai_res.application.plan_execution import lock_plan_worker_assignment
 from ai_res.application.plan_verification_plan import VerificationPlanMechanism, load_plan_verification_plan, record_plan_verification_plan
 from ai_res.application.readiness_dispatch import load_bound_gate_plan_item, load_primary_manager_assessment, locked_task_predecessors_complete
 from ai_res.application.rules import FACT_SCHEMA, sealed_context_facts
+from ai_res.application.worker_coordination_authority import (
+    CoordinationRunScope,
+    HandoffGateReservation,
+    coordination_run_purpose,
+    lock_handoff_gate_reservation,
+)
 from ai_res.application.worker_dispatch import WorkerGrantScope, record_plan_worker_dispatch, worker_grant_policy_request
 from ai_res.application.worker_runtime_readiness import load_worker_runtime_readiness
 from ai_res.db.session import UnitOfWork
@@ -25,7 +31,7 @@ from ai_res.modules.context.repository import ContextRepository
 from ai_res.modules.model_registry.admission import lock_profile_lifecycle
 from ai_res.modules.operations.repository import OperationRepository
 from ai_res.modules.readiness.gate import CheckCode, Verdict
-from ai_res.modules.readiness.repository import NewCheck, NewEvaluation
+from ai_res.modules.readiness.repository import NewCheck, NewEvaluation, ReadinessRepository
 from ai_res.modules.readiness.snapshot import GateSnapshot, TaskRevision, WorkerGrantRef
 from ai_res.modules.rules.engine import EvaluationStatus, evaluate_rules
 from ai_res.modules.rules.registry import RuleRegistry
@@ -74,6 +80,7 @@ async def _facts(
     authority: "PreparedPrimaryAuthority", run: WorkerRunRow, *, evaluation_number: int,
     verification_mechanism: VerificationPlanMechanism | None = None,
     runtime_managed_versions: ManagedVersions | None = None, record_verification_plan: bool = True,
+    handoff_decision_id: UUID | None = None,
 ) -> _GateFacts:
     bound = (await session.execute(text("""
         SELECT d.status AS definition_status,d.output_schema_id,d.output_schema_version,d.acceptance_schema,d.runtime_profile_version,
@@ -139,6 +146,7 @@ async def _facts(
         }),
         manager_assessment_id=None, semantic_policy_version=plan.semantic_version, completeness_hash=completeness.snapshot_hash,
         worker_grant=WorkerGrantRef(authority.grant_id, scope_hash),
+        handoff_decision_id=handoff_decision_id,
     )
     plan_item = await load_bound_gate_plan_item(session, base, epic_id=plan.epic_id, operation_type="PLAN_EXECUTION")
     if plan_item is None:
@@ -224,11 +232,17 @@ async def _facts(
             session, worker_run_id=risk_source_id, acceptance=acceptance, config=config.verification_plan, mechanism=verification_mechanism,
         )
         snapshot = replace(snapshot, verification_plan_hash=risk.snapshot_hash)
+    coordinated_purpose = await coordination_run_purpose(
+        session, organization_id=run.organization_id, project_id=run.project_id, worker_run_id=run.id,
+        handoff_decision_id=handoff_decision_id,
+        delegated_origin=plan_item.delegated_coordination if bound.derivation_reason is None else None,
+    )
+    purpose = coordinated_purpose or ("INDEPENDENT_QA" if independent_qa else "PRIMARY")
     runtime = await load_worker_runtime_readiness(
-        session, definition_version_id=run.worker_definition_version_id, scope=scope, run_purpose="INDEPENDENT_QA" if independent_qa else "PRIMARY",
+        session, definition_version_id=run.worker_definition_version_id, scope=scope, run_purpose=purpose,
         managed_versions=runtime_managed_versions,
     )
-    snapshot = replace(snapshot, runtime_readiness_hash=runtime.snapshot_hash)
+    snapshot = replace(snapshot, runtime_readiness_hash=runtime.snapshot_hash, coordination_run_purpose=coordinated_purpose)
     budget = config.budget
     expected_budget = (
         config.budget_profile_version, budget.max_total_tokens, budget.max_cost, budget.currency if budget.max_cost is not None else None,
@@ -292,12 +306,14 @@ async def evaluate_prepared_primary(
     authority: "PreparedPrimaryAuthority", *, assignment_id: UUID, previous_evaluation_id: UUID | None = None,
     verification_mechanism: VerificationPlanMechanism | None = None,
     runtime_managed_versions: ManagedVersions | None = None,
+    handoff: HandoffGateReservation | None = None,
 ) -> EvaluatedPrimaryAuthority:
     """Refresh persisted facts and reuse the existing atomic Gate/dispatch command."""
     if config.lease_lifetime is None:
         raise ValueError("PRIMARY Gate requires an explicit lease lifetime.")
     requested_at = utc_now()
     result: tuple[UUID, WorkerDispatch | None] | None = None
+    coordinated_ready = False
     async with UnitOfWork(factory) as uow:
         await uow.with_tenant(authority.organization_id, authority.project_id)
         # Rules mutations take the registry lock before other authority locks.
@@ -316,28 +332,49 @@ async def evaluate_prepared_primary(
         run = await WorkerRunRepository(uow.session).get(authority.worker_run_id)
         if run is None or run.operation_id != authority.operation_id:
             raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "The prepared PRIMARY candidate is unavailable.")
+        handoff_expiry = None
+        handoff_decision_id = None
+        if handoff is not None:
+            handoff_decision_id = handoff.decision_id
+            handoff_expiry = await lock_handoff_gate_reservation(uow.session, CoordinationRunScope(
+                authority.organization_id, authority.project_id, authority.operation_id, run.id, authority.grant_id,
+            ), assignment_id, handoff)
         evaluation_number = 1
+        expired_ready = False
         if previous_evaluation_id is not None:
-            previous_number = await uow.session.scalar(text("""
-                SELECT e.evaluation_number
+            previous = (await uow.session.execute(text("""
+                SELECT e.evaluation_number, e.gate_outcome
                 FROM agents.worker_runs w
                 JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,w.latest_readiness_evaluation_id)
+                LEFT JOIN execution.readiness_dispatch_leases lease ON (lease.worker_run_id,lease.evaluation_id)=(w.id,e.id)
                 WHERE (w.id,e.id)=(:run,:previous)
+                  AND w.started_with_readiness_evaluation_id IS NULL
                   AND ((w.status='WAITING_FOR_GATE' AND e.evaluation_status='EVALUATOR_ERROR' AND e.gate_outcome IS NULL)
+                    OR (w.status='WAITING_FOR_GATE' AND (e.evaluation_status,e.gate_outcome)=('COMPLETED','READY')
+                        AND lease.expires_at<=clock_timestamp())
                     OR (w.status='BLOCKED' AND e.evaluation_status='COMPLETED' AND e.gate_outcome='BLOCKED'))
-            """), {"run": run.id, "previous": previous_evaluation_id})
-            if previous_number is None:
+            """), {"run": run.id, "previous": previous_evaluation_id})).one_or_none()
+            if previous is None:
                 raise ProblemError(ErrorCode.VERSION_CONFLICT, "The previous PRIMARY evaluation is no longer retryable.")
-            evaluation_number = previous_number + 1
-        elif run.status != "PREPARING":
-            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The PRIMARY candidate is no longer preparing.")
+            evaluation_number = previous.evaluation_number + 1
+            expired_ready = previous.gate_outcome == "READY"
+        elif run.status != "PREPARING" and (
+            run.status != "WAITING_FOR_GATE" or not await uow.session.scalar(text("""
+                SELECT 1 FROM agents.worker_runs w WHERE w.id=:run AND w.latest_readiness_evaluation_id IS NULL
+            """), {"run": run.id}) or await coordination_run_purpose(
+                uow.session, organization_id=run.organization_id, project_id=run.project_id, worker_run_id=run.id,
+                handoff_decision_id=handoff_decision_id,
+            ) is None
+        ):
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The Worker candidate is no longer preparing.")
         facts = await _facts(
             uow.session, policy, config, authority, run, evaluation_number=evaluation_number, verification_mechanism=verification_mechanism,
             runtime_managed_versions=runtime_managed_versions,
+            handoff_decision_id=handoff_decision_id,
         )
-        if run.status == "BLOCKED" and facts.evaluation.evaluation_status == "EVALUATOR_ERROR":
-            # A blocked Run can reopen only on a completed reassessment. Keep its
-            # denial current while retaining the failed attempt for operators.
+        if (run.status == "BLOCKED" or expired_ready) and facts.evaluation.evaluation_status == "EVALUATOR_ERROR":
+            # Keep prior denial or expiration effective while retaining the
+            # failed reassessment for operators.
             await SqlAuditWriter(uow.session).write(AuditRecord(
                 action="READINESS_RETRY_FAILED", outcome=AuditOutcome.FAILED, actor_type="SYSTEM",
                 resource_type="WORKER_RUN", resource_id=str(run.id), request_id=str(parent),
@@ -348,15 +385,22 @@ async def evaluate_prepared_primary(
             result = await record_plan_worker_dispatch(
                 uow.session, operation_assignment_id=assignment_id, evaluation=facts.evaluation, checks=facts.checks,
                 snapshot=facts.snapshot, output_contracts=facts.outputs, lifetime=config.lease_lifetime,
-                authority_expires_at=facts.authority_expires_at, correlation_id=uuid4(), requested_at=requested_at,
+                authority_expires_at=facts.authority_expires_at if handoff_expiry is None else min(facts.authority_expires_at, handoff_expiry),
+                correlation_id=uuid4(), requested_at=requested_at,
                 previous_blocked_evaluation_id=previous_evaluation_id if run.status == "BLOCKED" else None,
-                previous_prepared_error_evaluation_id=previous_evaluation_id if run.status == "WAITING_FOR_GATE" else None,
+                previous_prepared_error_evaluation_id=previous_evaluation_id if run.status == "WAITING_FOR_GATE" and not expired_ready else None,
+                previous_expired_evaluation_id=previous_evaluation_id if expired_ready else None,
                 runtime_managed_versions=runtime_managed_versions,
             )
+            if facts.snapshot.coordination_run_purpose is not None:
+                coordinated_ready = await ReadinessRepository(uow.session).outcome(result[0]) == ("COMPLETED", "READY")
     if result is None:
         _EVALUATED.add(1, {"outcome": "evaluator_error"})
         raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "The PRIMARY reassessment could not complete.")
     evaluation_id, dispatch = result
-    outcome = "evaluator_error" if facts.evaluation.evaluation_status == "EVALUATOR_ERROR" else ("ready" if dispatch is not None else "blocked")
+    if facts.evaluation.evaluation_status == "EVALUATOR_ERROR":
+        outcome = "evaluator_error"
+    else:
+        outcome = "ready" if dispatch is not None or coordinated_ready else "blocked"
     _EVALUATED.add(1, {"outcome": outcome})
     return EvaluatedPrimaryAuthority(evaluation_id, dispatch)

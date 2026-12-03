@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -23,9 +23,9 @@ from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformT
 from ai_res.orchestration.worker_execution import WorkerDispatch
 from ai_res.platform.config import ConfigError, Settings
 from ai_res.platform.manager_worker_review_contract import ManagerWorkerReviewDecision, ManagerWorkerReviewReceipt, ManagerWorkerReviewSnapshot
-from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision
+from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision, PlanWorkerReadinessInput
 from ai_res.runtime.manager_reasoning import IntakeQuestionContext, ManagerDraft, ManagerReasoningInput, QuestionDisposition
-from ai_res.worker_contracts.coordination import ManagerCoordinationProposalModel
+from ai_res.worker_contracts.coordination import HandoffSourceDisposition, ManagerCoordinationProposalModel
 
 _TRACE_CONTEXT = TraceContextTextMapPropagator()
 _STATUS_RESPONSE_BYTES = 4096
@@ -48,8 +48,11 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 _COORDINATION_OUTCOMES = frozenset({"APPROVE", "REJECT", "NEEDS_CLARIFICATION", "CONVERT_TO_TASK"})
-_COORDINATION_ACTIONS = frozenset({PlatformAction.READ_COORDINATION_REQUEST, PlatformAction.RECORD_COORDINATION_DECISION})
-_WORKER_REVIEW_ACTIONS = frozenset({PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW})
+_COORDINATION_ACTIONS = frozenset({
+    PlatformAction.READ_COORDINATION_REQUEST, PlatformAction.RECORD_COORDINATION_DECISION, PlatformAction.READ_COORDINATION_EVENT,
+})
+_WORKER_REVIEW_ACTIONS = frozenset({PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW,
+                                   PlatformAction.RECORD_QA_RESULT_REVIEW})
 _REQUEST_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -77,11 +80,31 @@ class ManagerCoordinationInput:
     proposal: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class AssignedCoordinationEvent:
+    event_id: UUID
+    source_run_id: UUID
+    request_id: UUID
+    resolved: bool
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class AdaptiveManagerRead:
     message: str
     questions: tuple[IntakeQuestionContext, ...]
     history_truncated: bool
+
+
+class PlatformCoordinationProposalUnavailable(PlatformPermanentError):
+    """The proposal cannot be read under the current Manager assignment."""
+
+
+class PlatformCoordinationEventUnavailable(PlatformPermanentError):
+    """The stored event is unavailable for the assigned Manager."""
+
+
+class PlatformWorkerReadinessPending(PlatformPermanentError):
+    """An unconfigured, stale or unauthorized assigned input is unavailable."""
 
 
 class PlatformWorkerReviewPending(PlatformPermanentError):
@@ -145,6 +168,12 @@ class PlatformControlClient:
                     # Start can deliver a polling task just ahead of trusted Run binding.
                     # Only the non-paid acknowledgement Activity retries this response.
                     raise PlatformTransientError("Assigned execution is not ready")
+                if response.status_code == 404 and action is PlatformAction.READ_COORDINATION_REQUEST:
+                    raise PlatformCoordinationProposalUnavailable("Assigned coordination proposal is unavailable")
+                if response.status_code == 404 and action is PlatformAction.READ_COORDINATION_EVENT:
+                    raise PlatformCoordinationEventUnavailable("Assigned coordination event is unavailable")
+                if response.status_code == 404 and action is PlatformAction.READ_WORKER_READINESS_INPUT:
+                    raise PlatformWorkerReadinessPending("Assigned readiness input is unavailable")
                 if response.status_code == 404 and action is PlatformAction.READ_WORKER_RESULT_REVIEW:
                     raise PlatformWorkerReviewPending("Assigned Worker review is unavailable")
                 if response.status_code == 404 and action is PlatformAction.READ_WORKER_RESULT_RECEIPT:
@@ -167,7 +196,8 @@ class PlatformControlClient:
                     raise PlatformPermanentError("Platform control rejected the request")
                 private_response = (
                     adaptive_input or (epic_context and action is PlatformAction.READ_MANAGER_INPUT)
-                    or action in {PlatformAction.READ_WORKER_DISPATCH, PlatformAction.RECORD_WORKER_READINESS}
+                    or action in {PlatformAction.READ_WORKER_DISPATCH, PlatformAction.RECORD_WORKER_READINESS,
+                                  PlatformAction.READ_WORKER_READINESS_INPUT}
                     or action in _COORDINATION_ACTIONS
                     or action in _WORKER_REVIEW_ACTIONS
                     or action is PlatformAction.READ_WORKER_RESULT_RECEIPT
@@ -183,8 +213,28 @@ class PlatformControlClient:
             raise PlatformPermanentError("Invalid Platform control response")
         return data
 
-    async def read_worker_dispatch(self, reference: BoundWorkflowCall) -> WorkerDispatch | None:
-        data = await self._post(reference, PlatformAction.READ_WORKER_DISPATCH, {}, _STATUS_RESPONSE_BYTES)
+    async def read_worker_readiness_input(self, reference: BoundWorkflowCall, *, max_bytes: int) -> PlanWorkerReadinessInput | None:
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise PlatformPermanentError("Invalid readiness input byte limit")
+        data = await self._post(reference, PlatformAction.READ_WORKER_READINESS_INPUT, {}, max_bytes)
+        if set(data) == {"operationId", "status"} and data["status"] == "WAITING":
+            return None
+        try:
+            return PlanWorkerReadinessInput.model_validate(data)
+        except ValidationError:
+            raise PlatformPermanentError("Invalid assigned readiness input") from None
+
+    async def read_worker_dispatch(
+        self, reference: BoundWorkflowCall, *, wake_event_id: UUID | None = None, source_worker_run_id: UUID | None = None,
+    ) -> WorkerDispatch | None:
+        selectors = {}
+        if wake_event_id is not None or source_worker_run_id is not None:
+            if wake_event_id is None or source_worker_run_id is None:
+                raise ValueError("active HANDOFF requires both references")
+            selectors = {"wakeEventId": str(wake_event_id), "sourceWorkerRunId": str(source_worker_run_id)}
+        data = await self._post(reference, PlatformAction.READ_WORKER_DISPATCH, selectors, _STATUS_RESPONSE_BYTES)
+        if data.get("operationId") != reference.operation.operation_id:
+            raise PlatformPermanentError("Invalid Platform control response")
         if data == {"operationId": reference.operation.operation_id, "status": "WAITING", "reason": "NO_READY_ASSIGNMENT"}:
             return None
         refs = ("operationId", "workerRunId", "assignmentId", "readinessEvaluationId", "runGrantId")
@@ -198,29 +248,43 @@ class PlatformControlClient:
         except (AttributeError, ValueError, TypeError):
             raise PlatformPermanentError("Invalid Platform control response") from None
 
-    async def record_worker_readiness(self, reference: BoundWorkflowCall, decision: PlanWorkerReadinessDecision) -> UUID:
+    async def record_worker_readiness(
+        self, reference: BoundWorkflowCall, decision: PlanWorkerReadinessDecision, *, input_hash: str | None = None,
+    ) -> UUID:
+        payload: dict[str, object] = {"decision": decision.model_dump(by_alias=True, mode="json")}
+        if input_hash is not None:
+            if not _REQUEST_DIGEST.fullmatch(input_hash):
+                raise PlatformPermanentError("Invalid readiness input reference")
+            payload["inputSha256"] = input_hash
         data = await self._post(
             reference, PlatformAction.RECORD_WORKER_READINESS,
-            {"decision": decision.model_dump(by_alias=True, mode="json")}, _STATUS_RESPONSE_BYTES,
+            payload, _STATUS_RESPONSE_BYTES,
         )
         if data != {"operationId": reference.operation.operation_id, "decisionId": str(decision.decision_id)}:
             raise PlatformPermanentError("Invalid readiness decision response")
         return decision.decision_id
 
-    async def read_worker_result_receipt(self, reference: BoundWorkflowCall, dispatch: WorkerDispatch) -> UUID | None:
+    async def read_worker_result_receipt(
+        self, reference: BoundWorkflowCall, dispatch: WorkerDispatch, *, include_terminal: bool = False,
+    ) -> UUID | Literal["TERMINAL"] | None:
         if (not isinstance(dispatch, WorkerDispatch) or str(dispatch.operation_id) != reference.operation.operation_id
                 or not all(isinstance(value, UUID) for value in (dispatch.operation_id, dispatch.worker_run_id, dispatch.assignment_id,
                                                                dispatch.readiness_evaluation_id, dispatch.run_grant_id))):
             raise PlatformPermanentError("Invalid Worker result receipt request")
-        data = await self._post(reference, PlatformAction.READ_WORKER_RESULT_RECEIPT, {
+        payload: dict[str, object] = {
             "workerRunId": str(dispatch.worker_run_id), "workerDispatchAssignmentId": str(dispatch.assignment_id),
             "readinessEvaluationId": str(dispatch.readiness_evaluation_id),
-        }, _STATUS_RESPONSE_BYTES)
+        }
+        if include_terminal:
+            payload["includeTerminal"] = True
+        data = await self._post(reference, PlatformAction.READ_WORKER_RESULT_RECEIPT, payload, _STATUS_RESPONSE_BYTES)
         required = {"operationId", "workerRunId", "status"}
         if data.get("workerRunId") != str(dispatch.worker_run_id):
             raise PlatformPermanentError("Worker result receipt has another Run")
         if data.get("status") == "WAITING" and data.keys() == required:
             return None
+        if include_terminal and data.get("status") == "TERMINAL" and data.keys() == required:
+            return "TERMINAL"
         try:
             if data.get("status") != "FOUND" or data.keys() != required | {"workerResultId"}:
                 raise ValueError
@@ -233,16 +297,19 @@ class PlatformControlClient:
 
     async def read_worker_result_review(
         self, reference: BoundWorkflowCall, worker_run_id: UUID, result_id: UUID, *, max_bytes: int,
+        include_consultation: bool = False,
     ) -> ManagerWorkerReviewSnapshot:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
             raise PlatformPermanentError("Worker result review requires an explicit positive byte budget")
         data = await self._post(
             reference, PlatformAction.READ_WORKER_RESULT_REVIEW,
-            {"workerRunId": str(worker_run_id), "workerResultId": str(result_id)}, max_bytes,
+            {"workerRunId": str(worker_run_id), "workerResultId": str(result_id),
+             **({"includeConsultation": True} if include_consultation else {})}, max_bytes,
         )
         try:
             snapshot = ManagerWorkerReviewSnapshot.model_validate(data)
             if (snapshot.worker_run_id != worker_run_id or snapshot.worker_result_id != result_id
+                    or snapshot.consultation_request_id is not None and not include_consultation
                     or snapshot.review_input.source_result.worker_run_id != worker_run_id
                     or snapshot.review_input.source_result.task_id != snapshot.review_input.task_id):
                 raise ValueError
@@ -250,8 +317,22 @@ class PlatformControlClient:
             raise PlatformPermanentError("Invalid Worker result review response") from None
         return snapshot
 
+    async def has_primary_review_receipt(
+        self, reference: BoundWorkflowCall, worker_run_id: UUID, result_id: UUID, decision_id: UUID,
+    ) -> bool:
+        refs = {"workerRunId": str(worker_run_id), "workerResultId": str(result_id)}
+        try:
+            data = await self._post(
+                reference, PlatformAction.READ_WORKER_RESULT_REVIEW, refs | {"receiptDecisionId": str(decision_id)}, _STATUS_RESPONSE_BYTES,
+            )
+        except PlatformWorkerReviewPending:
+            return False
+        if data != refs | {"operationId": reference.operation.operation_id, "decisionId": str(decision_id)}:
+            raise PlatformPermanentError("Primary review receipt has another binding")
+        return True
+
     async def record_worker_result_review(
-        self, reference: BoundWorkflowCall, decision: ManagerWorkerReviewDecision,
+        self, reference: BoundWorkflowCall, decision: ManagerWorkerReviewDecision, *, qa_run: bool = False,
     ) -> UUID:
         try:
             if not isinstance(decision, ManagerWorkerReviewDecision):
@@ -262,7 +343,7 @@ class PlatformControlClient:
         except (ValueError, TypeError):
             raise PlatformPermanentError("Invalid Worker result review decision") from None
         data = await self._post(
-            reference, PlatformAction.RECORD_WORKER_RESULT_REVIEW,
+            reference, PlatformAction.RECORD_QA_RESULT_REVIEW if qa_run else PlatformAction.RECORD_WORKER_RESULT_REVIEW,
             {"decision": validated.model_dump(by_alias=True, mode="json")}, _STATUS_RESPONSE_BYTES,
         )
         try:
@@ -273,12 +354,22 @@ class PlatformControlClient:
             raise PlatformPermanentError("Invalid Worker result review receipt") from None
         return receipt.decision_id
 
+    async def read_coordination_event(self, reference: BoundWorkflowCall, event_id: UUID) -> AssignedCoordinationEvent:
+        data = await self._post(reference, PlatformAction.READ_COORDINATION_EVENT, {"eventId": str(event_id)}, _STATUS_RESPONSE_BYTES)
+        refs = ("sourceWorkerRunId", "coordinationRequestId")
+        if (set(data) != {"operationId", "eventId", *refs, "status"} or data["eventId"] != str(event_id)
+                or data["status"] not in ("PENDING", "RESOLVED") or not all(_canonical_uuid(data[field]) for field in refs)):
+            raise PlatformPermanentError("Invalid Platform coordination event response")
+        return AssignedCoordinationEvent(event_id, UUID(data[refs[0]]), UUID(data[refs[1]]), data["status"] == "RESOLVED")
+
     async def read_coordination_request(
-        self, reference: BoundWorkflowCall, source_run_id: UUID, request_id: UUID,
+        self, reference: BoundWorkflowCall, source_run_id: UUID, request_id: UUID, *, max_bytes: int = _ADAPTIVE_RESPONSE_BYTES,
     ) -> ManagerCoordinationInput:
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise PlatformPermanentError("Invalid coordination proposal byte limit")
         data = await self._post(
             reference, PlatformAction.READ_COORDINATION_REQUEST,
-            {"sourceWorkerRunId": str(source_run_id), "coordinationRequestId": str(request_id)}, _ADAPTIVE_RESPONSE_BYTES,
+            {"sourceWorkerRunId": str(source_run_id), "coordinationRequestId": str(request_id)}, max_bytes,
         )
         digest, proposal = data.get("requestSha256"), data.get("proposal")
         if (set(data) != {"operationId", "requestSha256", "proposal"} or not isinstance(digest, str) or not _REQUEST_DIGEST.fullmatch(digest)
@@ -298,14 +389,18 @@ class PlatformControlClient:
 
     async def record_coordination_decision(
         self, reference: BoundWorkflowCall, source_run_id: UUID, request_id: UUID, *,
-        request_sha256: str, outcome: str, rationale: str,
+        request_sha256: str, outcome: str, rationale: str, source_run_disposition: HandoffSourceDisposition | None = None,
     ) -> UUID:
-        if not _REQUEST_DIGEST.fullmatch(request_sha256) or outcome not in _COORDINATION_OUTCOMES:
+        if (not _REQUEST_DIGEST.fullmatch(request_sha256) or outcome not in _COORDINATION_OUTCOMES
+                or source_run_disposition is not None and (
+                    outcome != "APPROVE" or source_run_disposition is not HandoffSourceDisposition.CANCEL_ON_SUCCESSOR_START
+                )):
             raise PlatformPermanentError("Invalid coordination decision")
         data = await self._post(
             reference, PlatformAction.RECORD_COORDINATION_DECISION, {
                 "sourceWorkerRunId": str(source_run_id), "coordinationRequestId": str(request_id),
                 "requestSha256": request_sha256, "outcome": outcome, "rationale": rationale,
+                **({"sourceRunDisposition": source_run_disposition.value} if source_run_disposition is not None else {}),
             }, _STATUS_RESPONSE_BYTES,
         )
         try:
@@ -379,13 +474,17 @@ class ManagerHttpPlatform:
     def __init__(
         self, control: PlatformControlClient,
         build_input: Callable[[BoundWorkflowCall, str], Awaitable[ManagerReasoningInput]],
-        *, adaptive_input: bool = False, epic_context: bool = False,
+        *, adaptive_input: bool = False, epic_context: bool = False, consultation_review: bool = False, primary_review_receipts: bool = False,
+        worker_terminal_receipts: bool = False,
     ) -> None:
         if adaptive_input and epic_context:
             raise ValueError("Manager intake needs one private contract version")
         self._control, self._build_input = control, build_input
         self._adaptive_input = adaptive_input
         self._epic_context = epic_context
+        self._consultation_review = consultation_review
+        self._primary_review_receipts = primary_review_receipts
+        self._worker_terminal_receipts = worker_terminal_receipts
 
     async def acknowledge_manager_start(self, reference: BoundWorkflowCall) -> OperationState:
         return await self._control.call(reference, PlatformAction.ACKNOWLEDGE_START)
@@ -416,19 +515,60 @@ class ManagerHttpPlatform:
             return state
         return await self._control.call(reference, PlatformAction.MATERIALIZE_PLAN_TASKS)
 
-    async def read_worker_dispatch(self, reference: BoundWorkflowCall) -> WorkerDispatch | None:
-        return await self._control.read_worker_dispatch(reference)
+    async def read_coordination_event(self, reference: BoundWorkflowCall, event_id: UUID) -> AssignedCoordinationEvent:
+        return await self._control.read_coordination_event(reference, event_id)
 
-    async def read_worker_result_receipt(self, reference: BoundWorkflowCall, dispatch: WorkerDispatch) -> UUID | None:
-        return await self._control.read_worker_result_receipt(reference, dispatch)
+    async def read_coordination_request(
+        self, reference: BoundWorkflowCall, source_run_id: UUID, request_id: UUID, *, max_bytes: int,
+    ) -> ManagerCoordinationInput:
+        return await self._control.read_coordination_request(reference, source_run_id, request_id, max_bytes=max_bytes)
+
+    async def record_coordination_decision(
+        self, reference: BoundWorkflowCall, source_run_id: UUID, request_id: UUID, *,
+        request_sha256: str, outcome: str, rationale: str, source_run_disposition: HandoffSourceDisposition | None = None,
+    ) -> UUID:
+        return await self._control.record_coordination_decision(
+            reference, source_run_id, request_id, request_sha256=request_sha256, outcome=outcome, rationale=rationale,
+            source_run_disposition=source_run_disposition,
+        )
+
+    async def read_worker_readiness_input(self, reference: BoundWorkflowCall, *, max_bytes: int) -> PlanWorkerReadinessInput | None:
+        return await self._control.read_worker_readiness_input(reference, max_bytes=max_bytes)
+
+    async def record_worker_readiness(
+        self, reference: BoundWorkflowCall, decision: PlanWorkerReadinessDecision, *, input_hash: str,
+    ) -> UUID:
+        return await self._control.record_worker_readiness(reference, decision, input_hash=input_hash)
+
+    async def read_worker_dispatch(
+        self, reference: BoundWorkflowCall, *, wake_event_id: UUID | None = None, source_worker_run_id: UUID | None = None,
+    ) -> WorkerDispatch | None:
+        return await self._control.read_worker_dispatch(
+            reference, wake_event_id=wake_event_id, source_worker_run_id=source_worker_run_id,
+        )
+
+    async def read_worker_result_receipt(
+        self, reference: BoundWorkflowCall, dispatch: WorkerDispatch,
+    ) -> UUID | Literal["TERMINAL"] | None:
+        return await self._control.read_worker_result_receipt(reference, dispatch, include_terminal=self._worker_terminal_receipts)
 
     async def read_worker_result_review(
         self, reference: BoundWorkflowCall, worker_run_id: UUID, result_id: UUID, *, max_bytes: int,
     ) -> ManagerWorkerReviewSnapshot:
-        return await self._control.read_worker_result_review(reference, worker_run_id, result_id, max_bytes=max_bytes)
+        return await self._control.read_worker_result_review(
+            reference, worker_run_id, result_id, max_bytes=max_bytes, include_consultation=self._consultation_review,
+        )
+
+    async def has_primary_review_receipt(
+        self, reference: BoundWorkflowCall, worker_run_id: UUID, result_id: UUID, decision_id: UUID,
+    ) -> bool:
+        return self._primary_review_receipts and await self._control.has_primary_review_receipt(reference, worker_run_id, result_id, decision_id)
 
     async def record_worker_result_review(self, reference: BoundWorkflowCall, decision: ManagerWorkerReviewDecision) -> UUID:
         return await self._control.record_worker_result_review(reference, decision)
+
+    async def record_qa_result_review(self, reference: BoundWorkflowCall, decision: ManagerWorkerReviewDecision) -> UUID:
+        return await self._control.record_worker_result_review(reference, decision, qa_run=True)
 
     async def confirm_cancellation(self, reference: BoundWorkflowCall) -> OperationState:
         return await self._control.call(reference, PlatformAction.CONFIRM_CANCELLATION)

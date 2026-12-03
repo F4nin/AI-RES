@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.application.context import worker_context_resources
 from ai_res.application.plan_execution import is_plan_materialization_wait, lock_plan_worker_assignment
-from ai_res.application.plan_primary_preparation import load_plan_primary_preparation_event
+from ai_res.application.plan_primary_preparation import load_plan_primary_preparation_event, load_plan_rework_preparation_event
 from ai_res.application.readiness_dispatch import load_primary_manager_assessment
 from ai_res.db.cas import canonical_json
 from ai_res.modules.audit.writer import SqlAuditWriter
@@ -96,7 +96,7 @@ async def record_current_evaluation(
         evaluation = replace(evaluation, gate_outcome=result.assessment.outcome, snapshot_hash=result.snapshot_hash,
                              blockers=tuple(code.value for code in result.assessment.blockers),
                               output_contract_hash=bytes.fromhex(snapshot.output_contract_hash) or None)
-    elif preparing_plan_assignment_id is not None:
+    elif preparing_plan_assignment_id is not None or snapshot.handoff_decision_id is not None:
         evaluation = replace(evaluation, output_contract_hash=bytes.fromhex(snapshot.output_contract_hash) or None)
 
     async with session.begin_nested():
@@ -219,10 +219,12 @@ async def _load_prepared_plan_gate_cause(
     if locked is None:
         raise unavailable
     if previous_error_id is None:
-        cause = await load_plan_primary_preparation_event(
-            session, organization_id=snapshot.organization_id, project_id=snapshot.project_id,
-            operation_id=snapshot.operation_id, worker_run_id=snapshot.worker_run_id,
-        )
+        cause = await _prepared_rework_cause(session, snapshot, require_current=True)
+        if cause is None:
+            cause = await load_plan_primary_preparation_event(
+                session, organization_id=snapshot.organization_id, project_id=snapshot.project_id,
+                operation_id=snapshot.operation_id, worker_run_id=snapshot.worker_run_id,
+            )
         if cause is None:
             from ai_res.application.plan_qa_gate import load_plan_qa_preparation_event
             cause = await load_plan_qa_preparation_event(
@@ -266,11 +268,23 @@ async def _load_prepared_plan_gate_cause(
     return event_id, correlation
 
 
+async def _prepared_rework_cause(
+    session: AsyncSession, snapshot: GateSnapshot, *, require_current: bool = False,
+) -> tuple[UUID, datetime] | None:
+    if snapshot.manager_assessment_id is None:
+        return None
+    return await load_plan_rework_preparation_event(
+        session, organization_id=snapshot.organization_id, project_id=snapshot.project_id, worker_run_id=snapshot.worker_run_id,
+        decision_id=snapshot.manager_assessment_id, require_current=require_current,
+    )
+
+
 async def _load_prepared_gate_error_cause(
     session: AsyncSession, snapshot: GateSnapshot, evaluation: NewEvaluation, previous_id: UUID,
 ) -> tuple[UUID, datetime] | None:
     """Verify the latest technical failure and unchanged Worker intent before retry."""
     from ai_res.application.plan_qa_gate import load_plan_qa_preparation_event
+    rework_prepared = await _prepared_rework_cause(session, snapshot) is not None
     qa_prepared = await load_plan_qa_preparation_event(
         session, organization_id=snapshot.organization_id, project_id=snapshot.project_id,
         operation_id=snapshot.operation_id, worker_run_id=snapshot.worker_run_id, require_current=False,
@@ -280,11 +294,20 @@ async def _load_prepared_gate_error_cause(
         JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,w.latest_readiness_evaluation_id)
         JOIN agents.worker_run_events completed ON (completed.worker_run_id,completed.aggregate_version,completed.aggregate_sequence)=
             (w.id,w.row_version,w.last_event_sequence)
-        JOIN agents.worker_run_events requested ON (requested.worker_run_id,requested.event_id)=(w.id,completed.causation_id)
+        LEFT JOIN agents.worker_run_events requested ON (requested.worker_run_id,requested.event_id)=(w.id,completed.causation_id)
         WHERE (w.organization_id,w.project_id,w.operation_id,w.id) = (:org,:project,:operation,:run)
           AND w.status='WAITING_FOR_GATE' AND w.started_with_readiness_evaluation_id IS NULL
           AND ((w.attempt_number=1 AND w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL)
-            OR (:qa_prepared AND w.derivation_reason='INDEPENDENT_REVIEW' AND w.derived_from_worker_run_id IS NOT NULL))
+            OR (:qa_prepared AND w.derivation_reason='INDEPENDENT_REVIEW' AND w.derived_from_worker_run_id IS NOT NULL)
+            OR (:rework_prepared AND w.derivation_reason='REWORK')
+            OR (w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL AND EXISTS (
+                SELECT 1 FROM agents.worker_coordination_manager_decisions m
+                JOIN agents.worker_coordination_requests r
+                  ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=(m.organization_id,m.project_id,m.source_worker_run_id,m.request_id)
+                WHERE (m.organization_id,m.project_id,m.approved_child_run_id,m.id,m.handoff_disposition_ref)=
+                      (:org,:project,:run,:handoff,:handoff)
+                  AND r.request_type='HANDOFF' AND m.outcome='APPROVE'
+            )))
           AND (e.id,e.evaluation_number,e.evaluation_status)=(:previous,:number,'EVALUATOR_ERROR') AND e.gate_outcome IS NULL
           AND (e.task_version,e.plan_version_id,e.worker_definition_version_id,e.context_package_version_id)=
               (:task_version,:plan,:definition,:context)
@@ -293,9 +316,12 @@ async def _load_prepared_gate_error_cause(
           AND (completed.event_type,completed.schema_version,completed.actor_type)=('worker_run.gate_evaluation_completed',1,'SYSTEM')
           AND completed.data->>'evaluationStatus'='EVALUATOR_ERROR' AND completed.data->>'readinessEvaluationId'=e.id::text
           AND completed.data->>'snapshotHash'=encode(e.snapshot_hash,'hex')
-          AND (requested.event_type,requested.schema_version,requested.actor_type,requested.reason_code)=
-              ('worker_run.gate_evaluation_requested',1,'SYSTEM',:request_reason)
-          AND requested.data->>'readinessEvaluationId'=e.id::text
+          AND (
+              ((requested.event_type,requested.schema_version,requested.actor_type,requested.reason_code)=
+                  ('worker_run.gate_evaluation_requested',1,'SYSTEM',:request_reason)
+               AND requested.data->>'readinessEvaluationId'=e.id::text)
+              OR (CAST(:handoff AS uuid) IS NOT NULL AND e.evaluation_number=1 AND completed.causation_id IS NULL)
+          )
           AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations newer
               WHERE newer.worker_run_id=w.id AND newer.evaluation_number>e.evaluation_number)
           AND NOT EXISTS (SELECT 1 FROM execution.readiness_dispatch_leases lease WHERE lease.worker_run_id=w.id)
@@ -306,7 +332,8 @@ async def _load_prepared_gate_error_cause(
            "plan": snapshot.task.plan_version_id, "definition": snapshot.definition_version_id, "context": snapshot.task.context_package_version_id,
            "output_version": evaluation.output_contract_version, "output_hash": bytes.fromhex(snapshot.output_contract_hash) or None,
            "budget": evaluation.budget_profile_version, "grant": canonical_json(evaluation.grant_snapshot_ref),
-           "request_reason": _PREPARED_GATE_REQUEST, "qa_prepared": qa_prepared})).one_or_none()
+           "request_reason": _PREPARED_GATE_REQUEST, "qa_prepared": qa_prepared, "rework_prepared": rework_prepared,
+           "handoff": snapshot.handoff_decision_id})).one_or_none()
     return (previous.event_id, previous.occurred_at) if previous is not None else None
 
 
@@ -318,6 +345,7 @@ async def _load_blocked_retry_cause(
     if grant is None or evaluation.grant_snapshot_ref != grant.as_snapshot_ref():
         raise ProblemError(ErrorCode.VERSION_CONFLICT, "The blocked WorkerRun requires its existing grant.")
     from ai_res.application.plan_qa_gate import load_plan_qa_preparation_event
+    rework_prepared = await _prepared_rework_cause(session, snapshot) is not None
     qa_prepared = await load_plan_qa_preparation_event(
         session, organization_id=snapshot.organization_id, project_id=snapshot.project_id,
         operation_id=snapshot.operation_id, worker_run_id=snapshot.worker_run_id, require_current=False,
@@ -334,7 +362,8 @@ async def _load_blocked_retry_cause(
             (:task,:definition,:context,:output_version)
           AND t.row_version=:task_version AND w.status='BLOCKED' AND w.started_with_readiness_evaluation_id IS NULL
           AND ((w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL)
-            OR (:qa_prepared AND w.derivation_reason='INDEPENDENT_REVIEW' AND w.derived_from_worker_run_id IS NOT NULL))
+            OR (:qa_prepared AND w.derivation_reason='INDEPENDENT_REVIEW' AND w.derived_from_worker_run_id IS NOT NULL)
+            OR (:rework_prepared AND w.derivation_reason='REWORK'))
           AND NOT EXISTS (SELECT 1 FROM agents.worker_coordination_executions binding
               WHERE (binding.organization_id,binding.project_id,binding.child_worker_run_id)=(w.organization_id,w.project_id,w.id))
           AND previous.id=:previous AND previous.evaluation_number=:number
@@ -351,11 +380,25 @@ async def _load_blocked_retry_cause(
           AND history.actor_type='SYSTEM' AND history.occurred_at<=:requested_at
           AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations newer
               WHERE newer.worker_run_id=w.id AND newer.evaluation_number>previous.evaluation_number)
-          AND NOT EXISTS (SELECT 1 FROM execution.readiness_dispatch_leases lease WHERE lease.worker_run_id=w.id)
-          AND NOT EXISTS (SELECT 1 FROM platform.worker_dispatch_assignments assignment WHERE assignment.worker_run_id=w.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM execution.readiness_dispatch_leases lease WHERE lease.worker_run_id=w.id
+                AND (lease.expires_at>:requested_at OR NOT EXISTS (
+                    SELECT 1 FROM execution.readiness_evaluation_events stale
+                    JOIN execution.readiness_evaluations replacement ON
+                        replacement.worker_run_id=w.id AND replacement.id::text=stale.data->>'supersededBy'
+                    WHERE stale.evaluation_id=lease.evaluation_id AND stale.event_type='readiness_evaluation.stale'
+                      AND replacement.evaluation_number<=previous.evaluation_number
+                ))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM platform.worker_dispatch_assignments assignment WHERE assignment.worker_run_id=w.id
+                AND NOT EXISTS (SELECT 1 FROM execution.readiness_dispatch_leases lease
+                    WHERE (lease.worker_run_id,lease.evaluation_id)=(w.id,assignment.evaluation_id))
+          )
         FOR NO KEY UPDATE OF w FOR SHARE OF t
     """), {
-        "qa_prepared": qa_prepared, "org": snapshot.organization_id, "project": snapshot.project_id, "operation": snapshot.operation_id,
+        "qa_prepared": qa_prepared, "rework_prepared": rework_prepared,
+        "org": snapshot.organization_id, "project": snapshot.project_id, "operation": snapshot.operation_id,
         "run": snapshot.worker_run_id, "task": snapshot.task.task_id, "previous": previous_id, "number": evaluation.evaluation_number - 1,
         "task_version": snapshot.task.task_version, "plan": snapshot.task.plan_version_id, "definition": snapshot.definition_version_id,
         "context": snapshot.task.context_package_version_id, "output_version": evaluation.output_contract_version,

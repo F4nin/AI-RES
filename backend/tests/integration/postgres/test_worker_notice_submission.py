@@ -46,10 +46,10 @@ pytestmark = pytest.mark.postgres
 _ACTION = WorkerPlatformAction.STORE_NOTICE
 
 
-async def _admit_notice_run(api, dispatch, lease, digest, contracts, envelope):
+async def _admit_notice_run(api, dispatch, lease, digest, contracts, envelope, *, workflow=None):
     async with UnitOfWork(api) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
-        await record_worker_result_input_scope(uow.session, dispatch, contracts, envelope)
+        await record_worker_result_input_scope(uow.session, dispatch, contracts, envelope, persist_worker_envelope=workflow is not None)
         runs = WorkerRunRepository(uow.session)
         waiting = await runs.get(dispatch.worker_run_id)
         assert waiting is not None
@@ -58,7 +58,19 @@ async def _admit_notice_run(api, dispatch, lease, digest, contracts, envelope):
                    set_config('app.worker_start_assignment',:assignment,true),
                    set_config('app.worker_start_token_digest',:digest,true)
         """), {"lease": str(lease), "assignment": str(dispatch.assignment_id), "digest": digest.hex()})
-        await runs.start(waiting, dispatch.readiness_evaluation_id, spec("worker_run.started"))
+        if workflow is None:
+            await runs.start(waiting, dispatch.readiness_evaluation_id, spec("worker_run.started"))
+        else:
+            workflow_id, workflow_run = workflow
+            await runs.confirm_first_execution(
+                waiting, dispatch.readiness_evaluation_id, spec(
+                    "worker_run.started", from_status="WAITING_FOR_GATE", to_status="RUNNING", data={
+                        "startedWithReadinessEvaluationId": str(dispatch.readiness_evaluation_id),
+                        "workflowId": workflow_id, "workflowRunId": str(workflow_run),
+                        "workerDefinitionVersionId": str(waiting.worker_definition_version_id),
+                    },
+                ), workflow_id=workflow_id, workflow_run_id=workflow_run,
+            )
 
 
 def _coordination_proposal(envelope):

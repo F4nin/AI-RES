@@ -54,8 +54,9 @@ def test_g02_upgrade_preserves_project_from_previous_head(empty_db: Pg, upgrade)
         assert run_audit(c, "grants_audit.sql") == []
 
 
-def test_task_lifecycle_upgrade_preserves_materialized_task_history(empty_db: Pg, upgrade):
-    upgrade("0fb56c040117")
+@pytest.mark.parametrize("previous", ["0fb56c040117", "7d1c486e0124"])
+def test_task_lifecycle_upgrade_preserves_materialized_task_history(empty_db: Pg, upgrade, previous):
+    upgrade(previous)
     org, project, event = uuid4(), uuid4(), uuid4()
     with empty_db.connect() as connection, connection.transaction():
         connection.execute("INSERT INTO organization.organizations(id,name) VALUES (%s,'Prior organization')", (org,))
@@ -713,6 +714,297 @@ def test_plan_major_upgrade_preserves_v1_assignment_and_rejects_unsupported_pair
         assert connection.execute("SELECT platform.matches_bound_execution_status(%s,%s,'blue')", (plan, run)).fetchone() == (True,)
 
 
+def test_assigned_read_inputs_upgrade_requires_explicit_plan_v2_authority(empty_db: Pg, upgrade):
+    upgrade("b02f86ed0126")
+    org, project = uuid4(), uuid4()
+    new_actions = ["plan.read_worker_readiness_input", "manager.read_coordination_event"]
+    old_actions = ["operation.acknowledge_start", "plan.record_worker_readiness", "manager.read_coordination_request"]
+
+    def assign(connection, *, kind="PlanExecutionWorkflow", major=2, actions):
+        operation_type = "PLAN_EXECUTION" if kind == "PlanExecutionWorkflow" else "MANAGER_MESSAGE"
+        operation = new_op(connection, org, project, op_type=operation_type)
+        assignment, workflow, run = uuid4(), workflow_id_for(operation), uuid4()
+        connection.execute("""
+            INSERT INTO platform.operation_execution_assignments(id,organization_id,project_id,operation_id,workflow_id,
+                workflow_type,namespace,task_queue,workflow_contract_version,input_digest,correlation_id,allowed_actions,
+                start_admitted,workflow_run_id)
+            VALUES (%s,%s,%s,%s,%s,%s,'blue','ai-res-manager',%s,%s,%s,%s,true,%s)
+        """, (assignment, org, project, operation, workflow, kind, major, b"a" * 32, uuid4(), actions, run))
+        return assignment, operation, workflow, run
+
+    with empty_db.connect() as connection:
+        connection.execute("INSERT INTO organization.organizations(id,name) VALUES (%s,'Prior organization')", (org,))
+        connection.execute("INSERT INTO project.projects(id,organization_id,name,project_type) VALUES (%s,%s,'Prior project','GREENFIELD')",
+                           (project, org))
+        old = assign(connection, actions=old_actions)
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT allowed_actions FROM platform.operation_execution_assignments WHERE id=%s", (old[0],)).fetchone() == (
+            old_actions,
+        )
+        allowed = assign(connection, actions=old_actions + new_actions)
+        for action in new_actions:
+            with pytest.raises(errors.CheckViolation, match="ck_operation_assignment_actions"):
+                assign(connection, major=1, actions=[action])
+            with pytest.raises(errors.CheckViolation, match="ck_operation_assignment_actions"):
+                assign(connection, kind="ManagerIntakeWorkflow", major=1, actions=[action])
+        assert run_audit(connection, "grants_audit.sql") == []
+
+    with empty_db.connect("ai_res_platform_api") as connection:
+        resolve = "SELECT organization_id,project_id FROM platform.resolve_operation_assignment(%s,%s,%s,%s,%s)"
+        for action in new_actions:
+            assert connection.execute(resolve, (*old, action)).fetchone() is None
+            assert connection.execute(resolve, (*allowed, action)).fetchone() == (org, project)
+            assert connection.execute(resolve, (*allowed[:3], uuid4(), action)).fetchone() is None
+
+
+def test_coordination_dispatch_upgrade_keeps_existing_native_authority_shape(empty_db: Pg, upgrade):
+    upgrade("c13097fe0127")
+    match = "platform.matches_worker_dispatch(uuid,uuid,uuid,uuid,uuid,uuid,text,text)"
+    scope = "execution.matches_coordination_dispatch_scope(uuid,uuid,uuid,uuid,uuid,uuid,bytea,text)"
+    with empty_db.connect() as connection:
+        native_oid, = connection.execute("SELECT to_regprocedure(%s)::oid", (match,)).fetchone()
+        assert native_oid is not None
+        assert connection.execute("SELECT to_regprocedure(%s)", (scope,)).fetchone() == (None,)
+
+    upgrade()
+
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)::oid", (match,)).fetchone() == (native_oid,)
+        assert connection.execute("""
+            SELECT pg_get_userbyid(proowner),prosecdef,
+                   has_function_privilege('ai_res_api',oid,'EXECUTE'),
+                   has_function_privilege('ai_res_platform_api',oid,'EXECUTE'),
+                   has_function_privilege('ai_res_worker_platform_api',oid,'EXECUTE')
+            FROM pg_proc WHERE oid=to_regprocedure(%s)
+        """, (scope,)).fetchone() == ("ai_res_owner", False, False, False, False)
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+    with empty_db.connect("ai_res_platform_api") as connection:
+        assert connection.execute("SELECT has_function_privilege(current_user,%s,'EXECUTE')", (match,)).fetchone() == (True,)
+
+
+def test_consultation_read_upgrade_grants_only_one_exact_worker_function(empty_db: Pg, upgrade):
+    signature = "platform.read_worker_consultation_projection(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,uuid)"
+    upgrade("d20cafb20129")
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)", (signature,)).fetchone() == (None,)
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("""
+            SELECT role FROM unnest(ARRAY['ai_res_platform_api','ai_res_worker_platform_api','ai_res_api','ai_res_outbox_dispatcher']) role
+            WHERE has_function_privilege(role,%s,'EXECUTE')
+        """, (signature,)).fetchall() == [("ai_res_worker_platform_api",)]
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_handoff_binding_upgrade_preserves_coordination_access(empty_db: Pg, upgrade):
+    upgrade("a846d0180130")
+
+    def access_snapshot(connection):
+        access = connection.execute("""
+            SELECT role, privilege, has_table_privilege(role,'agents.worker_coordination_executions',privilege)
+            FROM unnest(ARRAY['ai_res_api','ai_res_platform_api','ai_res_worker_platform_api','ai_res_outbox_dispatcher']) role
+            CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) privilege ORDER BY role,privilege
+        """).fetchall()
+        protections = connection.execute("""
+            SELECT relrowsecurity,relforcerowsecurity FROM pg_class
+            WHERE oid='agents.worker_coordination_executions'::regclass
+        """).fetchone()
+        return access, protections
+
+    with empty_db.connect() as connection:
+        before = access_snapshot(connection)
+    assert before[1] == (True, True)
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert access_snapshot(connection) == before
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_handoff_successor_upgrade_adds_no_runtime_privilege(empty_db: Pg, upgrade):
+    upgrade("f4d6f0510131")
+    proof = "execution.matches_handoff_transfer(uuid,uuid,uuid,uuid,uuid,uuid)"
+    delivery = "platform.read_worker_primary_delivery(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,uuid,int,int,double precision)"
+    with empty_db.connect() as connection:
+        delivery_oid, = connection.execute("SELECT to_regprocedure(%s)::oid", (delivery,)).fetchone()
+        assert delivery_oid is not None
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)::oid", (delivery,)).fetchone() == (delivery_oid,)
+        assert connection.execute("""
+            SELECT role FROM unnest(ARRAY['ai_res_api','ai_res_platform_api','ai_res_worker_platform_api','ai_res_outbox_dispatcher']) role
+            WHERE has_function_privilege(role,%s,'EXECUTE')
+        """, (proof,)).fetchall() == []
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_handoff_first_entry_upgrade_keeps_receipt_route_and_defers_transfer(empty_db: Pg, upgrade):
+    upgrade("bb3fd0660132")
+    match = "platform.matches_worker_dispatch(uuid,uuid,uuid,uuid,uuid,uuid,text,text)"
+    with empty_db.connect() as connection:
+        oid, = connection.execute("SELECT to_regprocedure(%s)::oid", (match,)).fetchone()
+        assert oid is not None
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)::oid", (match,)).fetchone() == (oid,)
+        assert connection.execute("""
+            SELECT tgdeferrable,tginitdeferred,prosecdef,has_function_privilege('ai_res_api',p.oid,'EXECUTE'),
+                   has_function_privilege('ai_res_platform_api',p.oid,'EXECUTE'),
+                   has_function_privilege('ai_res_worker_platform_api',p.oid,'EXECUTE')
+            FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+            WHERE t.tgrelid='agents.worker_runs'::regclass AND t.tgname='trg_worker_handoff_atomic_transfer'
+        """).fetchone() == (True, True, True, False, False, False)
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_active_handoff_dispatch_upgrade_reuses_existing_worker_dispatch_grant(empty_db: Pg, upgrade):
+    upgrade("e2b8c4db0133")
+    entry = "platform.read_assigned_plan_worker_dispatch(uuid,uuid,text,uuid)"
+    selector = "execution.resolve_active_handoff_dispatch(uuid,uuid,text,uuid,uuid,uuid)"
+    with empty_db.connect() as connection:
+        oid, = connection.execute("SELECT to_regprocedure(%s)::oid", (entry,)).fetchone()
+        assert oid is not None
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)::oid", (entry,)).fetchone() == (oid,)
+        assert connection.execute("""
+            SELECT role FROM unnest(ARRAY['ai_res_api','ai_res_platform_api','ai_res_worker_platform_api','ai_res_outbox_dispatcher']) role
+            WHERE has_function_privilege(role,%s,'EXECUTE')
+        """, (selector,)).fetchall() == []
+        assert connection.execute("SELECT has_function_privilege('ai_res_platform_api',%s,'EXECUTE')", (entry,)).fetchone() == (True,)
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_active_handoff_wake_witness_upgrade_preserves_grants(empty_db: Pg, upgrade):
+    upgrade("ab7e21100134")
+    entrypoint = "platform.matches_plan_dispatch_wake(uuid,uuid,uuid,text,uuid)"
+    identity = "SELECT oid, proacl, proowner FROM pg_proc WHERE oid=to_regprocedure(%s)"
+    with empty_db.connect() as connection:
+        before = connection.execute(identity, (entrypoint,)).fetchone()
+        assert before is not None
+
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute(identity, (entrypoint,)).fetchone() == before
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_handoff_stop_authority_upgrade_grants_only_platform_execute(empty_db: Pg, upgrade):
+    upgrade("bf432ab20135")
+    signature = "platform.matches_handoff_source_stop(uuid,uuid,text,uuid,uuid,uuid,bigint,integer,bytea)"
+    with empty_db.connect() as connection:
+        assert connection.execute("SELECT to_regprocedure(%s)", (signature,)).fetchone() == (None,)
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute("""
+            SELECT role FROM unnest(ARRAY['ai_res_platform_api','ai_res_worker_platform_api','ai_res_api','ai_res_outbox_dispatcher']) role
+            WHERE has_function_privilege(role,%s,'EXECUTE')
+        """, (signature,)).fetchall() == [("ai_res_platform_api",)]
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_handoff_outbox_route_upgrade_reuses_lease_function_and_grants(empty_db: Pg, upgrade):
+    upgrade("ac312dc00136")
+    signature = "audit.authorize_assigned_delivery(uuid,text,integer,integer,text,uuid,timestamptz,uuid)"
+    identity = "SELECT oid,proacl,proowner FROM pg_proc WHERE oid=to_regprocedure(%s)"
+    with empty_db.connect() as connection:
+        previous = connection.execute(identity, (signature,)).fetchone()
+        assert previous is not None
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute(identity, (signature,)).fetchone() == previous
+        assert connection.execute("""
+            SELECT role, signature
+            FROM unnest(ARRAY['ai_res_api','ai_res_platform_api','ai_res_outbox_dispatcher','ai_res_worker_platform_api']) role
+            CROSS JOIN unnest(ARRAY['audit.set_handoff_outbox_route()','audit.requeue_handoff_with_stop_proof()',
+                                   'audit.handoff_stop_observed(uuid,uuid)']) signature
+            WHERE has_function_privilege(role,signature,'EXECUTE')
+        """).fetchall() == []
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_checkpoint_finalization_upgrade_preserves_general_resume_functions(empty_db: Pg, upgrade):
+    upgrade("ac312dc00137")
+    base = "uuid,uuid,uuid,uuid,uuid,bytea,timestamptz"
+    signatures = [
+        f"platform.resolve_worker_input_resume({base})", f"platform.lock_worker_input_resume({base})",
+        f"platform.resolve_worker_input_policy_facts({base},boolean)", f"platform.lock_worker_input_resources({base},boolean)",
+    ]
+    query = "SELECT oid,pg_get_functiondef(oid),proacl,proowner FROM pg_proc WHERE oid=to_regprocedure(%s)"
+    missing_run = uuid4()
+
+    def audit_unknown_checkpoint(connection):
+        with connection.transaction():
+            connection.execute("SET LOCAL ROLE ai_res_checkpointer_group")
+            connection.execute("SELECT set_config('app.checkpoint_worker_run_id',%s,true)", (str(missing_run),))
+            return connection.execute("""
+                SELECT langgraph.audit_worker_checkpoint(%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '30 seconds',
+                    'worker_run.checkpoint_read','p1',NULL)
+            """, (uuid4(), uuid4(), uuid4(), missing_run, uuid4(), uuid4(), bytes(32))).fetchone()
+
+    with empty_db.connect() as connection:
+        before = [connection.execute(query, (signature,)).fetchone() for signature in signatures]
+        connection.execute("CREATE SCHEMA langgraph AUTHORIZATION ai_res_owner")
+        provision = BACKEND.parent / "infra/config/postgres/worker_checkpoints.sql"
+        connection.execute(provision.read_text())
+        assert audit_unknown_checkpoint(connection) == (False,)
+    upgrade()
+    with empty_db.connect() as connection:
+        assert audit_unknown_checkpoint(connection) == (False,)
+        assert all(before)
+        assert [connection.execute(query, (signature,)).fetchone() for signature in signatures] == before
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_native_start_receipt_upgrade_preserves_platform_role_and_rls(empty_db: Pg, upgrade):
+    upgrade("ac312dc00138")
+    signature = "platform.register_worker_activity(uuid,uuid,uuid,uuid,uuid,uuid,text,text,bytea,bigint,integer)"
+    access = "SELECT oid,proacl,proowner,prosecdef FROM pg_proc WHERE oid=to_regprocedure(%s)"
+    with empty_db.connect() as connection:
+        before = connection.execute(access, (signature,)).fetchone()
+        assert before is not None
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute(access, (signature,)).fetchone() == before
+        columns = connection.execute("""
+            SELECT column_name,is_nullable FROM information_schema.columns
+            WHERE table_schema='platform' AND table_name='worker_activity_receipts' AND column_name LIKE 'native_start_%'
+            ORDER BY column_name
+        """).fetchall()
+        assert columns == [("native_start_request_id", "YES"), ("native_start_stamp", "YES")]
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
+def test_consultation_receipt_binding_preserves_projection_authority(empty_db: Pg, upgrade):
+    upgrade("ac312dc00139")
+    signature = "platform.read_worker_consultation_projection(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,uuid)"
+    access = "SELECT oid,proacl,proowner,prosecdef,pg_get_function_result(oid) FROM pg_proc WHERE oid=to_regprocedure(%s)"
+    with empty_db.connect() as connection:
+        before = connection.execute(access, (signature,)).fetchone()
+        assert before is not None
+    upgrade()
+    with empty_db.connect() as connection:
+        assert connection.execute(access, (signature,)).fetchone() == before
+        assert run_audit(connection, "grants_audit.sql") == []
+        assert run_audit(connection, "rls_coverage.sql") == []
+
+
 def test_worker_authority_has_no_native_or_worker_table_grants(migrated: Pg):
     with migrated.connect() as connection:
         rows = connection.execute("""
@@ -743,6 +1035,7 @@ def test_worker_authority_has_no_native_or_worker_table_grants(migrated: Pg):
         signatures.append("platform.resolve_worker_input_policy_facts(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,boolean)")
         signatures.append("platform.lock_worker_input_resources(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,boolean)")
         signatures.append("platform.read_worker_primary_delivery(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,uuid,integer,integer,double precision)")
+        signatures.append("platform.read_worker_consultation_projection(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,uuid)")
         signatures.append("platform.matches_worker_notice_action(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz)")
         signatures.append("platform.store_worker_notice_submission(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,jsonb,text,text,uuid)")
         signatures.append("platform.store_worker_coordination_notice(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,jsonb,text,text,text,uuid,integer,integer,interval,text,timestamptz)")

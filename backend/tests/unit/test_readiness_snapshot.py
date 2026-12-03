@@ -68,6 +68,8 @@ def test_acceptance_policy_is_bound_without_changing_legacy_snapshot_bytes(snaps
     legacy.pop("completeness_hash", None)
     legacy.pop("verification_plan_hash", None)
     legacy.pop("runtime_readiness_hash", None)
+    legacy.pop("coordination_run_purpose", None)
+    legacy.pop("handoff_decision_id", None)
     legacy["task"] = {key: str(value) if isinstance(value, type(snapshot.worker_run_id)) else value for key, value in legacy["task"].items()}
     legacy = {key: str(value) if isinstance(value, type(snapshot.worker_run_id)) else value for key, value in legacy.items()}
     assert snapshot.digest() == hashlib.sha256(canonical_json({"version": 1, "snapshot": legacy}).encode()).digest()
@@ -134,6 +136,16 @@ def test_readiness_storage_round_trip_keeps_exact_references(snapshot):
         read_ready_snapshot({**document, "snapshot": {**document["snapshot"], "unexpected": None}})
     with pytest.raises(ValueError):
         read_ready_snapshot({**document, "snapshot": {**document["snapshot"], "task": {**document["snapshot"]["task"], "task_version": True}}})
+
+
+def test_handoff_snapshot_requires_and_fingerprints_exact_decision(snapshot):
+    handoff = replace(snapshot, runtime_readiness_hash="b" * 64, coordination_run_purpose="HANDOFF", handoff_decision_id=uuid4())
+    assert read_ready_snapshot(ready_snapshot_document(handoff)) == handoff
+    assert replace(handoff, handoff_decision_id=uuid4()).digest() != handoff.digest()
+    with pytest.raises(ValueError, match="exact disposition"):
+        ready_snapshot_document(replace(handoff, handoff_decision_id=None))
+    with pytest.raises(ValueError, match="exact disposition"):
+        ready_snapshot_document(replace(handoff, coordination_run_purpose="CONSULTATION"))
 
 
 def test_readiness_storage_rejects_content_in_reference_fields(snapshot):

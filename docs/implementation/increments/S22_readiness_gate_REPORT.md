@@ -1,5 +1,75 @@
 # S22 — Readiness Gate
 
+## ADR-342 · Gate дочерней CONSULTATION · 2026-12-03
+
+Точный PlanItem проходит Gate из `WAITING_FOR_DEPENDENCY`. Записаны
+`operation.resumed` и связанный Audit. Назначение публикуется по отдельной
+Policy. PostgreSQL и изолированный native сценарий подтверждают границу.
+[Проверки и ограничения](../reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## Общая приёмка G03 · 2026-12-03
+
+Первый вход и dispatch lease отказывают при публикации новой версии Plan после READY. Проверены текущий счётчик Plan и отсутствие записи scope при отказе.
+Статус этапа IN_PROGRESS. [Команды, ревью и ограничения](../reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+**ADR-291.** Назначенный NCP-32A вход поддерживает отдельную оценку QA
+после точного сохранённого результата авторской попытки.
+[PostgreSQL evidence и ограничения](S25_independent_qa_rework_REPORT.md#назначенный-readiness-вход-независимого-qa).
+
+## Назначенная оценка Readiness в Manager Runtime
+
+**ADR-293 · G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+`feat/g03-worker-execution`, HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`
+с рабочим diff. Среда Darwin arm64, Python 3.13.5, Docker 29.2.0;
+native Docker build использует Go 1.27.4, Temporal 1.29.7 и закреплённые lock-файлы.
+
+- `manager_readiness_reasoning.py`, `manager_activities.py`, `assigned_manager.py`
+  и `platform_control_client.py` связывают действующие read/write DOC-089 v1.2
+  с опциональным доверенным model route. Activity сверяет вход повторно после
+  получения маршрута. LangGraph принимает только типизированное мнение, ссылки
+  выбираются из выданных Requirement versions. Backend пишет решение и отдельно
+  вычисляет Gate. Реальные вызовы провайдера и бюджет не включались.
+- `manager_workflows.py` передаёт digest, точное назначение и UUID решения.
+  Выход до модели допускает повтор бесплатной проверки. После неоднозначной
+  ошибки результат сверяется дальнейшим чтением Backend, а тот же digest
+  исключается из платного вызова в этом Run Workflow. Gateway отключает
+  транспортный retry и fallback для данного запроса. Прежние вызовы Gateway
+  сохраняют настройки профиля.
+- Native schedule/poll/completion проверяют точный Plan v2, format digest,
+  UUID квитанции и один attempt. Legacy и расширенный dispatch lookup
+  принимаются как две точные формы. В native список добавлены маркеры
+  восстановления lease ADR-289, терминального recheck ADR-292 и оценки ADR-293.
+- Новых HTTP полей, миграций, прав и зависимостей нет. Обновлены ADR, handoff,
+  статус, паспорт G03, traceability и ECC review. Пин схемы и Platform roles
+  используются существующие.
+
+| Команда | Результат |
+|---|---|
+| `make pre-push-fast` | Exit 0, 2 366 passed, три прежних предупреждения, Ruff, mypy и 15 import contracts. |
+| `cd backend && .venv/bin/pytest -q tests/unit/test_manager_readiness_reasoning.py tests/unit/test_llm_gateway.py --tb=short` | Exit 0, 76 passed. Типизированный ответ, stale snapshot, foreign evidence, fallback, временный отказ Policy/route и единственная транспортная попытка на BOUNDED profile. |
+| `cd backend && .venv/bin/pytest -q tests/integration/temporal/test_manager_worker_review_workflow.py --tb=short` | Exit 0, 10 passed. Реальный dev server, refs-only history, прежние истории, stale-then-current input и потерянная квитанция. Platform и Gateway используют тестовые порты. |
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_manager_readiness_control.py tests/integration/postgres/test_plan_qa_execution.py -k 'readiness or assigned_input' --tb=short` | Exit 0, 10 passed, 18 deselected. Точный assignment, текущие данные и отдельный вход QA. |
+| `docker build --target native-runtime -t ai-res/temporal-native:g03-assigned-readiness-final infra/temporal_auth_poc` | Exit 0, Go tests с обычными и runtime tags, проверка lock-файлов и сборка. ID образа `sha256:965e6bf9bdb1fa6dae3a79cc56777be826bfee84e6f1e8e36296db6cf38aa71d`. |
+| `make contracts-check contracts-test infra-scan-secrets` | Exit 0, шесть проверок контрактов, 81 passed, 0 findings. |
+| `git diff --check` | Exit 0. |
+
+Независимые code/Python, security, совместимость Temporal и fail-closed
+проверки выполнены. Замечания HIGH по native payload и недоступности
+Policy исправлены. [Review](../reviews/G03_2026_11_28_REVIEWS.md#adr-293--readiness-в-manager-runtime).
+
+Открыты полная штатная приёмка readiness с защищённым native server, Policy и
+согласованным профилем/egress/бюджетом, а также восстановление после недоступности
+дольше существующего окна polling без нового wake. Следующий срез S24 включает
+доставку событий и их обработку одновременно с активным WorkerRun.
+Полный pre-pr и Linux CI относятся к общему завершению G03.
+
+## Checkpoint 28 ноября · ADR-289/290
+
+Configured Backend переоценивает незапущенный PRIMARY с истёкшим lease.
+Ошибка evaluator откладывает кандидата и продвигает курсор. NCP-32A
+связывает подписанное решение с SHA-256 входа, Policy и evidence.
+[Общий отчёт и команды](../groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
 ## Checkpoint 2026-11-27 · ADR-277–283
 
 Авторитетные acceptance/completeness/risk/runtime источники и финальная транзакционная ревалидация.

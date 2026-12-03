@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -235,3 +236,40 @@ async def test_invalid_trusted_composition_is_rejected_before_paid_call(reasonin
     with pytest.raises((ValueError, ManagerWorkerReviewRejected)):
         await ManagerWorkerReviewReasoning(gateway).review(replace(reasoning_input, **{field: value}))
     gateway.chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["approved", "foreign_finding", "legacy", "forced_escalation"])
+async def test_consultation_disclosure_uses_only_selected_snapshot_fields(reasoning_input, case):
+    raw = reasoning_input.snapshot.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    request_id = str(uuid4())
+    if case != "legacy":
+        raw["consultationRequestId"] = request_id
+    source = raw["reviewInput"]["sourceResult"]
+    evidence = raw["reviewInput"]["evidenceRefs"]
+    finding = {"findingId": "F-1", "classification": "FACT", "statement": "Check A passes.", "evidenceRefs": evidence}
+    source["findings"] = [finding | {"limitations": ["Only applies to A."]},
+                          finding | {"findingId": "F-2", "statement": "Private detail."}]
+    source["limitations"] = ["Scope is bounded.", "Private limit."]
+    if case == "forced_escalation":
+        raw["reviewInput"]["verificationPlan"]["independentQaRequired"] = True
+    issued = snapshot(reasoning_input, raw)
+    selection = {"findingIds": ["missing" if case == "foreign_finding" else "F-1"], "limitationIndexes": [0]}
+    gateway = AsyncMock()
+    gateway.chat.return_value = response(issued, json.dumps(opinion(issued, consultationSelection=selection)))
+    reasoner = ManagerWorkerReviewReasoning(gateway)
+    if case in {"foreign_finding", "legacy"}:
+        with pytest.raises(ManagerWorkerReviewRejected):
+            await reasoner.review(issued)
+        return
+    decision = await reasoner.review(issued)
+    sent = gateway.chat.await_args.args[0]
+    assert request_id not in sent.messages[1].content
+    if case == "forced_escalation":
+        assert decision.outcome == "ESCALATE" and decision.consultation_disclosure is None
+        return
+    projection = {"coordinationRequestId": request_id, "workerResultId": raw["workerResultId"],
+                  "findings": [finding], "limitations": ["Scope is bounded.", "Only applies to A."]}
+    digest = sha256(json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    assert decision.consultation_disclosure.model_dump(mode="json", by_alias=True) == {
+        **selection, "coordinationRequestId": request_id, "projectionSha256": digest,
+    }

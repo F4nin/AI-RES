@@ -52,7 +52,8 @@ class PlanQAAuthorityPreparer:
         if (not isinstance(policy, PlanWorkerGrantPolicy) or not isinstance(producer, PlanQAProducer)
                 or not producer.supports(config) or not isinstance(policy_version, str) or not policy_version
                 or not isinstance(grant_lifetime, timedelta) or grant_lifetime <= timedelta(0)
-                or not isinstance(actions, tuple) or len(set(actions)) != len(actions) or set(actions) != _ACTIONS
+                or not isinstance(actions, tuple) or len(set(actions)) != len(actions)
+                or frozenset(actions) not in {_ACTIONS, _ACTIONS | {WorkerPlatformAction.CALL_MODEL.value}}
                 or isinstance(authorization_timeout_seconds, bool) or not isinstance(authorization_timeout_seconds, (int, float))
                 or not math.isfinite(authorization_timeout_seconds) or authorization_timeout_seconds <= 0):
             raise ValueError("QA authority requires actual Policy, exact producer configuration and explicit positive limits.")

@@ -88,7 +88,7 @@ def test_audits_clean_and_tables_exist(world):
                       "platform.llm_poc_settlements", "platform.llm_poc_budget_audit", "platform.platform_request_nonces",
                       "platform.operation_execution_assignments", "platform.platform_auth_events", "platform.task_issuance_receipts",
                       "platform.manager_epic_context_versions", "platform.worker_dispatch_assignments", "platform.worker_activity_receipts",
-                      "platform.plan_dispatch_wakes", "platform.plan_coordination_deliveries"}
+                      "platform.plan_dispatch_wakes", "platform.plan_coordination_deliveries", "platform.consultation_disclosure_operators"}
 
 
 def test_cross_tenant_policies_are_an_explicit_allowlist_and_never_for_api(world):

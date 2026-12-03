@@ -1,5 +1,409 @@
 # REQUIREMENTS_TRACEABILITY
 
+## G03 · S23–S25 · NCP-38 и координация
+
+- DOC-088 v0.3 и DOC-076. Подписанный вызов модели привязан к действующим
+  назначению, Activity, grant и сохранённому входу. Policy, native окно
+  и оба PostgreSQL-бюджета проверены в синтетическом профиле.
+- DOC-055 и DOC-090 v1.2. HANDOFF сохраняет причинный event при закрытии
+  архивного DENY, победе Result и подтверждённом тайм-ауте источника.
+- DOC-061 и DOC-090. Отдельная CONSULTATION проходит одобренный PlanItem,
+  Gate, Policy, свою native Activity и независимый QA до выдачи проекции.
+
+[Проверки и ограничения](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · S23/S25 · NCP-36 и NCP-37
+
+- DOC-055 v1.8 §11.2 и §15. Native квитанция точной запущенной
+  Worker Activity и свежая сверка эффектов предшествуют атомарной
+  записи исхода и подтверждению Plan v2. Ранний тайм-аут, сохранённый
+  Result и изменившаяся authority блокируют переход.
+- DOC-091 v1.5. После записи PRIMARY и потери ответа Manager получает
+  квитанцию того же решения. Активная Operation с `REQUIRE_REWORK`
+  проверена на PostgreSQL и Temporal с replay.
+
+[Команды и ограничения](reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## G03 · S24/S25 · PROC-MVP · отказ HANDOFF
+
+После подтверждённого Policy DENY исходный Run может продолжить Task.
+Проверки различают отмену точного не стартовавшего резерва и отмену с чужой
+причиной. Для закрытия Task и Operation требуется принятый результат с QA.
+[Отчёт](reviews/G03_2026_12_03_HANDOFF_POLICY_DENIAL.md).
+
+## G03 · Регрессии ADR-336 · 2026-12-03
+
+- DOC-055 §3.5 и S22/S23. Смена версии Plan после READY отклоняет выдачу lease
+  и первый Worker вход. Новый input scope не создаётся.
+- NCP-35 и S24. Отзыв дополнительного Policy во время native FINISH скрывает
+  всю проекцию CONSULTATION, даже если SQL ACL остаётся действующей.
+- PROC-MVP и S24/S25. Точный REJECT или DENY без дочерней попытки не удерживает
+  Task с принятым независимым QA. Тесты сохраняют блокировку открытых заявок.
+
+[Команды, тесты и границы покрытия](reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+**G03 · S24 · NCP-35 / DOC-088.** Сквозной native CONSULTATION добавлен
+в backend job Linux CI. Проверки схемы PostgreSQL требуют точные
+таблицы допуска и операторов миграции 0141.
+[Срез приёмки](reviews/G03_2026_12_01_ACCEPTANCE.md).
+
+## G03 · NCP-35 · native CONSULTATION
+
+Штатный Worker listener по HTTPS выдаёт принятую проекцию с SQL ACL
+живой исходной Temporal Activity. После закрытия этой Activity PostgreSQL
+всё ещё разрешает точную проекцию. Ответ по HTTPS становится 404.
+CONSULTATION использует одну History и отдельный сценарий Compose.
+[Проверки и ревью](reviews/G03_2026_12_01_NATIVE_CONSULTATION.md)
+
+
+## G03 · NCP-35 · отзывный допуск CONSULTATION
+
+Миграция 0141 применяет операторский ACL к точному тексту и всем ссылкам.
+Операторская запись и отзыв привязаны к scoped login и активной MFA.
+После native FINISH Backend сверяет прежний ACL ID в новой транзакции.
+Сквозной native CONSULTATION и целевое включение остаются открытыми.
+[Проверки и ревью](reviews/G03_2026_12_01_CONSULTATION_DISCLOSURE_ACL.md)
+
+
+## G03 · DELEGATED_SUBTASK · точный одобренный PlanItem
+
+Backend связывает заявку с хешем одобренной версии плана, материализует
+Task и готовит кандидат для отдельного coordination Gate и Policy admission.
+В PostgreSQL проверены штатная роль Manager, конкурирующая заявка,
+другой тип запроса, повтор и отсутствие dispatch до независимой Policy.
+
+[Отчёт](reviews/G03_2026_12_01_DELEGATED_PLAN_ITEM.md)
+
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверен отказ через Temporal
+Frontend во время подтверждённого простоя History и после замены
+процесса на том же адресе для прежнего окна. Свежее окно подтверждается.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_RESTART.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверен маршрут Backend →
+Temporal Frontend → новый History. Старое окно и повтор открытия
+отклоняются, свежие окна подтверждаются на обоих владельцах.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_ROUTE.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Приватное наблюдение сверяет
+поколение History с PostgreSQL. Отказ прежнего владельца проверяется
+отдельно от отказа на новом владельце и истечения окна.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_PERSISTED_RANGE.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** В тесте PostgreSQL окно
+в 2 секунды ограничивает выдачу при 30-секундном лимите Policy.
+Медленный observer и повторная ACL дают отказ без выдачи.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_WINDOW_LIMIT.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** После принудительной
+передачи lease отдельному History-процессу старое окно отклоняется
+до дедлайна. Свежая пара для той же попытки подтверждается.
+Автоматический failover и штатная приёмка открыты.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_PEER.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Native тест проверяет отказ
+по старому окну после реального увеличения RangeID в одном процессе.
+Та же Activity остаётся активной и подтверждает новое окно.
+Межпроцессный failover и штатная приёмка открыты.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_SHARD_RANGE.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверён отказ в подтверждении
+окна после моделируемой отмены Linux-таймера, даже когда настенные
+и монотонные отсчёты на концах выглядят штатно. Старое окно остаётся
+закрытым после перезапуска таймера. Целевая модель часов и штатная
+приёмка открыты. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_CLOCK_WATCH.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Подписанный ID окна резервируется
+однократно через PostgreSQL. Просроченный или повторно предъявленный
+допуск закрывает отправку. Temporal блокирует повторную отправку
+приватного наблюдения. Штатная приёмка открыта.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_OPEN_ADMISSION.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Два вызова используют одно
+подписанное окно. Проверены поздний heartbeat, дубликаты,
+истечение и отказ при несовпадении поколения на тестовых данных.
+Продакшен-допуск и сквозной CONSULTATION остаются открытыми.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_WINDOW.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверен приватный
+Backend → Frontend → History вызов по точной сохранённой квитанции
+в native-фикстуре. Выдача CONSULTATION остаётся закрытой до штатной
+ACL, доказательства непрерывности и сквозной приёмки.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_TRANSPORT.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** PostgreSQL подтверждает
+получение параметров точного старта после подтверждённой проекции
+и отказ legacy до ACL/observer. Штатный вызов History остаётся
+открытым. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_BACKEND_RECEIPT.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Тестовый History-маршрут
+проверяет точный native start после защищённой регистрации.
+Штатная авторизация запроса Backend, ACL и доказательство
+непрерывности окна остаются открытыми.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_ROUTING.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Точный native start сохраняется
+при выдаче Worker. Проверены replay, привязка к digest и отказ
+смены start request ID/Stamp. Решение о выдаче CONSULTATION
+по этой квитанции ожидает штатный reader и ACL.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_START_RECEIPT.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверены атомарное чтение
+состояния Go reader с двойниками Temporal History и PostgreSQL-отказ
+при исчерпании окна даже с двумя положительными ответами.
+Штатная связь с native issuance и текущая ACL открыты.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_READER.md)
+
+**G03 · S24 · NCP-35 / DOC-088.** Проверены порядок повторного
+допуска, отказ после закрытия или недоступности попытки и истечение
+credential во время финального наблюдения. PostgreSQL использует
+тестовый порт. Штатная native-проверка и ACL остаются открытыми.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FINAL_OBSERVATION.md)
+
+**G03 · S24 · PROC-MVP / ADR-332.** Отрицательные ветки исторического
+HANDOFF покрывают свёртку Task и Plan Operation. Второй стартовавший
+преемник и смежные звенья не закрывают Plan. Одношаговый HANDOFF
+с независимым QA сохраняет причинность `task.completed` →
+`operation.succeeded`. [Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_COMPLETION.md)
+
+**G03 · ADR-330 · NCP-34 / DOC-091.** Compose HANDOFF покрывает
+проекцию по точному событию, отказ после повторной проверки Policy,
+идемпотентный REVIEW_PENDING и подписанное чтение Manager. Проверены
+отказ для другого результата и Workflow Run и точный план QA.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-329 · NCP-34 / DOC-088.** Native Compose подтверждает
+штатный WorkerReasoning преемника, checkpoint с ID WorkerResult,
+отказ доступа к нему с токеном источника и повторную выдачу прежней
+квитанции с одним вызовом тестового Gateway.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-328 · NCP-34.** Native HANDOFF связывает записанный
+WorkerResult с точной Activity преемника. Отказ при чужом токене
+сохраняет отсутствие результата. Повтор подписанного запроса
+оставляет одну запись и одно событие Outbox. Native история
+содержит только два ID в квитанции результата.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-327 · NCP-34.** Native Compose связывает первый вход
+DOC-088 с настоящей Activity преемника HANDOFF. HTTP 404 для хеша
+токена источника сохраняет WAITING_FOR_GATE. Два запроса преемника
+возвращают один и тот же канонический вход. Проверены Model Registry,
+парный бюджет, подтверждение отмены в истории и replay.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-326 · NCP-34.** Native Compose проверяет реальные
+Activity tokens в Plan v2, точный successor wake, атомарную
+передачу, hold бюджета Run и продукта, повтор подписанной доставки
+Outbox, ActivityTaskCanceled и доменный CANCELLED, replay истории.
+Граница доказательств описана в [отчёте S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-325 · NCP-34.** Replay на Temporal dev проверяет wake
+до и после ошибки Activity преемника, дедупликацию, адресную остановку
+во время lookup и решения PENDING, порядок команд старой истории и
+одну команду действия на Workflow Task.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-324 · NCP-34.** PostgreSQL покрывает истечение Policy
+при живых grant и lease, отказ для прежнего wake/Activity/binding,
+новый явный резерв и точный повтор старого решения, а также бюджет
+преемника после передачи, смену токена попытки и отзыв grant.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-323 · NCP-34.** Тесты Temporal проверяют чтение точного
+wake до окончания координационного таймера, replay старой истории,
+одну команду на Workflow Task и отсутствие CancelTimer. Тест Go
+проверяет допуск нового marker с существующим 30-секундным таймером.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#handoff-во-время-таймера-координации).
+
+**G03 · ADR-322 · NCP-34.** DOC-089 v1.3 связывает повтор с исходным
+WorkerRun, wake и Workflow Run. Тесты проверяют дедупликацию wake,
+точную привязку, отказ при неверном ID или отсутствии допуска,
+ветвление на временной и постоянной ошибках и Temporal replay.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+**G03 · ADR-321 · NCP-34.** Защищённая аренда Outbox адресует только
+исходную Activity. Подтверждённая история даёт Backend право записать
+`worker_run.cancelled` со ссылкой на команду. Повтор аренды и поздний
+исход не создают второй переход. Позитивный native end-to-end открыт.
+
+**G03 · ADR-320 · NCP-34.** DOC-068 v1.18 и 0136 связывают
+защиту native сигнала, команды Activity и пустого heartbeat с
+сохранённым HANDOFF и последней квитанцией источника.
+Подтверждение через штатный Outbox и доменный исход остаются открыты.
+
+**G03 · ADR-319 · NCP-34.** Причинная связь события отмены с первым
+входом преемника используется для точного выбора источника. Temporal
+dev подтвердил адресную отмену и replay при повторной доставке.
+Native и доменное подтверждение остаются открытыми.
+
+**G03 · ADR-318 · NCP-34.** Активный Plan Workflow выбирает и
+планирует преемника по DOC-089 v1.3. Native auth-control и 0135
+проверяют точное назначение по wake плюс действующее полномочие
+запуска. Сценарии прямого HANDOFF и адресной отмены источника
+учитываются раздельно до сквозного native evidence.
+
+**G03 · ADR-317 · NCP-34.** Доверенный wake и исходный Run
+однозначно определяют допустимый HANDOFF dispatch. Для чужого или
+уже выданного dispatch действуют WAITING/404. Сквозная проверка native запуска остаётся открытой.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#точное-чтение-преемника-по-wake).
+
+**G03 · ADR-316 · NCP-34.** Отдельный Policy binding может
+опубликовать один dispatch в той же Plan Operation. Текущий источник
+продолжает работу до защищённого первого входа преемника.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#публикация-назначения-преемника-handoff).
+
+**G03 · ADR-315 · NCP-34.** Точный Worker first-entry сохраняет
+в одном commit запуск преемника, отзыв источника и адресную команду.
+Новая попытка после передачи использует собственные полномочия.
+Live Temporal и остановка исходной Activity ещё требуют проверки.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#защищённый-первый-вход-handoff).
+
+**G03 · ADR-314 · NCP-34.** Причинная пара событий старта и отмены
+подтверждает передачу. Актуальный допуск на чтение и бюджет использует
+собственный grant преемника. Native сквозная приёмка открыта.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#полномочия-преемника-после-передачи-handoff).
+
+**G03 · ADR-313 · NCP-34.** Первый старт преемника, отзыв действующих
+grants источника, состояние CANCEL_REQUESTED, адресный Outbox и аудит
+связаны одной транзакцией. Подтверждение native отмены остаётся открытым.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарная-передача-при-первом-старте-handoff).
+
+**G03 · ADR-312 · NCP-34.** Отдельное решение Policy связано
+с источником, преемником, Task, точной Gate, lease, grant и бюджетом.
+Проверка доступа выполняется повторно после решения. Первый запуск
+и перенос полномочий остаются отдельным срезом.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#допуск-policy-для-точного-резерва-handoff).
+
+**G03 · ADR-311 · NCP-34.** Temporal получает авторизованный DOC-089
+во время исходной Activity, ограничивает повторы после платного вызова
+и передаёт компактные ссылки. Дальнейший переход полномочий открыт.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#оценка-handoff-во-время-исходной-activity).
+
+**G03 · ADR-310 · NCP-34.** Readiness оценка нового Context преемника
+покрыта подписанными чтением/записью, Policy, точным повтором и
+PostgreSQL Gate. Штатный запуск оценки и полный переход остаются открыты.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанная-оценка-преемника-по-doc-089).
+
+**G03 · ADR-309 · NCP-34.** Проверка отдельного Gate из DOC-055 покрывает
+собственный Context и grant/budget, живой источник и актуальный резерв,
+срок и технические повторы. Проверено отсутствие publish dispatch.
+Полномочия преемника и адресная отмена источника ещё открыты.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#отдельный-readiness-gate-преемника-handoff).
+
+**G03 · ADR-308 · NCP-34.** Резервирование преемника покрывает
+ту же Task и Plan Operation, отдельный Context, grant и budget, повтор
+и сохранение исходных полномочий. Полная передача по Spec Add. v1.2
+остаётся открытой. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#резервирование-преемника-handoff).
+
+**G03 · ADR-307 · NCP-34.** Manager Runtime передаёт явное типизированное
+распоряжение по точному HANDOFF, когда это разрешает доверенный маршрут.
+PostgreSQL и Temporal evidence охватывают подписанный запрос, отказ и replay.
+Полная передача работы остаётся открытой.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#формирование-распоряжения-handoff-в-manager-runtime).
+
+**G03 · ADR-306 · NCP-34.** Проверка распоряжения об исходном WorkerRun
+покрыта на подписанном HTTP и PostgreSQL. Отказ при недоступном
+преемнике сохраняет Run и grant. Атомарный переход, новый Gate и
+адресная отмена остаются открытыми.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#подписанное-распоряжение-handoff).
+
+**G03 · ADR-304/305.** Для CONSULTATION Add. v1.2 Spec покрыт связанный
+выбор Manager и возврат проекции при подписанной исходной попытке.
+PostgreSQL/HTTP подтверждают принятый дочерний Run, отказ чужому
+запросу, отсутствующему grant и одному закрытому evidence ref. Native
+liveness и реальный ACL provider остаются условиями завершения требования.
+[Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#выбор-manager-и-выдача-консультации).
+
+**G03 · ADR-303 · NCP-35.** Подписанный выбор проекции CONSULTATION и
+digest точно связаны с Result и Gate. Проверки покрывают неправильную
+заявку, отсутствующие элементы и изменённый повтор. Сквозная выдача
+живой исходной попытке остаётся открытой.
+[Evidence](increments/S24_manager_worker_coordination_REPORT.md#подписанный-выбор-проекции-консультации).
+
+**G03 · ADR-301/302.** Spec Add. v1.2 и DOC-061 привязаны к штатному принятию
+CONSULTATION с точным результатом и Outbox. Проверка покрывает подписанный
+результат, повтор и отсутствие содержимого в событии. Возврат принятого
+результата источнику по NCP-35 остаётся открытым. DOC-055 и S25 покрывают
+поздний терминальный статус и отмену при потере ответа review в пределах
+существующего бюджета recovery Activity.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#принятие-результата-консультации-и-outbox) ·
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#восстановление-review-при-отложенном-завершении-operation).
+
+**ADR-298 · S24.** DOC-006/007, DOC-055 и DOC-088 связаны
+с отдельными Manager reservation, purpose-bound Gate, Allow Policy,
+native dispatch и READ_INPUT для точно назначенного дочернего Run.
+Повтор input и выдача бюджета удерживают актуальную source authority.
+Native Temporal подтверждает назначенный Manager REJECT во время
+исходной Activity и replay. Завершение требования Spec v1.22 о возврате
+принятого результата CONSULTATION исходному Run зависит от NCP-35.
+[Проверки](increments/S24_manager_worker_coordination_REPORT.md#назначенный-запуск-в-дочерней-plan-v2).
+
+**ADR-297 · S24.** DOC-055 связывает первый старт с live source
+authority, положительным допуском и собственными Gate, lease и grant
+дочернего Run. Изоляция обычного dispatch/READ_INPUT реализована.
+[Код и evidence](increments/S24_manager_worker_coordination_REPORT.md#полномочия-при-первом-старте).
+
+**ADR-296 · S24.** Отдельный допуск после решения Manager связан
+с точным исходным Workflow, обязательным дочерним Gate, существующими грантом
+и бюджетом, проверкой возраста, отзывом полномочий и audit/binding.
+[Доказательства](increments/S24_manager_worker_coordination_REPORT.md#допуск-подготовленного-производного-workerrun).
+
+**ADR-295 · S24.** NCP-24/29/32A и DOC-090 связаны с назначенным
+рассмотрением предложения, допустимыми исходами, проверками перед записью,
+ограниченным повтором до модели и refs-only replay.
+[Доказательства](increments/S24_manager_worker_coordination_REPORT.md#решение-manager-по-заявке-координации).
+
+**ADR-294 · S24.** NCP-29/NCP-32A связаны с exact tenant delivery, устойчивым
+request ID, подтверждением доставки, обработкой при активной Worker Activity,
+отдельным окном восстановления чтения и Temporal replay.
+[Доказательства](increments/S24_manager_worker_coordination_REPORT.md#доставка-уведомления-и-чтение-статуса-координации).
+
+**ADR-293 · S22.** DOC-002 §7, DOC-055 §3 и NCP-32A связаны с отдельной
+семантической оценкой перед Backend Gate, текущей Policy, запретом повторного
+расхода для неоднозначного результата и Temporal replay.
+[Проверки](increments/S22_readiness_gate_REPORT.md#назначенная-оценка-readiness-в-manager-runtime).
+
+**ADR-292 · S25.** DOC-002 §9, §27.1–27.4 и DOC-055 связаны с доказательством
+цепочки REWORK, сохранением независимых FAIL/PASS, принятием Task/Plan по
+текущим данным, историческим replay и восстановлением терминального статуса.
+[Проверки](increments/S25_independent_qa_rework_REPORT.md#завершение-task-и-plan-после-rework).
+
+**ADR-291 · S22/S25.** DOC-002 §9 и NCP-32A связаны с отдельными фазами
+readiness автора и QA, blind-first границей данных и свежестью решения.
+[PostgreSQL evidence](increments/S25_independent_qa_rework_REPORT.md#назначенный-readiness-вход-независимого-qa).
+
+**G03 · S22/S23/S24/S25 · ADR-289/290.** DOC-055 §3.4–3.5, DOC-061
+и NCP-32A связаны с точной заменой истёкшего lease, replay Workflow,
+двумя назначенными reads, rework assessment и Policy при записи решения.
+[Проверки](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
+**G03 · S25 · ADR-288.** DOC-002 §9, DOC-055 и NCP-28 связаны с
+тестами отдельного Gate, lease, dispatch, технического повтора и защищённого
+первого входа дочернего REWORK. Проверены отказ при неподходящем PlanItem
+и транзакционный отказ по устаревшей assessment.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-gate-и-dispatch-повторной-попытки)
+
+**G03 · S25 · ADR-287.** DOC-002 §9 и NCP-27/NCP-28 связаны с
+подготовкой REWORK, exact lineage актуальной оценки, собственными grant и
+бюджетом, и отказом по устаревшей оценке. Первый Gate относится к открытой
+части NCP-28.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#подготовка-повторной-попытки-primary)
+
+**G03 · S25 · ADR-286.** DOC-002 §27.1/27.3 и DOC-055 §B: агрегатор
+поддерживает успешное завершение полного набора принятых Task для opt-in Plan v2.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#завершение-operation-по-принятым-задачам).
+
+**G03 · S25 · ADR-285.** DOC-002 §27.2 и DOC-055 §C/F: отдельная
+приёмка QA отчёта поверх подписанного Result/finding, QA Run lifecycle
+и точное восстановление квитанции без повторной модели.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#принятие-результата-qa-run-по-ncp-33a).
+
+**G03 · S25 · ADR-284.** DOC-002 §14.1 и §26.1, DOC-008: ограниченная
+проекция завершения Task по проверенному корневому PRIMARY. Остаются
+терминализация штатного QA Run, производные ветви и DAG/Operation outcome.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доменное-завершение-task-plan-v2).
+
 **G03 · S22/S23/S25 · ADR-277–283 · 2026-11-27.** DOC-055 и DOC-002 Gate:
 acceptance/expected output, exact version binding COMPLETENESS, risk/QA obligation,
 configured runtime и transactional final start покрыты целевыми PostgreSQL-тестами

@@ -1,7 +1,7 @@
 """Persist a signed Manager opinion under the exact active, authorized Plan v2 assignment."""
 
 from asyncio import timeout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 from typing import Protocol
@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import context_resources_current
+from ai_res.application.manager_readiness_input import ManagerReadinessInputControl, PlanReadinessInput
 from ai_res.db.cas import canonical_json
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter
@@ -74,7 +75,8 @@ class ManagerReadinessControl:
 
     async def record(
         self, credential: VerifiedPlatformCredential, execution: PlatformExecution, workflow_id: str,
-        workflow_run_id: UUID, decision: PlanWorkerReadinessDecision,
+        workflow_run_id: UUID, decision: PlanWorkerReadinessDecision, *, input_control: ManagerReadinessInputControl | None = None,
+        input_hash: str | None = None,
     ) -> RecordedPlanWorkerDecision:
         if credential.issuer is not ServiceName.MANAGER_RUNTIME or credential.expires_at <= utc_now():
             raise _hidden()
@@ -85,8 +87,11 @@ class ManagerReadinessControl:
         )
         async with UnitOfWork(self._factory) as uow:
             await uow.with_tenant(assigned.organization_id, assigned.project_id)
-            await self._lock_binding(uow.session, assigned, expires_at=credential.expires_at)
+            snapshot = await self._check_binding(
+                uow.session, assigned, credential, execution, input_control, input_hash, expires_at=credential.expires_at,
+            )
             await self._check_context(uow.session, assigned)
+        input_grant = None if input_control is None or snapshot is None else await input_control.authorize(snapshot)
         try:
             async with timeout(self._timeout):
                 grant = await self._policy.authorize(assigned)
@@ -97,10 +102,23 @@ class ManagerReadinessControl:
                 or grant.semantic_policy_version != decision.semantic_policy_version):
             raise _hidden()
 
+        expires_at = min(grant.expires_at, credential.expires_at)
+        if input_grant is not None:
+            expires_at = min(expires_at, input_grant.expires_at)
+            if input_grant.input.valid_until is not None:
+                expires_at = min(expires_at, input_grant.input.valid_until)
         async with UnitOfWork(self._factory) as uow:
             await uow.with_tenant(assigned.organization_id, assigned.project_id)
             session = uow.session
-            await self._lock_binding(session, assigned, expires_at=min(grant.expires_at, credential.expires_at))
+            current = await self._check_binding(session, assigned, credential, execution, input_control, input_hash, expires_at=expires_at)
+            replay_after_commit = (
+                snapshot is not None and snapshot.handoff_decision_id is not None and not snapshot.replay_only
+                and current is not None and current.replay_only and replace(current, replay_only=False) == snapshot
+            )
+            if current != snapshot and not replay_after_commit:
+                raise _hidden()
+            if input_control is not None and input_grant is not None:
+                await input_control.revalidate(session, input_grant)
             await self._check_context(session, assigned)
             try:
                 async with timeout(self._timeout):
@@ -109,12 +127,48 @@ class ManagerReadinessControl:
                 raise ProblemError(ErrorCode.POLICY_ENGINE_UNAVAILABLE, "Readiness Policy unavailable.") from None
             if allowed is not True:
                 raise _hidden()
-            await self._persist(session, assigned, grant, execution.correlation_id)
-            if min(grant.expires_at, credential.expires_at) <= utc_now():
+            await self._persist(
+                session, assigned, grant, execution.correlation_id,
+                decision_after=None if current is None else current.decision_after,
+                replay_only=current is not None and current.replay_only,
+                handoff_decision_id=None if current is None else current.handoff_decision_id,
+            )
+            if expires_at <= utc_now():
                 raise _hidden()
         return RecordedPlanWorkerDecision(assigned.operation_id, decision.decision_id)
 
-    async def _lock_binding(self, session: AsyncSession, assigned: AssignedPlanWorkerDecision, *, expires_at: datetime) -> None:
+    async def _check_binding(
+        self, session: AsyncSession, assigned: AssignedPlanWorkerDecision, credential: VerifiedPlatformCredential, execution: PlatformExecution,
+        input_control: ManagerReadinessInputControl | None, input_hash: str | None, *, expires_at: datetime,
+    ) -> PlanReadinessInput | None:
+        has_input = await self._lock_binding(session, assigned, expires_at=expires_at)
+        reservations = (await session.scalars(text("""
+            SELECT m.id FROM agents.worker_coordination_manager_decisions m
+            JOIN agents.worker_coordination_requests r
+              ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=(m.organization_id,m.project_id,m.source_worker_run_id,m.request_id)
+            JOIN agents.worker_runs w ON (w.organization_id,w.project_id,w.id)=(m.organization_id,m.project_id,m.approved_child_run_id)
+            WHERE (w.organization_id,w.project_id,w.operation_id,w.task_id,w.context_package_version_id)=
+                  (:org,:project,:operation,:task,:context)
+              AND m.id=m.handoff_disposition_ref AND (r.request_type,m.outcome)=('HANDOFF','APPROVE')
+            LIMIT 2
+        """), {"org": assigned.organization_id, "project": assigned.project_id, "operation": assigned.operation_id,
+               "task": assigned.decision.task_id, "context": assigned.decision.context_package_version_id})).all()
+        if len(reservations) > 1 or (reservations and not has_input):
+            raise _hidden()
+        if has_input:
+            if input_control is None:
+                raise _hidden()
+            result = await input_control.ensure_matches_decision(
+                session, credential, execution, assigned.workflow_id, assigned.workflow_run_id, assigned.decision, input_hash,
+            )
+            if result.handoff_decision_id != (reservations[0] if reservations else None):
+                raise _hidden()
+            return result
+        if input_hash is not None:
+            raise _hidden()
+        return None
+
+    async def _lock_binding(self, session: AsyncSession, assigned: AssignedPlanWorkerDecision, *, expires_at: datetime) -> bool:
         decision = assigned.decision
         params = {
             "org": assigned.organization_id, "project": assigned.project_id, "operation": assigned.operation_id,
@@ -123,13 +177,13 @@ class ManagerReadinessControl:
             "action": PlatformAction.RECORD_WORKER_READINESS.value, "expires": expires_at, "task": decision.task_id,
             "task_version": decision.task_version, "plan": decision.plan_version_id, "item": decision.plan_item_id,
             "plan_hash": bytes.fromhex(decision.plan_hash), "context": decision.context_package_version_id,
-            "definition": decision.worker_definition_version_id,
+            "definition": decision.worker_definition_version_id, "read_input": PlatformAction.READ_WORKER_READINESS_INPUT.value,
         }
         if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
             raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "Manager readiness requires read committed isolation.")
         # Cancellation and first Worker entry use the assignment before the Operation.
         parent = await session.scalar(text("""
-            SELECT id FROM platform.operation_execution_assignments
+            SELECT :read_input=ANY(allowed_actions) FROM platform.operation_execution_assignments
              WHERE (organization_id,project_id,operation_id,id,workflow_id,workflow_run_id)=
                    (:org,:project,:operation,:assignment,:workflow,:run)
                AND (workflow_type,workflow_contract_version,task_queue)=(:workflow_type,:major,:queue)
@@ -141,7 +195,7 @@ class ManagerReadinessControl:
         operation = await session.scalar(text("""
             SELECT id FROM operations.operations WHERE (organization_id,project_id,id)=(:org,:project,:operation)
               AND operation_type='PLAN_EXECUTION' AND status IN ('RUNNING','WAITING_FOR_DEPENDENCY')
-            FOR SHARE
+            FOR NO KEY UPDATE
         """), params)
         if operation is None:
             raise _hidden()
@@ -170,6 +224,7 @@ class ManagerReadinessControl:
         """), params)
         if task is None:
             raise _hidden()
+        return parent is True
 
     async def _check_context(self, session: AsyncSession, assigned: AssignedPlanWorkerDecision) -> None:
         decision = assigned.decision
@@ -186,6 +241,7 @@ class ManagerReadinessControl:
 
     async def _persist(
         self, session: AsyncSession, assigned: AssignedPlanWorkerDecision, grant: PlanWorkerDecisionGrant, correlation_id: UUID,
+        *, decision_after: datetime | None, replay_only: bool, handoff_decision_id: UUID | None,
     ) -> None:
         decision = assigned.decision
         body = decision.model_dump(by_alias=True, mode="json")
@@ -198,22 +254,29 @@ class ManagerReadinessControl:
         inserted = await session.scalar(text("""
             INSERT INTO governance.plan_worker_readiness_decisions(organization_id,project_id,operation_id,id,
                 assignment_id,workflow_run_id,plan_item_id,decision,policy_version)
-            VALUES (:org,:project,:operation,:id,:assignment,:run,:item,CAST(:body AS jsonb),:policy)
+            SELECT :org,:project,:operation,:id,:assignment,:run,:item,CAST(:body AS jsonb),:policy
+            WHERE NOT :replay_only
             ON CONFLICT (organization_id,project_id,id) DO NOTHING
-            RETURNING id
-        """), params)
+            RETURNING recorded_at
+        """), params | {"replay_only": replay_only})
         if inserted is None:
             same = await session.scalar(text("""
                 SELECT id FROM governance.plan_worker_readiness_decisions WHERE (organization_id,project_id,id)=(:org,:project,:id)
                   AND (operation_id,assignment_id,workflow_run_id,plan_item_id,decision)=
                       (:operation,:assignment,:run,:item,CAST(:body AS jsonb))
-            """), params)
+                  AND (CAST(:derived_at AS timestamptz) IS NULL OR recorded_at>:derived_at)
+            """), params | {"derived_at": decision_after})
             if same is None:
                 raise ProblemError(ErrorCode.AGGREGATE_VERSION_CONFLICT, "A readiness decision ID is already bound.")
             return
+        if decision_after is not None and inserted <= decision_after:
+            raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "The readiness decision timestamp could not be established.")
+        details = {"decisionId": str(decision.decision_id), "outcome": decision.outcome}
+        if handoff_decision_id is not None:
+            details["handoffDecisionId"] = str(handoff_decision_id)
         await SqlAuditWriter(session).write(AuditRecord(
             action="MANAGER_WORKER_READINESS_RECORDED", outcome=AuditOutcome.SUCCEEDED,
             actor_type="MANAGER", actor_id=str(assigned.assignment_id), resource_type="TASK", resource_id=str(decision.task_id),
             organization_id=str(assigned.organization_id), project_id=str(assigned.project_id), request_id=str(correlation_id),
-            policy_version=grant.policy_version, details={"decisionId": str(decision.decision_id), "outcome": decision.outcome},
+            policy_version=grant.policy_version, details=details,
         ))

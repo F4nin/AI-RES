@@ -8,12 +8,15 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ai_res.application.plan_primary_producer import PlanPrimaryProducerConfig
+from ai_res.application.coordination_execution_admission import CoordinationAdmission, admit_coordination_execution_page, prepare_coordination_gate_page
+from ai_res.application.plan_primary_page import prepare_plan_primary_page
+from ai_res.application.plan_primary_producer import PlanPrimaryProducer, PlanPrimaryProducerConfig
 from ai_res.application.plan_qa_execution import PlanQAExecution
 from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
 from ai_res.application.plan_worker_start_facts import PlanWorkerStartFactsSource
@@ -38,22 +41,37 @@ class PlanWorkerExecutionHost:
         self, factory: async_sessionmaker[AsyncSession], policy: PlanWorkerGrantPolicy,
         primary: PlanPrimaryProducerConfig, primary_route: QAInputModelRoute, qa: PlanQAExecution, *,
         output_contracts: WorkerOutputContracts, load_registry: Callable[[], Awaitable[ModelRegistry]],
-        primary_managed_versions: ManagedVersions | None = None,
+        primary_managed_versions: ManagedVersions | None = None, coordination: CoordinationAdmission | None = None,
+        coordination_route: QAInputModelRoute | None = None,
     ) -> None:
         if (not isinstance(qa, PlanQAExecution) or not isinstance(policy, PlanWorkerGrantPolicy)
                 or not isinstance(output_contracts, WorkerOutputContracts) or output_contracts is not qa.result_contracts or not callable(load_registry)
+                or coordination is not None and not isinstance(coordination, CoordinationAdmission)
                 or primary.tools or primary.lease_lifetime is None or primary.acceptance_policy is None
                 or primary.verification_plan != qa.config.gate.verification_plan
                 or primary.acceptance_policy != qa.config.gate.acceptance_policy
                 or (primary.model_profile_id, primary.classification, primary.egress_policy, primary.budget_profile_version) !=
                    (primary_route.profile_id, primary_route.classification, primary_route.egress.value, primary_route.budget_profile_version)):
             raise ValueError("Worker host requires exact connected PRIMARY/QA configuration and current Policy.")
+        if coordination_route is not None and (
+            coordination is None
+            or (coordination_route.profile_id, coordination_route.classification, coordination_route.egress, coordination_route.budget_profile_version)
+            != (primary_route.profile_id, primary_route.classification, primary_route.egress, primary_route.budget_profile_version)
+        ):
+            raise ValueError("Coordination dispatch requires explicit Policy and an exact child model route.")
         self._factory, self._qa, self._outputs = factory, qa, output_contracts
-        self._primary = primary
-        self._primary_source = PlanWorkerStartFactsSource(
+        self._primary, self._coordination = primary, coordination
+        self._rework_producer = PlanPrimaryProducer(
             factory, policy, primary, verification_mechanism=qa, runtime_managed_versions=primary_managed_versions,
         )
+        self._primary_source = PlanWorkerStartFactsSource(
+            factory, policy, primary, verification_mechanism=qa, runtime_managed_versions=primary_managed_versions,
+            handoff_max_request_age=None if coordination is None or coordination_route is None else coordination.limits.max_request_age,
+        )
         self._primary_admission = RegisteredQAInputAdmission(primary_route, load_registry)
+        self._coordination_input_admission = (
+            RegisteredQAInputAdmission(coordination_route, load_registry) if coordination_route is not None else None
+        )
         self._delivery: WorkerInputDelivery | None = None
 
     @property
@@ -83,14 +101,18 @@ class PlanWorkerExecutionHost:
         if self._delivery is not None:
             raise ValueError("Worker host is already bound to a listener.")
         assert self._primary.lease_lifetime is not None
+        purposes = {WorkerStartPurpose.PRIMARY, WorkerStartPurpose.INDEPENDENT_QA}
+        if self._coordination_input_admission is not None:
+            purposes.update({WorkerStartPurpose.CONSULTATION, WorkerStartPurpose.DELEGATED_SUBTASK, WorkerStartPurpose.HANDOFF})
         first_start = WorkerInputStart(
             self._factory, contracts, self._outputs, self._source, lease_lifetime=self._primary.lease_lifetime,
-            purposes=frozenset({WorkerStartPurpose.PRIMARY, WorkerStartPurpose.INDEPENDENT_QA}),
+            purposes=frozenset(purposes),
             facts_in_session=self._source_in_session,
         )
         self._delivery = WorkerInputDelivery(
             authority, contracts, admission=self._qa.input_admission, primary_admission=self._primary_admission,
-            first_start=first_start, timeout_seconds=self._qa.config.input_timeout_seconds,
+            coordination_admission=self._coordination_input_admission, first_start=first_start,
+            timeout_seconds=self._qa.config.input_timeout_seconds,
         )
         return self._delivery
 
@@ -108,13 +130,55 @@ class PlanWorkerExecutionHost:
                 log.warning("Worker result processing deferred", extra={"error_class": type(error).__name__})
             await asyncio.sleep(config.poll_interval_seconds)
 
+    async def _process_rework(self) -> None:
+        config = self._qa.config
+        cursor = None
+        while True:
+            try:
+                cursor = await prepare_plan_primary_page(
+                    self._factory, self._rework_producer, config.organization_id, config.project_id,
+                    namespace=config.namespace, page_size=config.max_page_size, after=cursor,
+                    error_retry_delay=timedelta(seconds=config.poll_interval_seconds),
+                    rework_binding=config.acceptance.binding, candidate_timeout_seconds=config.processing_timeout_seconds,
+                )
+            except (ProblemError, SQLAlchemyError, TimeoutError) as error:
+                log.warning("Worker rework preparation deferred", extra={"error_class": type(error).__name__})
+            await asyncio.sleep(config.poll_interval_seconds)
+
+    async def _admit_coordination(self, admission: CoordinationAdmission) -> None:
+        config = self._qa.config
+        cursor = gate_cursor = None
+        while True:
+            try:
+                if self._coordination_input_admission is not None:
+                    gate_cursor = await prepare_coordination_gate_page(
+                        self._factory, self._rework_producer, config.organization_id, config.project_id,
+                        namespace=config.namespace, after=gate_cursor, page_size=config.max_page_size,
+                        timeout_seconds=config.processing_timeout_seconds, max_request_age=admission.limits.max_request_age,
+                    )
+                cursor = await admit_coordination_execution_page(
+                    self._factory, admission, config.organization_id, config.project_id,
+                    namespace=config.namespace, after=cursor, page_size=config.max_page_size,
+                    timeout_seconds=config.processing_timeout_seconds, publish_dispatch=self._coordination_input_admission is not None,
+                )
+            except (ProblemError, SQLAlchemyError, TimeoutError) as error:
+                log.warning("Coordination admission page deferred", extra={"error_class": type(error).__name__})
+            await asyncio.sleep(config.poll_interval_seconds)
+
     @asynccontextmanager
     async def running(self) -> AsyncIterator[None]:
         if self._delivery is None:
             raise ValueError("Worker host must first be installed on its listener.")
         async with self._qa.running(), asyncio.TaskGroup() as tasks:
             processing = tasks.create_task(self._process_results(), name="ai-res-plan-worker-results")
+            rework = tasks.create_task(self._process_rework(), name="ai-res-plan-worker-rework")
+            coordination = None if self._coordination is None else tasks.create_task(
+                self._admit_coordination(self._coordination), name="ai-res-plan-coordination-admission",
+            )
             try:
                 yield
             finally:
                 processing.cancel()
+                rework.cancel()
+                if coordination is not None:
+                    coordination.cancel()

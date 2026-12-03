@@ -13,6 +13,7 @@ from ai_res.application.native_auth_control import (
     NativeAuthControl,
     NativeBoundCancellation,
     NativeCommand,
+    NativeHandoffSourceStop,
     NativePlanCoordinationNotice,
     NativePlanDispatchWake,
     NativeReconciliationDescribe,
@@ -21,6 +22,7 @@ from ai_res.application.native_auth_control import (
     NativeWorkerIssuance,
     NativeWorkerReply,
     NativeWorkerSchedule,
+    NativeWorkerStart,
 )
 from ai_res.application.platform_control import PlatformAuthFailure, PlatformOperationControl
 from ai_res.modules.audit.writer import correlation_uuid
@@ -76,9 +78,38 @@ class _BoundCancellationBody(_ReconciliationDescribeBody):
     assignment_id: UUID
 
 
+class _HandoffSourceStopBody(_ReconciliationDescribeBody):
+    event_id: UUID
+    source_worker_run_id: UUID
+    source_dispatch_id: UUID
+    scheduled_event_id: int | None = Field(default=None, strict=True, ge=1, le=2**63 - 1)
+    timeout_attempt: int | None = Field(default=None, strict=True, ge=1, le=2**31 - 1)
+    timeout_start_request_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def exact_scheduled_event(self) -> "_HandoffSourceStopBody":
+        if "scheduled_event_id" in self.model_fields_set and self.scheduled_event_id is None:
+            raise ValueError("An explicit scheduled event must be a positive event ID")
+        if self.model_fields_set & {"timeout_attempt", "timeout_start_request_id"} and (
+            self.scheduled_event_id is None or self.timeout_attempt is None or self.timeout_start_request_id is None
+        ):
+            raise ValueError("A terminal timeout requires the exact scheduled event and native start")
+        return self
+
+
 class _PlanDispatchWakeBody(_ReconciliationDescribeBody):
     event_id: UUID
     invalidated_assignment_id: UUID | Literal[""]
+    expected_dispatch_id: UUID | None = None
+    source_worker_run_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def exact_handoff_pair(self) -> "_PlanDispatchWakeBody":
+        if self.model_fields_set & {"expected_dispatch_id", "source_worker_run_id"} and (
+            self.expected_dispatch_id is None or self.source_worker_run_id is None or self.invalidated_assignment_id != ""
+        ):
+            raise ValueError("An active HANDOFF requires two exact references and a positive wake")
+        return self
 
 
 class _PlanCoordinationNoticeBody(_ReconciliationDescribeBody):
@@ -110,9 +141,26 @@ class _WorkerTaskToken(_WorkerActivityBinding):
     attempt: int = Field(strict=True, ge=1, le=2**31 - 1)
 
 
+class _WorkerNativeStart(_Body):
+    request_id: UUID
+    stamp: int = Field(strict=True, ge=0, le=2**31 - 1)
+
+
 class _WorkerIssuanceBody(_WorkerScheduleBody, _WorkerTaskToken):
+    native_start: _WorkerNativeStart | None = None
+
+    @model_validator(mode="after")
+    def exact_native_start(self) -> "_WorkerIssuanceBody":
+        if self.native_start is None and "native_start" in self.model_fields_set:
+            raise ValueError("Omit nativeStart for a legacy issuance")
+        return self
+
     def issuance(self) -> NativeWorkerIssuance:
-        return NativeWorkerIssuance(self.schedule(), bytes.fromhex(self.token_sha256), self.scheduled_event_id, self.attempt)
+        start = self.native_start
+        return NativeWorkerIssuance(
+            self.schedule(), bytes.fromhex(self.token_sha256), self.scheduled_event_id, self.attempt,
+            None if start is None else NativeWorkerStart(start.request_id, start.stamp),
+        )
 
 
 class _WorkerReplyBody(_WorkerTaskToken):
@@ -167,10 +215,28 @@ def register_native_auth_control(
             elif action is AuthControlAction.AUTHORIZE_BOUND_CANCEL:
                 cancellation = _BoundCancellationBody.model_validate(data)
                 command = NativeBoundCancellation(cancellation.assignment_id, cancellation.operation_id, cancellation.workflow_run_id, cancellation.namespace)
+            elif action is AuthControlAction.AUTHORIZE_HANDOFF_SOURCE_STOP:
+                if isinstance(data, dict) and "tokenSha256" in data:
+                    heartbeat = _WorkerTaskToken.model_validate(data)
+                    source = UUID(heartbeat.activity_id.removeprefix("worker-run-"))
+                    if heartbeat.activity_id != f"worker-run-{source}":
+                        raise ValueError("HANDOFF heartbeat requires the exact Activity ID")
+                    command = NativeHandoffSourceStop(
+                        heartbeat.operation_id, heartbeat.workflow_run_id, heartbeat.namespace, source,
+                        scheduled_event_id=heartbeat.scheduled_event_id, attempt=heartbeat.attempt, digest=bytes.fromhex(heartbeat.token_sha256),
+                    )
+                else:
+                    stop = _HandoffSourceStopBody.model_validate(data)
+                    command = NativeHandoffSourceStop(
+                        stop.operation_id, stop.workflow_run_id, stop.namespace, stop.source_worker_run_id,
+                        stop.event_id, stop.source_dispatch_id, stop.scheduled_event_id,
+                        timeout_attempt=stop.timeout_attempt, timeout_start_request_id=stop.timeout_start_request_id,
+                    )
             elif action is AuthControlAction.AUTHORIZE_PLAN_DISPATCH_WAKE:
                 wake = _PlanDispatchWakeBody.model_validate(data)
                 command = NativePlanDispatchWake(
                     wake.event_id, wake.invalidated_assignment_id or None, wake.operation_id, wake.workflow_run_id, wake.namespace,
+                    wake.expected_dispatch_id, wake.source_worker_run_id,
                 )
             elif action is AuthControlAction.AUTHORIZE_PLAN_COORDINATION_NOTICE:
                 notice = _PlanCoordinationNoticeBody.model_validate(data)
@@ -232,6 +298,10 @@ def register_native_auth_control(
     @app.post("/internal/auth-control/v1/authorize-plan-coordination-notice", status_code=204)
     async def check_plan_coordination_notice(request: Request) -> Response:
         return await decide(request, AuthControlAction.AUTHORIZE_PLAN_COORDINATION_NOTICE)
+
+    @app.post("/internal/auth-control/v1/authorize-handoff-source-stop", status_code=204)
+    async def check_handoff_source_stop(request: Request) -> Response:
+        return await decide(request, AuthControlAction.AUTHORIZE_HANDOFF_SOURCE_STOP)
 
     @app.post("/internal/auth-control/v1/authorize-bound-cancel", status_code=204)
     async def check_bound_cancel(request: Request) -> Response:

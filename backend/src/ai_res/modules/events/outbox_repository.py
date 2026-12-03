@@ -17,14 +17,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.db.cas import affected, canonical_json
 from ai_res.modules.events.delivery import ERROR_CODE
-from ai_res.orchestration.contracts import CANCEL_DESTINATION, EXECUTION_ASSIGNMENT_REF, START_DESTINATION
+from ai_res.orchestration.contracts import CANCEL_DESTINATION, EXECUTION_ASSIGNMENT_REF, HANDOFF_CANCEL_DESTINATION, START_DESTINATION
 from ai_res.platform.clock import require_utc
 
 _ROUTE_FILTER = """
     AND (CAST(:dests AS text[]) IS NULL OR o.destination = ANY(CAST(:dests AS text[])))
     AND (
       o.dispatch_namespace = CAST(:assigned_namespace AS text)
-      OR (CAST(:assigned_namespace AS text) IS NULL AND (
+      OR (o.destination = :handoff_cancel_destination AND o.handoff_namespace = CAST(:assigned_namespace AS text))
+      OR (CAST(:assigned_namespace AS text) IS NULL AND o.destination <> :handoff_cancel_destination AND (
           o.destination NOT IN (:start_destination, :cancel_destination)
           OR NOT COALESCE((o.envelope #> '{data,refs}') @> CAST(:assignment_marker AS jsonb), false)
       ))
@@ -50,7 +51,7 @@ WITH next AS (
    ORDER BY o.created_at, o.aggregate_sequence LIMIT :limit FOR UPDATE SKIP LOCKED)
 UPDATE audit.outbox_events e SET status = 'IN_FLIGHT', lease_owner = :owner, lease_until = now() + make_interval(secs => :lease), attempt_count = e.attempt_count + 1
   FROM next WHERE e.id = next.id
-RETURNING e.id, e.event_id, e.destination, e.aggregate_type, e.aggregate_id, e.aggregate_sequence, e.event_type, e.schema_version, e.envelope, e.attempt_count, e.replay_count, e.dispatch_namespace
+RETURNING e.id, e.event_id, e.destination, e.aggregate_type, e.aggregate_id, e.aggregate_sequence, e.event_type, e.schema_version, e.envelope, e.attempt_count, e.replay_count, coalesce(e.dispatch_namespace,e.handoff_namespace) AS dispatch_namespace
 """)  # noqa: S608
 _QUARANTINE_EXPIRED = text("""
 UPDATE audit.outbox_events o
@@ -98,14 +99,15 @@ class OutboxRepository:
         `destinations` (S11, ADR-089) restricts the claim - and the lease-expiry quarantine - to the destinations this dispatcher has routes for, so a dispatcher
         never pushes another destination's events into NO_CONSUMER quarantine; None means every destination.
         `assigned_namespace` restricts Start and Cancel to that exact protected route.
-        The ordinary dispatcher leaves all assignment-marked Start and Cancel rows alone."""
+        The ordinary dispatcher leaves assignment-marked Start/Cancel and HANDOFF cancellation rows for protected delivery."""
         validate_assigned_namespace(assigned_namespace)
         if destinations is not None and (not destinations or any(not d for d in destinations)):
             raise ValueError("destinations must be a non-empty list of destination names, or None")
         if limit < 1 or lease_seconds <= 0 or max_attempts < 1 or not owner:
             raise ValueError("limit, lease_seconds, max_attempts and owner must be positive/non-empty")
         route = {"dests": None if destinations is None else list(destinations), "assigned_namespace": assigned_namespace,
-                 "start_destination": START_DESTINATION, "cancel_destination": CANCEL_DESTINATION, "assignment_marker": _ASSIGNMENT_MARKER}
+                 "start_destination": START_DESTINATION, "cancel_destination": CANCEL_DESTINATION,
+                 "handoff_cancel_destination": HANDOFF_CANCEL_DESTINATION, "assignment_marker": _ASSIGNMENT_MARKER}
         r = await self._s.execute(_QUARANTINE_EXPIRED, {"max": max_attempts, **route})
         self.claim_quarantined = int(affected(r))
         rows = (await self._s.execute(_CLAIM, {"limit": limit, "owner": owner, "lease": lease_seconds, **route})).mappings().all()
@@ -153,8 +155,9 @@ class OutboxRepository:
             raise ValueError("replay needs explicit event ids: there is no replay-all")
         r = await self._s.execute(text(
             "UPDATE audit.outbox_events SET status = 'PENDING', attempt_count = 0, available_at = now(), replay_count = replay_count + 1 "
-            "WHERE status = 'QUARANTINED' AND event_id = ANY(:ids) "
+            "WHERE status = 'QUARANTINED' AND event_id = ANY(:ids) AND destination <> :handoff "
             "AND NOT (COALESCE((envelope #> '{data,refs}') @> CAST(:marker AS jsonb), false) "
             "AND (destination = :start OR (destination = :cancel AND dispatch_namespace IS NULL)))"),
-            {"ids": event_ids, "start": START_DESTINATION, "cancel": CANCEL_DESTINATION, "marker": _ASSIGNMENT_MARKER})
+            {"ids": event_ids, "start": START_DESTINATION, "cancel": CANCEL_DESTINATION,
+             "handoff": HANDOFF_CANCEL_DESTINATION, "marker": _ASSIGNMENT_MARKER})
         return int(affected(r))

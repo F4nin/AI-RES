@@ -15,6 +15,8 @@ from sqlalchemy import text
 from ai_res.api.platform_v2 import create_platform_v2_app
 from ai_res.application.context import worker_context_resources
 from ai_res.application.manager_readiness_control import ManagerReadinessControl, PlanWorkerDecisionGrant
+from ai_res.application.manager_readiness_input import ManagerReadinessInputConfig, ManagerReadinessInputControl, PlanReadinessInputGrant
+from ai_res.application.plan_acceptance_policy import AcceptanceVerificationMethod, PlanAcceptanceBinding
 from ai_res.application.plan_execution import PLAN_TASKS_MATERIALIZED, create_approved_task, prepare_plan_execution
 from ai_res.application.plan_primary_preparation import begin_plan_primary_preparation, prepare_plan_primary_candidate
 from ai_res.application.plan_task_preparation import prepare_plan_task_page
@@ -42,14 +44,19 @@ from ai_res.modules.operations.repository import OperationRepository
 from ai_res.modules.readiness.gate import CheckCode, Verdict
 from ai_res.modules.readiness.repository import NewCheck
 from ai_res.modules.readiness.snapshot import GateSnapshot, TaskRevision
+from ai_res.modules.rules.types import canonical_hash
 from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot, PlanVersionRepository
 from ai_res.modules.tasks.repository import NewEpic, TaskRepository
 from ai_res.modules.worker_runs.repository import NewWorkerRun, WorkerRunRepository
-from ai_res.orchestration.contracts import CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION, workflow_id_for
+from ai_res.orchestration.contracts import CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION, OperationRef, workflow_id_for
+from ai_res.orchestration.manager_workflows import BoundWorkflowCall
 from ai_res.platform.clock import utc_now
+from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision, PlanWorkerReadinessInput
 from ai_res.platform.ports import Effect, PolicyDecision, Principal
 from ai_res.platform.problems import ProblemError
+from ai_res.runtime.platform_control_client import PlatformControlClient
 from ai_res.worker_contracts.output import OutputContractRef, WorkerOutputContracts
+from tests.integration.test_candidate_control_tls import certificates
 
 from .test_repositories import CPV, ORG_A, ORG_B, PRJ_A, PRJ_B, WDV, H, engine_for, evaluation, spec, tenant_uow, world  # noqa: F401
 from .test_worker_reviews import qa_context_for_test
@@ -57,13 +64,16 @@ from .test_worker_reviews import qa_context_for_test
 pytestmark = pytest.mark.postgres
 
 
-@pytest.mark.parametrize(("major", "prepare_primary", "new_draft", "detached_preparation", "first_gate"), [
-    (CONTRACT_VERSION, False, False, False, None), (PLAN_WORKFLOW_CONTRACT_VERSION, False, False, False, None),
-    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "READY"), (PLAN_WORKFLOW_CONTRACT_VERSION, True, True, False, "BLOCKED"),
-    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "EVALUATOR_ERROR"), (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, True, None),
+@pytest.mark.parametrize(("major", "prepare_primary", "new_draft", "detached_preparation", "first_gate", "with_input"), [
+    (CONTRACT_VERSION, False, False, False, None, False), (PLAN_WORKFLOW_CONTRACT_VERSION, False, False, False, None, False),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "READY", False), (PLAN_WORKFLOW_CONTRACT_VERSION, True, True, False, "BLOCKED", False),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "BLOCKED", False),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "EVALUATOR_ERROR", False),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, True, None, False),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, False, False, "READY", True),
 ])
 async def test_signed_manager_readiness_records_exact_decision_without_grant_or_run(
-    world, engine_for, major, prepare_primary, new_draft, detached_preparation, first_gate, monkeypatch,  # noqa: F811
+    world, engine_for, major, prepare_primary, new_draft, detached_preparation, first_gate, with_input, monkeypatch, tmp_path,  # noqa: F811
 ):
     engine = engine_for("ai_res_api")
     with world.connect() as connection:
@@ -79,7 +89,7 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         plans = PlanVersionRepository(uow.session)
         plan, digest = await plans.propose(ORG_A, PRJ_A, epic, PlanSnapshot(
             goal="Confirm readiness", entries=(item,), items=(
-                PlanItemSpec(id=item, title="Review", task_type="ANALYSIS", acceptance_criteria=("Evidence",)),
+                PlanItemSpec(id=item, title="Review", task_type="ANALYSIS", acceptance_criteria=("Evidence",), expected_output="Review memo"),
                 PlanItemSpec(id=excluded, title="Separate work", task_type="ANALYSIS", predecessors=(item,)),
             ),
         ))
@@ -91,6 +101,7 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         )
         operation = await prepare_plan_execution(
             uow.session, ORG_A, PRJ_A, plan, approval, uuid4(), dispatch_namespace="readiness-test", workflow_contract_version=major,
+            enable_manager_assigned_inputs=with_input,
         )
         assignment = await uow.session.scalar(text("""
             UPDATE platform.operation_execution_assignments SET start_admitted=true WHERE operation_id=:operation RETURNING id
@@ -122,6 +133,7 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
             assert task is not None and task.status == "READY"
 
     mode, calls = "allow", []
+    input_calls = []
 
     class Policy:
         async def authorize(self, binding):
@@ -141,6 +153,19 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         async def revalidate(self, session, grant):
             return mode != "stale_acl"
 
+    class InputPolicy:
+        async def authorize(self, binding):
+            input_calls.append(binding)
+            return PlanReadinessInputGrant(binding, utc_now() + timedelta(seconds=10), "p1", mode != "deny_text")
+
+        async def revalidate(self, session, grant):
+            return mode != "stale_acl"
+
+    config = ManagerReadinessInputConfig(
+        PlanAcceptanceBinding(plan, digest.hex(), item, canonical_hash(["Evidence"]), (AcceptanceVerificationMethod.MANAGER_REVIEW,)),
+        WDV, context_id, "mvp-1", 4096,
+    )
+    input_control = ManagerReadinessInputControl(create_session_factory(engine), InputPolicy(), config, timeout_seconds=2)
     key = Ed25519PrivateKey.generate()
     ttl = timedelta(seconds=30)
     limits = PlatformCredentialLimits(ttl, timedelta(0), 4096, 2048)
@@ -148,6 +173,7 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
     control = PlatformOperationControl(
         create_session_factory(engine_for("ai_res_platform_api")), failure_codes=frozenset(),
         readiness=ManagerReadinessControl(create_session_factory(engine), Policy(), timeout_seconds=2),
+        readiness_input=input_control,
     )
     app = create_platform_v2_app(control, PlatformCredentialVerifier([key.public_key()], limits), max_body_bytes=4096, body_timeout_seconds=2)
     decision = {
@@ -157,10 +183,15 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         "semanticPolicyVersion": "mvp-1", "outcome": "READY", "evidenceRefs": [evidence["versionId"]],
     }
 
+    input_hash = None
+
     def signed(proposal, *, owner=assignment, run=workflow_run, op=operation):
+        envelope = {"workflowId": workflow_id_for(op), "workflowRunId": str(run), "decision": proposal}
+        if input_hash is not None:
+            envelope["inputSha256"] = input_hash
         command = PlatformRequest(
             PlatformAction.RECORD_WORKER_READINESS, op,
-            canonical_json({"workflowId": workflow_id_for(op), "workflowRunId": str(run), "decision": proposal}).encode(),
+            canonical_json(envelope).encode(),
         )
         token = issuer.issue(command, assignment_id=owner, ttl=ttl)
         return command, {"Authorization": f"Bearer {token}"}
@@ -179,6 +210,42 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         async def post(proposal=decision, **binding):
             command, headers = signed(proposal, **binding)
             return await client.post(command.path, content=command.body, headers=headers)
+
+        async def read_input(**extra):
+            command = PlatformRequest(
+                PlatformAction.READ_WORKER_READINESS_INPUT, operation,
+                canonical_json({"workflowId": workflow_id_for(operation), "workflowRunId": str(workflow_run), **extra}).encode(),
+            )
+            token = issuer.issue(command, assignment_id=assignment, ttl=ttl)
+            return await client.post(command.path, content=command.body, headers={"Authorization": f"Bearer {token}"})
+
+        if with_input:
+            assert (await read_input(workflowRunId=str(uuid4()))).status_code == 404
+            assert (await read_input(taskId=str(task.id))).status_code == 422
+            assert not input_calls
+            for policy_mode in ("deny_text", "stale_acl"):
+                mode = policy_mode
+                assert (await read_input()).status_code == 404
+            mode = "allow"
+            with monkeypatch.context() as patch:
+                patch.setattr(input_control, "_config", replace(config, max_input_bytes=64))
+                assert (await read_input()).json() == {"operationId": str(operation), "status": "WAITING"}
+            response = await read_input()
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            assert PlanWorkerReadinessInput.model_validate(response.json()).task_id == task.id
+            content = response.json()
+            assert (await post()).status_code == 404
+            input_hash = content.pop("inputSha256")
+            assert input_hash == canonical_hash(content)
+            assert content["taskId"] == str(task.id) and content["planItemId"] == str(item) and content["status"] == "AVAILABLE"
+            assert content["acceptanceCriteria"] == ["Evidence"] and content["expectedOutput"] == "Review memo"
+            assert [item["versionId"] for item in content["evidence"]] == [evidence["versionId"]]
+            assert (await post(decision | {"semanticPolicyVersion": "other"})).status_code == 404
+            mode = "deny_text"
+            assert (await post()).status_code == 404
+            mode = "allow"
+        else:
+            assert (await read_input()).status_code == 404 and not input_calls
 
         if major == CONTRACT_VERSION:
             assert (await post()).status_code == 404
@@ -206,6 +273,25 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
         assert response.status_code == repeated.status_code == 200
         assert response.json() == repeated.json() == {"operationId": str(operation), "decisionId": decision["decisionId"]}
         assert response.headers["cache-control"] == "no-store"
+        if with_input:
+            checked = len(input_calls)
+            assert (await read_input()).json() == {"operationId": str(operation), "status": "WAITING"}
+            assert len(input_calls) == checked
+            ca, _, _ = certificates(tmp_path / "manager-readiness-client", hostname="platform.test")
+            reference = BoundWorkflowCall(
+                OperationRef(str(operation), str(ORG_A), str(PRJ_A)), str(assignment), workflow_id_for(operation), str(workflow_run),
+            )
+            runtime = PlatformControlClient("https://platform.test", ca_file=ca, issuer=issuer, ttl=ttl, timeout_seconds=2)
+            await runtime.aclose()
+            runtime._client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://platform.test")
+            try:
+                assert await runtime.read_worker_readiness_input(reference, max_bytes=4096) is None
+                receipt = await runtime.record_worker_readiness(
+                    reference, PlanWorkerReadinessDecision.model_validate(decision), input_hash=input_hash,
+                )
+                assert receipt == selected_decision
+            finally:
+                await runtime.aclose()
         if new_draft:
             async with tenant_uow(engine) as uow:
                 await uow.with_tenant(ORG_A, PRJ_A)
@@ -222,7 +308,8 @@ async def test_signed_manager_readiness_records_exact_decision_without_grant_or_
                 world, engine, prepare, operation, assignment, task.id, context_id, selected_decision, monkeypatch,
             )
             await _assert_started_preparation(
-                world, engine, operation, assignment, decision, run, context, monkeypatch, detached=detached_preparation, first_gate=first_gate,
+                world, engine, operation, assignment, decision, run, context, monkeypatch,
+                detached=detached_preparation, first_gate=first_gate, stale_plan=new_draft,
             )
         if new_draft:
             return
@@ -327,7 +414,7 @@ async def _assert_prepared_primary(pg, engine, prepare, operation, assignment, t
     return run
 
 
-async def _assert_started_preparation(pg, engine, operation, assignment, decision_body, run, context, monkeypatch, *, detached, first_gate):
+async def _assert_started_preparation(pg, engine, operation, assignment, decision_body, run, context, monkeypatch, *, detached, first_gate, stale_plan):
     decision = UUID(decision_body["decisionId"])
     async def begin(*, worker_run_id=run, current_decision=decision):
         async with tenant_uow(engine) as uow:
@@ -419,7 +506,9 @@ async def _assert_started_preparation(pg, engine, operation, assignment, decisio
                 await fixture.rollback()
     with pytest.raises(ProblemError, match="VERSION_CONFLICT") as early_gate:
         await gate()
-    if not detached:
+    if stale_plan:
+        assert early_gate.value.detail == "The WorkerRun requires a new readiness evaluation."
+    elif not detached:
         assert "budget" in early_gate.value.detail.lower()
     if detached:
         with pytest.raises(BudgetNotEstablished):
@@ -441,7 +530,13 @@ async def _assert_started_preparation(pg, engine, operation, assignment, decisio
         assert connection.execute("""
             SELECT count(*) FROM agents.worker_run_events WHERE worker_run_id=%s AND event_type='worker_run.gate_evaluation_requested'
         """, (run,)).fetchone() == (0,)
-    if not detached:
+    if stale_plan:
+        with pytest.raises(ProblemError, match="VERSION_CONFLICT") as funded_but_stale:
+            await gate()
+        assert funded_but_stale.value.detail == "The WorkerRun requires a new readiness evaluation."
+        with pg.connect() as connection:
+            assert connection.execute("SELECT count(*) FROM execution.readiness_evaluations WHERE worker_run_id=%s", (run,)).fetchone() == (0,)
+    elif not detached:
         with pytest.raises(ProblemError, match="VERSION_CONFLICT") as too_early:
             await gate(requested_at=utc_now() - timedelta(minutes=1))
         assert too_early.value.detail == "The initial Plan Worker preparation changed."

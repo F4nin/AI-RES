@@ -1,4 +1,4 @@
-"""Authorize a root PRIMARY grant from current Manager, ACL and runtime facts."""
+"""Authorize Plan Worker grants from current Manager, ACL and runtime facts."""
 
 from typing import Any
 from uuid import UUID
@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import context_resources_current, worker_context_resources
+from ai_res.application.plan_primary_preparation import load_plan_rework_preparation_event
 from ai_res.application.worker_dispatch import WorkerGrantScope
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.context.repository import ContextRepository
@@ -38,11 +39,19 @@ class PlanWorkerGrantPolicy:
     caller's fail-closed Policy boundary.
     """
 
-    def __init__(self, factory: async_sessionmaker[AsyncSession], *, policy_version: str, tools: ToolRegistry | None = None) -> None:
+    def __init__(
+        self, factory: async_sessionmaker[AsyncSession], *, policy_version: str, tools: ToolRegistry | None = None, consultation_read: bool = False,
+        model_call: bool = False,
+    ) -> None:
         if (not policy_version or policy_version != policy_version.strip() or len(policy_version) > 128
                 or scan_secrets(policy_version).found):
             raise ValueError("A current Plan Worker Policy version is required.")
         self._factory, self._version, self._tools = factory, policy_version, tools
+        self._allowed_actions = _ALLOWED_WORKER_ACTIONS | (
+            {WorkerPlatformAction.READ_CONSULTATION_RESULT.value} if consultation_read else set()
+        ) | (
+            {WorkerPlatformAction.CALL_MODEL.value} if model_call else set()
+        )
 
     def _deny(self) -> PolicyDecision:
         return PolicyDecision(effect=Effect.DENY, reason_code="plan_worker_grant_denied", policy_version=self._version)
@@ -90,7 +99,7 @@ class PlanWorkerGrantPolicy:
             SELECT pg_advisory_xact_lock_shared(hashtextextended('ai_res.worker_definition_lifecycle:' || CAST(:definition AS text),0))
         """), {"definition": attributes.get("definition_version_id")})
         current = (await session.execute(text("""
-            SELECT evidence.decision,evidence.policy_version,role_definition.worker_role
+            SELECT evidence.id,evidence.decision,evidence.policy_version,role_definition.worker_role,run.derivation_reason
             FROM governance.plan_worker_readiness_decisions evidence
             JOIN platform.operation_execution_assignments assignment
               ON (assignment.organization_id,assignment.project_id,assignment.id,assignment.operation_id,assignment.workflow_run_id)=
@@ -106,7 +115,8 @@ class PlanWorkerGrantPolicy:
               AND evidence.decision->>'taskId'=CAST(:task AS text)
               AND assignment.start_admitted AND assignment.revoked_at IS NULL
               AND operation.status IN ('RUNNING','WAITING_FOR_DEPENDENCY')
-               AND (run.status IN ('CREATED','PREPARING','WAITING_FOR_GATE') OR (:allow_blocked AND run.status='BLOCKED'))
+              AND (run.derivation_reason IS DISTINCT FROM 'REWORK' OR operation.status='RUNNING')
+              AND (run.status IN ('CREATED','PREPARING','WAITING_FOR_GATE') OR (:allow_blocked AND run.status='BLOCKED'))
               AND run.started_with_readiness_evaluation_id IS NULL
               AND definition.status='ACTIVE' AND definition.acceptance_schema <> '{}'::jsonb
             ORDER BY evidence.ordinal DESC LIMIT 1
@@ -119,6 +129,10 @@ class PlanWorkerGrantPolicy:
             return self._deny()
         try:
             decision = PlanWorkerReadinessDecision.model_validate(current.decision)
+            if current.derivation_reason == "REWORK" and await load_plan_rework_preparation_event(
+                session, organization_id=organization_id, project_id=project_id, worker_run_id=run_id, decision_id=current.id,
+            ) is None:
+                return self._deny()
             if (decision.outcome != "READY" or str(decision.task_id) != attributes.get("task_id")
                     or str(decision.worker_definition_version_id) != attributes.get("definition_version_id")
                     or str(decision.context_package_version_id) != attributes.get("context_package_version_id")):
@@ -141,8 +155,14 @@ class PlanWorkerGrantPolicy:
     def _scope_allowed(self, scope: WorkerGrantScope, context: Any, worker_role: str) -> bool:
         resources = worker_context_resources(context)
         if (len(scope.resources) != len(resources) or set(scope.resources) != set(resources)
-                or not scope.actions or not set(scope.actions) <= _ALLOWED_WORKER_ACTIONS
+                or not scope.actions or not set(scope.actions) <= self._allowed_actions
                 or len(set(scope.actions)) != len(scope.actions) or len(set(scope.tools)) != len(scope.tools)):
+            return False
+        if WorkerPlatformAction.READ_CONSULTATION_RESULT.value in scope.actions and (
+            WorkerPlatformAction.STORE_NOTICE.value not in scope.actions or worker_role == "QUALITY_ASSURANCE"
+        ):
+            return False
+        if WorkerPlatformAction.CALL_MODEL.value in scope.actions and (scope.egress_policy != "LOCAL" or scope.tools):
             return False
         for value in scope.tools:
             try:

@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ai_res.application.readiness_dispatch import issue_dispatch_lease, start_worker_run
+from ai_res.application.readiness_dispatch import revalidate_worker_start_lease, start_worker_run
 from ai_res.application.worker_input_authority import (
     AdmittedModelEnvelope,
     AuthorizedWorkerFirstInput,
@@ -17,7 +17,13 @@ from ai_res.application.worker_input_authority import (
     WorkerInputModelBinding,
 )
 from ai_res.application.worker_qa_input import build_blind_first_qa_envelope
-from ai_res.application.worker_result_input_scope import PrimaryWorkerInputForAdmission, WorkerInputForAdmission, build_primary_worker_envelope
+from ai_res.application.worker_result_input_scope import (
+    CoordinationWorkerInputForAdmission,
+    PrimaryWorkerInputForAdmission,
+    WorkerInputForAdmission,
+    build_coordination_worker_envelope,
+    build_primary_worker_envelope,
+)
 from ai_res.db.session import UnitOfWork
 from ai_res.llm.observed_identity import ManagedVersions
 from ai_res.modules.model_registry.admission import lock_profile_lifecycle
@@ -45,6 +51,9 @@ WorkerStartTransactionFactsSource = Callable[[AsyncSession, AuthorizedWorkerFirs
 
 class WorkerStartPurpose(StrEnum):
     PRIMARY = "PRIMARY"
+    CONSULTATION = "CONSULTATION"
+    DELEGATED_SUBTASK = "DELEGATED_SUBTASK"
+    HANDOFF = "HANDOFF"
     INDEPENDENT_QA = "INDEPENDENT_QA"
 
 
@@ -66,6 +75,7 @@ async def _lock_parent(session: AsyncSession, first: AuthorizedWorkerFirstInput)
     # Cancellation takes the parent before the Operation.
     purpose = await session.scalar(text("""
         SELECT CASE
+            WHEN b.run_purpose IS NOT NULL THEN b.run_purpose
             WHEN execution.matches_primary_worker_lineage(w.organization_id,w.project_id,w.id,w.derived_from_worker_run_id)
                 THEN 'PRIMARY'
             WHEN w.derivation_reason='INDEPENDENT_REVIEW' THEN 'INDEPENDENT_QA'
@@ -74,15 +84,22 @@ async def _lock_parent(session: AsyncSession, first: AuthorizedWorkerFirstInput)
         JOIN platform.operation_execution_assignments p ON p.id=a.operation_assignment_id
         JOIN agents.worker_runs w ON (w.id,w.operation_id,w.organization_id,w.project_id)=
             (a.worker_run_id,p.operation_id,p.organization_id,p.project_id)
+        LEFT JOIN agents.worker_coordination_executions b ON
+            (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_lease_id,b.child_grant_id)=
+            (w.organization_id,w.project_id,w.id,a.evaluation_id,:lease,a.grant_id)
         WHERE (p.organization_id,p.project_id,p.operation_id,p.correlation_id)=(:org,:project,:operation,:correlation)
           AND (a.id,a.worker_run_id,a.evaluation_id,a.grant_id)=(:assignment,:run,:evaluation,:grant)
           AND p.workflow_type=:workflow_type AND p.workflow_contract_version=:major
           AND p.start_admitted AND p.workflow_run_id IS NOT NULL AND p.revoked_at IS NULL
+          AND (b.run_purpose IS NOT NULL OR NOT EXISTS (
+                SELECT 1 FROM agents.worker_coordination_manager_decisions decision
+                WHERE (decision.organization_id,decision.project_id,decision.approved_child_run_id)=(w.organization_id,w.project_id,w.id)
+            ))
         FOR SHARE OF p
     """), {
         "org": first.organization_id, "project": first.project_id, "operation": dispatch.operation_id,
         "correlation": first.correlation_id, "assignment": dispatch.assignment_id, "run": dispatch.worker_run_id,
-        "evaluation": dispatch.readiness_evaluation_id, "grant": dispatch.run_grant_id,
+        "evaluation": dispatch.readiness_evaluation_id, "grant": dispatch.run_grant_id, "lease": first.lease.id,
         "workflow_type": PLAN_EXECUTION_WORKFLOW, "major": PLAN_WORKFLOW_CONTRACT_VERSION,
     })
     if purpose is None:
@@ -142,16 +159,20 @@ class WorkerInputStart:
                 purpose = await _lock_parent(uow.session, first)
                 if purpose not in self.purposes:
                     raise _denied()
-                lease = await issue_dispatch_lease(
-                    uow.session, dispatch.readiness_evaluation_id, snapshot=facts.snapshot, checks=facts.checks,
-                    manager=facts.manager, output_contracts=self._output_contracts, lifetime=self._lease_lifetime,
-                    authority_expires_at=facts.authority_expires_at,
-                    runtime_managed_versions=facts.runtime_managed_versions,
-                )
-                if lease != first.lease:
+                coordinated_purpose = facts.snapshot.coordination_run_purpose
+                if coordinated_purpose is not None and purpose != coordinated_purpose:
                     raise _denied()
+                _, coordination_expires = await revalidate_worker_start_lease(
+                    uow.session, first.lease, snapshot=facts.snapshot, checks=facts.checks,
+                    manager=facts.manager, output_contracts=self._output_contracts, lifetime=self._lease_lifetime,
+                    authority_expires_at=facts.authority_expires_at, runtime_managed_versions=facts.runtime_managed_versions,
+                    has_native_input=True, coordinated_input=coordinated_purpose is not None,
+                )
                 if purpose is WorkerStartPurpose.INDEPENDENT_QA:
                     projected = await build_blind_first_qa_envelope(uow.session, dispatch, facts.snapshot, self._contracts)
+                elif coordinated_purpose is not None:
+                    coordination_request = CoordinationWorkerInputForAdmission(dispatch, self._contracts, coordinated_purpose)
+                    projected = await build_coordination_worker_envelope(uow.session, coordination_request, facts.snapshot)
                 else:
                     request = PrimaryWorkerInputForAdmission(dispatch, self._contracts)
                     projected = await build_primary_worker_envelope(uow.session, request, facts.snapshot)
@@ -159,13 +180,14 @@ class WorkerInputStart:
                 grant_row = (await uow.session.execute(text("""
                     SELECT g.scope_snapshot->>'modelProfileId',g.scope_snapshot->>'classification',
                            g.scope_snapshot->>'egressPolicy',g.scope_snapshot->>'budgetProfileVersion',
-                           least(g.expires_at,w.deadline_at)
+                           least(g.expires_at,w.deadline_at,CAST(:coordination_expires AS timestamptz))
                     FROM execution.worker_run_grants g JOIN agents.worker_runs w
                       ON (w.id,w.organization_id,w.project_id)=(g.worker_run_id,g.organization_id,g.project_id)
                     WHERE (g.id,g.worker_run_id)=(:grant,:run) AND encode(g.scope_hash,'hex')=:scope_hash
                       AND g.revoked_at IS NULL AND :expires>clock_timestamp()
                 """), {"grant": dispatch.run_grant_id, "run": dispatch.worker_run_id,
-                       "scope_hash": first.grant_scope_hash, "expires": first.credential_expires_at})).one_or_none()
+                       "scope_hash": first.grant_scope_hash, "expires": first.credential_expires_at,
+                       "coordination_expires": None if purpose is WorkerStartPurpose.HANDOFF else coordination_expires})).one_or_none()
                 if grant_row is None:
                     raise _denied()
                 grant = WorkerInputGrant(*grant_row)
@@ -199,12 +221,21 @@ class WorkerInputStart:
                 if purpose != prepared.purpose or purpose not in self.purposes:
                     raise _denied()
                 qa = purpose is WorkerStartPurpose.INDEPENDENT_QA
+                input_request: WorkerInputForAdmission | PrimaryWorkerInputForAdmission | CoordinationWorkerInputForAdmission
+                if qa:
+                    input_request = WorkerInputForAdmission(dispatch, self._contracts)
+                elif facts.snapshot.coordination_run_purpose is not None:
+                    if purpose != facts.snapshot.coordination_run_purpose:
+                        raise _denied()
+                    input_request = CoordinationWorkerInputForAdmission(dispatch, self._contracts, facts.snapshot.coordination_run_purpose)
+                else:
+                    input_request = PrimaryWorkerInputForAdmission(dispatch, self._contracts)
                 await start_worker_run(
                     uow.session, first.lease, snapshot=facts.snapshot, checks=facts.checks, manager=facts.manager,
                     output_contracts=self._output_contracts, lifetime=self._lease_lifetime, authority_expires_at=facts.authority_expires_at,
                     runtime_managed_versions=facts.runtime_managed_versions,
                     correlation_id=first.correlation_id, issuance=first.proof,
-                    worker_input=WorkerInputForAdmission(dispatch, self._contracts) if qa else PrimaryWorkerInputForAdmission(dispatch, self._contracts),
+                    worker_input=input_request,
                 )
                 # The response can be released only if the actual committed envelope is what Policy admitted.
                 # Read the current profile last, without taking locks out of model-before-Worker order.
@@ -212,14 +243,25 @@ class WorkerInputStart:
                     SELECT CASE WHEN :qa THEN s.qa_envelope ELSE s.worker_envelope END FROM execution.worker_result_input_scopes s
                     JOIN agents.worker_runs w ON (w.id,w.organization_id,w.project_id)=(s.worker_run_id,s.organization_id,s.project_id)
                     JOIN platform.model_profiles p ON (p.id,p.profile_version)=(:profile,:version)
+                    LEFT JOIN agents.worker_coordination_executions b
+                      ON (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)=
+                         (w.organization_id,w.project_id,w.id,s.evaluation_id,:grant)
+                    LEFT JOIN agents.worker_coordination_requests request
+                      ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=
+                         (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+                    LEFT JOIN agents.worker_runs source ON source.id=b.parent_worker_run_id
+                    LEFT JOIN execution.worker_run_grants source_grant ON source_grant.id=request.source_grant_id
                     WHERE (s.assignment_id,s.worker_run_id,s.evaluation_id)=(:assignment,:run,:evaluation)
                       AND p.id::text=:granted_profile AND p.status='APPROVED' AND p.approved_at<=clock_timestamp()
                       AND p.egress=:egress AND :classification=ANY(p.data_classifications) AND 'CHAT'=ANY(p.capabilities)
                       AND :output_limit BETWEEN 1 AND p.max_output_tokens AND :call_timeout>0 AND :call_timeout<=p.timeout_seconds
                       AND clock_timestamp()+make_interval(secs=>:call_timeout)
-                          <=least(p.deprecated_at,w.deadline_at,:grant_until,:admitted_until,:credential_until)
+                          <=least(p.deprecated_at,w.deadline_at,:grant_until,:admitted_until,:credential_until,
+                                  CASE WHEN b.run_purpose IN ('CONSULTATION','DELEGATED_SUBTASK')
+                                    THEN least(b.policy_expires_at,source.deadline_at,source_grant.expires_at) END)
                 """), {
                     "qa": qa, "assignment": dispatch.assignment_id, "run": dispatch.worker_run_id, "evaluation": dispatch.readiness_evaluation_id,
+                    "grant": dispatch.run_grant_id,
                     "profile": model.profile_id, "version": model.profile_version, "granted_profile": grant.model_profile_ref,
                     "egress": grant.egress_policy, "classification": grant.classification, "output_limit": model.max_output_tokens,
                     "call_timeout": model.timeout_seconds, "grant_until": grant.valid_until, "admitted_until": admission_expires_at,

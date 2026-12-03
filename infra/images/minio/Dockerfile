@@ -1,6 +1,6 @@
 # MinIO server and mc client built from pinned source tags (the upstream community images are no longer published; owner decision S03).
 # Both git tags are verified against pinned commit SHAs before building. AGPL-3.0 components: license review at release (DOC-015 §14).
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ARG MINIO_TAG=RELEASE.2025-10-15T17-29-55Z
 ARG MINIO_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 ARG MC_TAG=RELEASE.2025-08-13T08-35-41Z
@@ -29,6 +29,15 @@ RUN set -eux; \
     test -x /out/minio && test -x /out/mc
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
+# Debian Bookworm LTS security updates for CVE-2025-6020 and CVE-2026-124851.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
+        libpam-modules=1.5.2-6+deb12u3 \
+        libpam-modules-bin=1.5.2-6+deb12u3 \
+        libpam-runtime=1.5.2-6+deb12u3 \
+        libpam0g=1.5.2-6+deb12u3 \
+        libzstd1=1.5.4+dfsg2-5+deb12u1 \
+ && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10002 minio && useradd --uid 10002 --gid 10002 --no-create-home --shell /usr/sbin/nologin minio
 
 FROM base AS minio

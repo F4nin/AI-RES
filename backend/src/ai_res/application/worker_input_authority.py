@@ -64,10 +64,17 @@ class _NoticeRequest(_SubmissionRequest):
     notice: dict[str, Any]
 
 
+class ConsultationReadRequest(_ScopedInput):
+    coordination_request_id: UUID
+
+
 _SUBMISSION_MODELS: dict[WorkerPlatformAction, type[_ScopedInput]] = {
     WorkerPlatformAction.STORE_NOTICE: _NoticeRequest, WorkerPlatformAction.STORE_RESULT: _ResultRequest,
+    WorkerPlatformAction.READ_CONSULTATION_RESULT: ConsultationReadRequest,
+    WorkerPlatformAction.CALL_MODEL: _ScopedInput,
 }
 _POST_START_ACTIONS = WORKER_CHECKPOINT_ACTIONS | _SUBMISSION_MODELS.keys()
+_SCOPED_RESUME_ACTIONS = WORKER_CHECKPOINT_ACTIONS | {WorkerPlatformAction.CALL_MODEL}
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,13 +209,39 @@ _LOCKED_POLICY_FACTS = text("""
 """)
 
 
-async def _policy_facts(session: AsyncSession, params: dict[str, Any], *, first_input: bool, lock_resources: bool = False) -> _PolicyFacts | None:
-    query = _LOCKED_POLICY_FACTS if lock_resources else _POLICY_FACTS
+_CHECKPOINT_RESUME = text("""
+    SELECT organization_id,project_id,correlation_id,result_id
+    FROM platform.resolve_worker_input_resume(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires,:action)
+""")
+_LOCKED_CHECKPOINT_RESUME = text("""
+    SELECT organization_id,project_id,correlation_id,result_id
+    FROM platform.lock_worker_input_resume(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires,:action)
+""")
+_CHECKPOINT_POLICY_FACTS = text("""
+    SELECT task_id,definition_version_id,context_version_id,grant_scope_hash,policy_version
+    FROM platform.resolve_worker_input_policy_facts(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires,:first_input,:action)
+""")
+_LOCKED_CHECKPOINT_POLICY_FACTS = text("""
+    SELECT task_id,definition_version_id,context_version_id,grant_scope_hash,policy_version
+    FROM platform.lock_worker_input_resources(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires,:first_input,:action)
+""")
+
+
+async def _policy_facts(
+    session: AsyncSession, params: dict[str, Any], *, first_input: bool, lock_resources: bool = False,
+) -> _PolicyFacts | None:
+    if "action" in params:
+        query = _LOCKED_CHECKPOINT_POLICY_FACTS if lock_resources else _CHECKPOINT_POLICY_FACTS
+    else:
+        query = _LOCKED_POLICY_FACTS if lock_resources else _POLICY_FACTS
     row = (await session.execute(query, params | {"first_input": first_input})).one_or_none()
     return _PolicyFacts(*row) if row is not None else None
 
 
 async def _post_start_action_allowed(session: AsyncSession, params: dict[str, Any], action: WorkerPlatformAction) -> bool:
+    if action is WorkerPlatformAction.READ_CONSULTATION_RESULT:
+        # The scoped projection function checks the current grant action under the resume lock.
+        return True
     if action is WorkerPlatformAction.STORE_RESULT:
         return await session.scalar(text("""
             SELECT platform.matches_worker_result_action(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires)
@@ -217,9 +250,8 @@ async def _post_start_action_allowed(session: AsyncSession, params: dict[str, An
         return await session.scalar(text("""
             SELECT platform.matches_worker_notice_action(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires)
         """), params) is True
-    return await session.scalar(text("""
-        SELECT platform.matches_worker_checkpoint_action(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires,:action)
-    """), params | {"action": action.value}) is True
+    # The action-specific resume binding already checks its exact grant scope.
+    return action in _SCOPED_RESUME_ACTIONS
 
 
 class WorkerInputAuthority:
@@ -252,10 +284,11 @@ class WorkerInputAuthority:
             raise _not_found()
         if action in _POST_START_ACTIONS and (body is None or sha256(body).digest() != authorized.policy.body_hash):
             raise _not_found()
-        binding = await self._lock_binding(session, authorized, text("""
+        query = _LOCKED_CHECKPOINT_RESUME if action in _SCOPED_RESUME_ACTIONS else text("""
             SELECT organization_id,project_id,correlation_id,result_id
             FROM platform.lock_worker_input_resume(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires)
-        """))
+        """)
+        binding = await self._lock_binding(session, authorized, query)
         return replace(authorized, existing_result_id=binding.result_id)
 
     @staticmethod
@@ -267,6 +300,8 @@ class WorkerInputAuthority:
         if (dispatch, authorized.proof) != (policy.dispatch, policy.proof):
             raise _not_found()
         params = _authority_params(dispatch, authorized.proof, authorized.credential_expires_at)
+        if policy.action in _SCOPED_RESUME_ACTIONS:
+            params["action"] = policy.action.value
         try:
             binding = (await session.execute(query, params)).one_or_none()
             facts = None if binding is None else await _policy_facts(
@@ -334,25 +369,31 @@ class WorkerInputAuthority:
 
     async def read_authorized_qa_envelope(
         self, authorized: AuthorizedWorkerResume, *, contracts: WorkerContracts, model: WorkerInputModelBinding | None = None,
+        model_call_body: bytes | None = None,
     ) -> AdmittedModelEnvelope:
         """Refresh the binding for the exact independent QA input."""
-        admitted = await self._read_model_envelope(authorized, contracts=contracts, model=model)
+        admitted = await self._read_model_envelope(authorized, contracts=contracts, model=model, model_call_body=model_call_body)
         if admitted is None:
             raise _not_found()
         return admitted
 
     async def read_authorized_primary_envelope(
         self, authorized: AuthorizedWorkerResume, *, contracts: WorkerContracts, model: WorkerInputModelBinding | None = None,
+        model_call_body: bytes | None = None,
     ) -> AdmittedModelEnvelope | None:
         """Read the exact committed primary input if one exists for this authorized attempt."""
-        return await self._read_model_envelope(authorized, contracts=contracts, model=model, primary=True)
+        return await self._read_model_envelope(
+            authorized, contracts=contracts, model=model, primary=True, model_call_body=model_call_body,
+        )
 
     async def _read_model_envelope(
         self, authorized: AuthorizedWorkerResume, *, contracts: WorkerContracts, model: WorkerInputModelBinding | None, primary: bool = False,
+        model_call_body: bytes | None = None,
     ) -> AdmittedModelEnvelope | None:
         try:
             async with UnitOfWork(self._factory) as uow:
-                locked = await self.lock_resume(uow.session, authorized)
+                action = WorkerPlatformAction.READ_INPUT if model_call_body is None else WorkerPlatformAction.CALL_MODEL
+                locked = await self.lock_resume(uow.session, authorized, action=action, body=model_call_body)
                 params = _authority_params(locked.dispatch, locked.proof, locked.credential_expires_at)
                 query = text("""
                     SELECT envelope,result_id,model_profile_ref,classification,egress_policy,budget_profile_version,grant_scope_hash,valid_until
@@ -408,12 +449,38 @@ class WorkerInputAuthority:
         request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, worker_run_id, body)
         return await self._authorize_post_start(request, token, method=method, path=path, query=query)
 
+    async def authorize_model_call(
+        self, worker_run_id: UUID, token: str, body: bytes, *, method: str, path: bytes,
+    ) -> AuthorizedWorkerResume:
+        request = WorkerPlatformRequest(WorkerPlatformAction.CALL_MODEL, worker_run_id, body)
+        return await self._authorize_post_start(request, token, method=method, path=path, query=b"")
+
+    async def lock_model_call_receipt(self, authorized: AuthorizedWorkerResume, body: bytes) -> str:
+        """Return the native issuance metadata for this exact signed command."""
+        try:
+            async with UnitOfWork(self._factory) as uow:
+                await uow.session.execute(text("SELECT set_config('app.worker_model_native_receipt','',true)"))
+                current = await self.lock_resume(uow.session, authorized, action=WorkerPlatformAction.CALL_MODEL, body=body)
+                receipt = await uow.session.scalar(text("SELECT NULLIF(current_setting('app.worker_model_native_receipt',true),'')"))
+                await uow.session.execute(text("SELECT set_config('app.worker_model_native_receipt','',true)"))
+                if current.existing_result_id is not None or not isinstance(receipt, str):
+                    raise _not_found()
+                return receipt
+        except SQLAlchemyError:
+            raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "Worker authorization unavailable.") from None
+
     async def authorize_notice(
         self, worker_run_id: UUID, token: str, body: bytes, *, method: str, path: bytes, query: bytes,
     ) -> AuthorizedWorkerResume:
         """Resolve an exact signed STORE_NOTICE request for a started WorkerRun."""
         request = WorkerPlatformRequest(WorkerPlatformAction.STORE_NOTICE, worker_run_id, body)
         return await self._authorize_post_start(request, token, method=method, path=path, query=query)
+
+    async def authorize_consultation(
+        self, worker_run_id: UUID, token: str, body: bytes, *, method: str, path: bytes,
+    ) -> AuthorizedWorkerResume:
+        request = WorkerPlatformRequest(WorkerPlatformAction.READ_CONSULTATION_RESULT, worker_run_id, body)
+        return await self._authorize_post_start(request, token, method=method, path=path, query=b"")
 
     async def _authorize_post_start(
         self, request: WorkerPlatformRequest, token: str, *, method: str, path: bytes, query: bytes,
@@ -447,6 +514,8 @@ class WorkerInputAuthority:
         dispatch = WorkerDispatch(scope.operation_id, worker_run_id, credential.assignment_id, scope.readiness_evaluation_id, scope.run_grant_id)
         proof = WorkerStartProof(credential.assignment_id, credential.task_token_digest)
         params = _authority_params(dispatch, proof, credential.expires_at)
+        if request.action in _SCOPED_RESUME_ACTIONS:
+            params["action"] = request.action.value
         try:
             if not await self._nonces.consume(credential):
                 raise ProblemError(ErrorCode.AUTHENTICATION_REQUIRED, "Authentication required.")
@@ -455,10 +524,11 @@ class WorkerInputAuthority:
                     SELECT organization_id,project_id,correlation_id,lease_id,lease_expires_at
                     FROM platform.resolve_worker_input_attempt(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires)
                 """), params)).one_or_none() if not post_start else None
-                resumed = None if binding is not None else (await uow.session.execute(text("""
+                resume_query = _CHECKPOINT_RESUME if request.action in _SCOPED_RESUME_ACTIONS else text("""
                     SELECT organization_id,project_id,correlation_id,result_id
                     FROM platform.resolve_worker_input_resume(:assignment,:operation,:run,:evaluation,:grant,:digest,:expires)
-                """), params)).one_or_none()
+                """)
+                resumed = None if binding is not None else (await uow.session.execute(resume_query, params)).one_or_none()
                 if post_start and resumed is not None and not await _post_start_action_allowed(uow.session, params, request.action):
                     resumed = None
                 candidate = binding if binding is not None else resumed

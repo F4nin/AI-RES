@@ -50,6 +50,8 @@ _TASK_SCHEMAS = {
     "TaskCreatedEvent": event_type_name("task.created", 1, "TASK"),
     "TaskStateChangedEvent": event_type_name("task.state.changed", 1, "TASK"),
     "TaskReadyEvent": event_type_name("task.ready", 1, "TASK"),
+    "TaskStartedEvent": event_type_name("task.started", 1, "TASK"),
+    "TaskCompletedEvent": event_type_name("task.completed", 1, "TASK"),
 }
 _COORDINATION_ATTRIBUTES = frozenset({
     "specversion", "id", "source", "type", "subject", "time", "datacontenttype", "dataschema", "correlationid", "data",

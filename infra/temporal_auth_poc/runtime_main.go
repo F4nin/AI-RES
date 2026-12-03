@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -77,6 +78,17 @@ func runTemporal() error {
 	native, err := newBoundNativeAuthorizationClient(platformURL, ca, seed, platformURL)
 	if err != nil {
 		return fmt.Errorf("invalid Temporal auth-control credentials")
+	}
+	if enabled := os.Getenv("AI_RES_WORKER_TERMINAL_OBSERVER"); enabled != "" {
+		if enabled != "1" {
+			return fmt.Errorf("invalid Worker terminal observer configuration")
+		}
+		raw, readErr := os.ReadFile(secretDir + "temporal_worker_terminal_public_key")
+		publicKey, decodeErr := base64.StdEncoding.Strict().DecodeString(strings.TrimSuffix(string(raw), "\n"))
+		if readErr != nil || decodeErr != nil || len(publicKey) != ed25519.PublicKeySize {
+			return fmt.Errorf("Worker terminal observer requires its public verification key")
+		}
+		native.workerTerminalKey = ed25519.PublicKey(publicKey)
 	}
 	cfg := runtimeConfig(frontendIP, strings.TrimRight(string(password), "\n"))
 	switch os.Getenv("G02_TEMPORAL_METRICS") {

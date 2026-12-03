@@ -117,8 +117,9 @@ class WorkerReasoning:
             return WorkerExecutionReceipt(dispatch.worker_run_id, issued.existing_result_id)
         graph = self._graph.compile(checkpointer=self._checkpointer(dispatch))
         run_context = _RunContext(dispatch, issued, envelope)
+        # Commit the parent checkpoint before the result node can trigger projection.
         with tracing_context(enabled=False):
-            await graph.ainvoke({}, {"configurable": {"thread_id": str(dispatch.worker_run_id)}}, context=run_context)
+            await graph.ainvoke({}, {"configurable": {"thread_id": str(dispatch.worker_run_id)}}, context=run_context, durability="sync")
         if run_context.accepted_result_id is None:
             raise PlatformPermanentError("Worker result has no Backend receipt")
         return WorkerExecutionReceipt(dispatch.worker_run_id, run_context.accepted_result_id)

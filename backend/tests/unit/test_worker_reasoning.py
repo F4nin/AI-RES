@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -76,12 +77,35 @@ async def test_assigned_worker_activity_uses_the_gateway_and_returns_only_the_re
     rig.gw.transport.script.append(TransportResult(
         output=json.dumps(draft), finish_reason=FinishReason.STOP, usage=Usage(3, 7), provider_request_ref="fixture",
     ))
-    store = _ScopedStore()
+    parent_started, release_parent, result_submitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class HeldParentCheckpoint(_ScopedStore):
+        async def put(self, record, new_versions):
+            if record.metadata.get("step") == 0:
+                parent_started.set()
+                await release_parent.wait()
+            await super().put(record, new_versions)
+
+    async def record_result(*args, **kwargs):
+        result_submitted.set()
+        return platform.record_result.return_value
+
+    platform.record_result.side_effect = record_result
+    store = HeldParentCheckpoint()
     reasoning = WorkerReasoning(
         rig.gw, platform, WorkerContracts.from_file(SCHEMA),
         lambda scope: WorkerCheckpointSaver(scope.worker_run_id, store, page_limit=8, write_wait_seconds=5),
     )
-    result = await WorkerActivities(reasoning).execute_worker_run(dispatch)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        executing = tasks.create_task(WorkerActivities(reasoning).execute_worker_run(dispatch))
+        await parent_started.wait()
+        try:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(result_submitted.wait(), timeout=0.1)
+        finally:
+            release_parent.set()
+    result = executing.result()
+    assert result_submitted.is_set()
     assert result.worker_run_id == dispatch.worker_run_id and result.worker_result_id == platform.record_result.return_value
     policy_message, input_message = rig.gw.transport.calls[0].messages
     assert policy_message.role is Role.SYSTEM

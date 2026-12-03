@@ -3,3 +3,10 @@
 !Dockerfile
 !*.go
 !security-locks.patch
+!consultation_activity/
+!consultation_activity/*.go
+!activity-issuance.patch
+!activity_issuance/
+!activity_issuance/*.go
+!consultation-history.patch
+!consultation-frontend.patch

@@ -151,13 +151,21 @@ def test_derivation_requires_exact_distinct_authorities_and_a_new_gate(source, r
         assert check_derivative(request_model, source, child, limits, manager, rejected, now=NOW) is CoordinationDenial.POLICY
 
 
-def test_handoff_requires_explicit_disposition_and_delegation_requires_separate_task(source, request_model, limits, candidate):
+def test_handoff_preserves_task_and_requires_explicit_disposition(source, request_model, limits, candidate):
     child, manager, policy = candidate
     request_model = request_model.model_copy(update={"request_type": CoordinationType.HANDOFF})
     child = replace(child, purpose=CoordinationType.HANDOFF)
     manager, policy = replace(manager, derivative=child), replace(policy, derivative=child)
     assert check_derivative(request_model, source, child, limits, manager, policy, now=NOW) is CoordinationDenial.MANAGER
-    assert check_derivative(request_model, source, child, limits, replace(manager, handoff_disposition_ref=uuid4()), policy, now=NOW) is None
+    manager = replace(manager, handoff_disposition_ref=uuid4())
+    assert check_derivative(request_model, source, child, limits, manager, policy, now=NOW) is None
+    wrong_task = replace(child, authority=replace(child.authority, task_id=uuid4()))
+    assert check_derivative(request_model, source, wrong_task, limits, replace(manager, derivative=wrong_task),
+                            replace(policy, derivative=wrong_task), now=NOW) is CoordinationDenial.DERIVATIVE
+
+
+def test_delegation_requires_separate_task(source, request_model, limits, candidate):
+    child, manager, policy = candidate
     request_model = request_model.model_copy(update={"request_type": CoordinationType.DELEGATED_SUBTASK})
     child = replace(child, purpose=CoordinationType.DELEGATED_SUBTASK)
     assert check_derivative(request_model, source, child, limits, manager, policy, now=NOW) is CoordinationDenial.DERIVATIVE

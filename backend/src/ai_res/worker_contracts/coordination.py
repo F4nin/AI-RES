@@ -16,6 +16,10 @@ class CoordinationType(StrEnum):
     HANDOFF = "HANDOFF"
 
 
+class HandoffSourceDisposition(StrEnum):
+    CANCEL_ON_SUCCESSOR_START = "CANCEL_ON_SUCCESSOR_START"
+
+
 class _Contract(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, extra="forbid", frozen=True, hide_input_in_errors=True)
 

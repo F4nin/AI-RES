@@ -51,6 +51,10 @@ async def test_public_decision_and_create_task_require_exact_approved_match(w: W
         assert (await send(analyst, "post", draft_path, {**draft, "goal": "Bad\x00text"}, key())).status_code == 422
         assert (await send(analyst, "post", draft_path, {**draft, "goal": "a" * write_api.MAX_PLAN_DRAFT_BYTES}, key())).status_code == 422
         assert (await send(analyst, "post", draft_path, {name: value for name, value in draft.items() if name != "expectedVersion"}, key())).status_code == 422
+        origin = {"sourceWorkerRunId": str(uuid4()), "coordinationRequestId": str(uuid4())}
+        for supplied, status in ((origin, 404), (origin | {"sourceTaskId": str(uuid4())}, 422)):
+            items = [draft["items"][0] | {"delegatedCoordination": supplied}, *draft["items"][1:]]
+            assert (await send(analyst, "post", draft_path, draft | {"items": items}, key())).status_code == status
         submitted_keys = [key(), key()]
         results = await asyncio.gather(*(send(analyst, "post", draft_path, draft, headers) for headers in submitted_keys))
         assert sorted(result.status_code for result in results) == [201, 412]

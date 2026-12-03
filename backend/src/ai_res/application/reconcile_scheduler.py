@@ -2,12 +2,14 @@
 import asyncio
 import json
 import logging
+from base64 import b64decode
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from opentelemetry import metrics, trace
 from opentelemetry.trace import StatusCode, Tracer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -17,6 +19,8 @@ from temporalio.service import RPCError, TLSConfig
 
 from ai_res.application.observe_operations import TemporalExecutionObserver
 from ai_res.application.reconcile_operations import BoundExecutionObserver, reconcile_bound_start_page
+from ai_res.application.reconcile_worker_activity import reconcile_worker_activity_page
+from ai_res.application.worker_terminal_observer import TemporalWorkerTerminalObserver
 from ai_res.orchestration.client import connect
 from ai_res.orchestration.contracts import ASSIGNED_WORKFLOW_TYPES
 from ai_res.platform.config import ConfigError, Settings
@@ -49,7 +53,9 @@ class BoundStartSchedule(BaseModel):
     private_key_file: Path = Field(repr=False)
     include_post_ack: bool = False
     plan_dispatch_wake: bool = False
+    plan_coordination_notice: bool = False
     worker_review_findings: bool = False
+    worker_terminal_key_file: Path | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def _check_schedule(self) -> "BoundStartSchedule":
@@ -60,8 +66,15 @@ class BoundStartSchedule(BaseModel):
             raise ValueError("reconciliation operation types must be a unique non-empty admitted set")
         if self.plan_dispatch_wake and ("PLAN_EXECUTION" not in self.admitted_operation_types or self.page_size >= 2**31 - 1):
             raise ValueError("Plan dispatch wake requires explicitly admitted Plan execution and a bounded page")
+        if self.plan_coordination_notice and "PLAN_EXECUTION" not in self.admitted_operation_types:
+            raise ValueError("Plan coordination notices require explicitly admitted Plan execution")
         if self.worker_review_findings and "PLAN_EXECUTION" not in self.admitted_operation_types:
             raise ValueError("Worker review findings require explicitly admitted Plan execution")
+        if self.worker_terminal_key_file is not None and (
+            "PLAN_EXECUTION" not in self.admitted_operation_types or not self.include_post_ack
+            or not 0.001 <= self.rpc_timeout_seconds <= 5
+        ):
+            raise ValueError("Worker terminal reconciliation requires admitted post-ack Plan execution and a bounded RPC")
         if self.page_timeout_seconds <= self.page_size * self.rpc_timeout_seconds:
             raise ValueError("reconciliation page budget must exceed the sum of its RPC deadlines")
         return self
@@ -138,8 +151,17 @@ async def start_bound_reconciliation(settings: Settings, factory: async_sessionm
     if not (ca and cert and key):
         raise ConfigError("reconciliation requires nonempty mTLS files")
     tls = TLSConfig(server_root_ca_cert=ca, domain=schedule.server_name, client_cert=cert, client_private_key=key)
+    terminal_key = None
+    if schedule.worker_terminal_key_file is not None:
+        try:
+            encoded = schedule.worker_terminal_key_file.read_bytes().removesuffix(b"\n")
+            terminal_key = Ed25519PrivateKey.from_private_bytes(b64decode(encoded, validate=True))
+        except (OSError, ValueError):
+            raise ConfigError("Worker terminal reconciliation requires a dedicated Ed25519 seed file") from None
     async with asyncio.TaskGroup() as tasks:
-        task = tasks.create_task(_run_bound_reconciliation(settings, factory, schedule, tls, tracer), name="manager-start-reconciliation")
+        task = tasks.create_task(
+            _run_bound_reconciliation(settings, factory, schedule, tls, tracer, terminal_key), name="manager-start-reconciliation",
+        )
         try:
             yield
         finally:
@@ -147,7 +169,7 @@ async def start_bound_reconciliation(settings: Settings, factory: async_sessionm
 
 
 async def _run_bound_reconciliation(settings: Settings, factory: async_sessionmaker[AsyncSession], schedule: BoundStartSchedule,
-                                    tls: TLSConfig, tracer: Tracer) -> None:
+                                    tls: TLSConfig, tracer: Tracer, terminal_key: Ed25519PrivateKey | None = None) -> None:
     while True:
         try:
             async with asyncio.timeout(schedule.rpc_timeout_seconds):
@@ -159,4 +181,27 @@ async def _run_bound_reconciliation(settings: Settings, factory: async_sessionma
         else:
             break
     observer = TemporalExecutionObserver(client, deadline=timedelta(seconds=schedule.rpc_timeout_seconds))
-    await BoundStartScheduler(factory, observer, schedule, tracer=tracer).run_forever()
+    scheduler = BoundStartScheduler(factory, observer, schedule, tracer=tracer)
+    if terminal_key is None:
+        await scheduler.run_forever()
+        return
+    terminal_observer = TemporalWorkerTerminalObserver(client, terminal_key, deadline=timedelta(seconds=schedule.rpc_timeout_seconds))
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(scheduler.run_forever())
+        tasks.create_task(_run_worker_terminal_reconciliation(factory, terminal_observer, schedule))
+
+
+async def _run_worker_terminal_reconciliation(
+    factory: async_sessionmaker[AsyncSession], observer: TemporalWorkerTerminalObserver, schedule: BoundStartSchedule,
+) -> None:
+    after: dict[ReconciliationScope, UUID | None] = dict.fromkeys(schedule.scopes)
+    while True:
+        for scope in schedule.scopes:
+            try:
+                after[scope] = await reconcile_worker_activity_page(
+                    factory, observer, organization_id=scope.organization_id, project_id=scope.project_id,
+                    after=after[scope], page_size=schedule.page_size, timeout_seconds=schedule.page_timeout_seconds,
+                )
+            except (SQLAlchemyError, TimeoutError) as exc:
+                log.warning("Worker terminal reconciliation page failed", extra={"error_class": type(exc).__name__})
+        await asyncio.sleep(schedule.interval_seconds)

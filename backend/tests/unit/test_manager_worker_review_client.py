@@ -20,7 +20,7 @@ from ai_res.orchestration.contracts import OperationRef, workflow_id_for
 from ai_res.orchestration.manager_workflows import BoundWorkflowCall
 from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformTransientError
 from ai_res.platform.manager_worker_review_contract import ManagerWorkerReviewDecision, ManagerWorkerReviewSnapshot
-from ai_res.runtime.platform_control_client import PlatformControlClient, PlatformWorkerReviewPending
+from ai_res.runtime.platform_control_client import ManagerHttpPlatform, PlatformControlClient, PlatformWorkerReviewPending
 
 
 @pytest.fixture
@@ -86,8 +86,22 @@ async def _invoke(control, review, record, *, max_bytes=16384):
     return await control.read_worker_result_review(reference, run, result, max_bytes=max_bytes)
 
 
-async def test_review_read_and_decision_bind_real_ar2_exact_body_and_fresh_nonce(review, credentials):
+@pytest.mark.parametrize("disclose", [False, True])
+async def test_review_read_and_decision_bind_real_ar2_exact_body_and_fresh_nonce(review, credentials, disclose):
     reference, run, result, snapshot, decision = review
+    decision_body = decision.model_dump(by_alias=True, mode="json")
+    assert "consultationDisclosure" not in decision_body
+    if disclose:
+        snapshot["consultationRequestId"] = str(uuid4())
+        _rehash(snapshot)
+        decision_body |= {
+            "inputHash": snapshot["inputHash"],
+            "outcome": "ACCEPT_FOR_ORCHESTRATION",
+            "consultationDisclosure": {"coordinationRequestId": str(uuid4()), "findingIds": ["F-1"], "limitationIndexes": [],
+                                       "projectionSha256": "d" * 64},
+        }
+        decision = ManagerWorkerReviewDecision.model_validate(decision_body)
+        review = reference, run, result, snapshot, decision
     issuer, verifier = credentials
     nonces, bodies = set(), []
 
@@ -104,8 +118,9 @@ async def test_review_read_and_decision_bind_real_ar2_exact_body_and_fresh_nonce
         body = json.loads(request.content)
         assert body == {
             "workflowId": reference.workflow_id, "workflowRunId": reference.workflow_run_id,
-            **({"decision": decision.model_dump(by_alias=True, mode="json")} if record
-               else {"workerRunId": str(run), "workerResultId": str(result)}),
+            **({"decision": decision_body} if record
+               else {"workerRunId": str(run), "workerResultId": str(result),
+                     **({"includeConsultation": True} if disclose else {})}),
         }
         bodies.append(request.content)
         data = {"operationId": reference.operation.operation_id, "decisionId": str(decision.decision_id), "outcome": decision.outcome} if record else snapshot
@@ -113,8 +128,10 @@ async def test_review_read_and_decision_bind_real_ar2_exact_body_and_fresh_nonce
 
     async with httpx.AsyncClient(base_url="https://platform.test", transport=httpx.MockTransport(respond)) as client:
         control = _control(client, issuer)
-        actual = await _invoke(control, review, False)
+        platform = ManagerHttpPlatform(control, None, **({"consultation_review": True} if disclose else {}))
+        actual = await platform.read_worker_result_review(reference, run, result, max_bytes=16384)
         assert isinstance(actual, ManagerWorkerReviewSnapshot)
+        assert actual.consultation_request_id == (UUID(snapshot["consultationRequestId"]) if disclose else None)
         assert actual.worker_run_id == run and actual.worker_result_id == result and actual.input_hash == snapshot["inputHash"]
         for _ in range(2):
             assert await _invoke(control, review, True) == decision.decision_id
@@ -250,3 +267,37 @@ async def test_only_unpaid_review_read_404_is_typed_pending(review, credentials,
         with pytest.raises(PlatformPermanentError) as caught:
             await _invoke(_control(client, credentials[0]), review, record)
     assert isinstance(caught.value, PlatformWorkerReviewPending) is not record
+
+
+@pytest.mark.parametrize("mode", ["legacy", "found", "hidden", "changed", "extra"])
+async def test_primary_review_receipt_is_opt_in_and_exact(review, credentials, mode):
+    reference, run, result, _, decision = review
+    issuer, verifier = credentials
+    calls = []
+    refs = {"workerRunId": str(run), "workerResultId": str(result)}
+
+    def respond(request):
+        calls.append(request)
+        proof = verifier.verify(request.headers["authorization"].split(" ")[1],
+            PlatformRequest(PlatformAction.READ_WORKER_RESULT_REVIEW, UUID(reference.operation.operation_id), request.content),
+            received_method=request.method, received_path=request.url.raw_path, received_query=request.url.query)
+        assert proof is not None and str(proof.assignment_id) == reference.assignment_id
+        assert json.loads(request.content) == refs | {"workflowId": reference.workflow_id, "workflowRunId": reference.workflow_run_id,
+                                                     "receiptDecisionId": str(decision.decision_id)}
+        if mode == "hidden":
+            return httpx.Response(404, json={"code": "RESOURCE_NOT_FOUND"})
+        data = refs | {"operationId": reference.operation.operation_id, "decisionId": str(decision.decision_id)}
+        if mode == "changed":
+            data["decisionId"] = str(uuid4())
+        if mode == "extra":
+            data["outcome"] = "REQUIRE_REWORK"
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=data)
+
+    async with httpx.AsyncClient(base_url="https://platform.test", transport=httpx.MockTransport(respond)) as http:
+        platform = ManagerHttpPlatform(_control(http, issuer), None, primary_review_receipts=mode != "legacy")
+        if mode in {"changed", "extra"}:
+            with pytest.raises(PlatformPermanentError):
+                await platform.has_primary_review_receipt(reference, run, result, decision.decision_id)
+        else:
+            assert await platform.has_primary_review_receipt(reference, run, result, decision.decision_id) is (mode == "found")
+    assert len(calls) == int(mode != "legacy")

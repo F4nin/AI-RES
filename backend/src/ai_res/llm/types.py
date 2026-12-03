@@ -91,6 +91,7 @@ class LLMRequest:
     stream: bool = False
     traceparent: str | None = None
     require_exact_profile: bool = False
+    allow_transport_retry: bool = True
 
     def __post_init__(self) -> None:
         _common(self.request_id, self.purpose, self.budget_scope, self.data_classification, self.traceparent)
@@ -98,6 +99,8 @@ class LLMRequest:
             raise InvalidRequest("model_profile_id must be a UUID")
         if type(self.require_exact_profile) is not bool:
             raise InvalidRequest("require_exact_profile must be a boolean")
+        if type(self.allow_transport_retry) is not bool:
+            raise InvalidRequest("allow_transport_retry must be a boolean")
         if not self.messages or len(self.messages) > MAX_MESSAGES or not all(isinstance(m, Message) for m in self.messages):
             raise InvalidRequest(f"1-{MAX_MESSAGES} messages are required")
         object.__setattr__(self, "messages", tuple(self.messages))

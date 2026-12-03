@@ -43,11 +43,14 @@ class PlatformAction(StrEnum):
     MATERIALIZE_PLAN_TASKS = "plan.materialize_tasks"
     READ_WORKER_DISPATCH = "plan.read_worker_dispatch"
     RECORD_WORKER_READINESS = "plan.record_worker_readiness"
+    READ_WORKER_READINESS_INPUT = "plan.read_worker_readiness_input"
     READ_COORDINATION_REQUEST = "manager.read_coordination_request"
     RECORD_COORDINATION_DECISION = "manager.record_coordination_decision"
+    READ_COORDINATION_EVENT = "manager.read_coordination_event"
     READ_WORKER_RESULT_RECEIPT = "manager.read_worker_result_receipt"
     READ_WORKER_RESULT_REVIEW = "manager.read_worker_result_review"
     RECORD_WORKER_RESULT_REVIEW = "manager.record_worker_result_review"
+    RECORD_QA_RESULT_REVIEW = "manager.record_qa_result_review"
 
 
 _ROUTE = {
@@ -59,11 +62,14 @@ _ROUTE = {
     PlatformAction.MATERIALIZE_PLAN_TASKS: (3, "plan-tasks"),
     PlatformAction.READ_WORKER_DISPATCH: (4, "worker-dispatch"),
     PlatformAction.RECORD_WORKER_READINESS: (4, "worker-readiness-decision"),
+    PlatformAction.READ_WORKER_READINESS_INPUT: (4, "worker-readiness-input"),
     PlatformAction.READ_COORDINATION_REQUEST: (4, "worker-coordination-request"),
     PlatformAction.RECORD_COORDINATION_DECISION: (4, "worker-coordination-decision"),
+    PlatformAction.READ_COORDINATION_EVENT: (4, "worker-coordination-event"),
     PlatformAction.READ_WORKER_RESULT_RECEIPT: (4, "worker-result-receipt"),
     PlatformAction.READ_WORKER_RESULT_REVIEW: (4, "worker-result-review-input"),
     PlatformAction.RECORD_WORKER_RESULT_REVIEW: (4, "worker-result-review-decision"),
+    PlatformAction.RECORD_QA_RESULT_REVIEW: (4, "qa-result-review-decision"),
 }
 
 
@@ -98,6 +104,7 @@ class AuthControlAction(StrEnum):
     AUTHORIZE_RECONCILIATION_DESCRIBE = "authorize-reconciliation-describe"
     AUTHORIZE_BOUND_STATUS = "authorize-bound-status"
     AUTHORIZE_BOUND_CANCEL = "authorize-bound-cancel"
+    AUTHORIZE_HANDOFF_SOURCE_STOP = "authorize-handoff-source-stop"
     AUTHORIZE_PLAN_DISPATCH_WAKE = "authorize-plan-dispatch-wake"
     AUTHORIZE_PLAN_COORDINATION_NOTICE = "authorize-plan-coordination-notice"
     REGISTER_TASK = "register-task"

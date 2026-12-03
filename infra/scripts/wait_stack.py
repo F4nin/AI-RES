@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-PROJECT_FILES = ["-p", "ai-res", "-f", "compose.yaml", "-f", "compose.dev.yaml"]
+PROJECT_FILES = ["-f", "compose.yaml", "-f", "compose.dev.yaml"]
 ONE_SHOT = {"postgres-provision", "migrate", "temporal-schema", "temporal-namespace", "minio-init"}
 LONG_RUNNING = {"api", "platform-api", "outbox-dispatcher", "manager-runtime", "worker-runtime",
                 "reverse-proxy", "postgres", "temporal", "temporal-ui", "minio", "otel-collector", "prometheus", "alertmanager", "loki", "tempo",

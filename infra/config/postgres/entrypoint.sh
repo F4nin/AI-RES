@@ -24,6 +24,9 @@ HBA
 if [[ "${AI_RES_POSTGRES_ALLOW_WORKER_PLATFORM_API:-0}" == 1 ]]; then
   printf '%s\n' 'hostssl ai_res_db                                ai_res_worker_platform_api all  scram-sha-256' >> "$PGDATA/pg_hba.conf.new"
 fi
+if [[ "${AI_RES_POSTGRES_ALLOW_CONSULTATION_OPERATOR:-0}" == 1 ]]; then
+  printf '%s\n' 'hostssl ai_res_db                                +ai_res_consultation_operator all scram-sha-256' >> "$PGDATA/pg_hba.conf.new"
+fi
 printf '%s\n' 'host    all                                      all                      all   reject' >> "$PGDATA/pg_hba.conf.new"
 mv "$PGDATA/pg_hba.conf.new" "$PGDATA/pg_hba.conf"   # atomic replace: never a half-written access policy
 exec postgres -c listen_addresses='*' -c password_encryption=scram-sha-256 -c unix_socket_directories=/var/run/postgresql \

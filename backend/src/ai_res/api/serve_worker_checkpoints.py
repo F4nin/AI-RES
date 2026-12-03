@@ -11,9 +11,16 @@ from fastapi import FastAPI
 
 from ai_res.api.worker_checkpoints import create_worker_checkpoint_app
 from ai_res.application.worker_checkpoint_broker import WorkerCheckpointBroker
+from ai_res.application.worker_consultation_delivery import (
+    ConsultationActivityLiveness,
+    ConsultationDisclosurePolicy,
+    WorkerConsultationDelivery,
+    validate_consultation_window,
+)
 from ai_res.application.worker_execution_host import PlanWorkerExecutionHost
 from ai_res.application.worker_input_authority import WorkerInputAuthority
 from ai_res.application.worker_input_start import WorkerInputStart, WorkerStartPurpose
+from ai_res.application.worker_model_call import WorkerModelCall, WorkerModelCallConfig
 from ai_res.application.worker_notice_submission import WorkerNoticeSubmission
 from ai_res.application.worker_qa_input_delivery import QAInputAdmission, WorkerInputDelivery
 from ai_res.application.worker_result_submission import WorkerResultSubmission
@@ -33,10 +40,13 @@ from ai_res.worker_contracts.output import WorkerOutputContracts
 def create_worker_checkpoint_listener(
     worker: Settings, storage: Settings, policy: PolicyDecisionPort, *, checkpoint_max_bytes: int, checkpoint_max_page: int, port: int = 8443,
     output_contracts: WorkerOutputContracts | None = None, enable_notice_submission: bool = False,
-    coordination_limits: CoordinationLimits | None = None,
+    coordination_limits: CoordinationLimits | None = None, consultation_policy: ConsultationDisclosurePolicy | None = None,
+    consultation_liveness: ConsultationActivityLiveness | None = None, consultation_window_seconds: float | None = None,
+    enable_consultation: bool = False,
     qa_input_admission: QAInputAdmission | None = None,
     primary_input_admission: QAInputAdmission | None = None,
     first_start: WorkerInputStart | None = None, execution_services: PlanWorkerExecutionHost | None = None,
+    model_calls: WorkerModelCallConfig | None = None,
 ) -> uvicorn.Config:
     """Use a dedicated Worker Backend role and a separate checkpoint pool."""
     if (worker.db_user, storage.db_user) != ("ai_res_worker_platform_api", "ai_res_checkpointer"):
@@ -46,6 +56,15 @@ def create_worker_checkpoint_listener(
             raise ConfigError("Worker checkpoint listener requires verified PostgreSQL TLS")
     if (worker.db_host, worker.db_port) != (storage.db_host, storage.db_port):
         raise ConfigError("Worker checkpoint roles must connect to the same PostgreSQL server")
+    consultation_enabled = enable_consultation or consultation_policy is not None
+    if (consultation_enabled != (consultation_liveness is not None)
+            or consultation_enabled != (consultation_window_seconds is not None)):
+        raise ConfigError("Worker consultation delivery requires stored ACL, native Activity liveness and an explicit observation window")
+    if consultation_window_seconds is not None:
+        try:
+            validate_consultation_window(consultation_window_seconds)
+        except ValueError as error:
+            raise ConfigError(str(error)) from None
     if coordination_limits is not None and not enable_notice_submission:
         raise ConfigError("Worker coordination intake requires the enabled notice listener")
     if first_start is not None and (
@@ -56,6 +75,8 @@ def create_worker_checkpoint_listener(
 
     if execution_services is not None and (qa_input_admission is not None or primary_input_admission is not None or first_start is not None):
         raise ConfigError("Worker execution host supplies its own exact input admission and first start")
+    if model_calls is not None and (worker.environment != "test" or execution_services is None):
+        raise ConfigError("Worker model calls require the protected test execution host")
     if execution_services is not None:
         if output_contracts is not None and output_contracts is not execution_services.result_contracts:
             raise ConfigError("Worker execution host and result listener require the same output contracts")
@@ -110,10 +131,20 @@ def create_worker_checkpoint_listener(
             first_start=first_start,
             timeout_seconds=worker.policy_timeout_seconds,
         )
+    consultation_delivery = None
+    if consultation_enabled and consultation_liveness is not None and consultation_window_seconds is not None:
+        consultation_delivery = WorkerConsultationDelivery(
+            factory, authority, consultation_policy, consultation_liveness,
+            timeout_seconds=worker.policy_timeout_seconds, window_seconds=consultation_window_seconds, max_response_bytes=body,
+        )
     telemetry = install_telemetry(worker, "ai-res-worker-platform-api")
+    model_call = None
+    if model_calls is not None and input_delivery is not None:
+        model_call = WorkerModelCall(authority, input_delivery, model_calls, max_response_bytes=body)
     app = create_worker_checkpoint_app(
         broker, max_body_bytes=body, body_timeout_seconds=worker.platform_api_timeout_seconds, result_submission=submission,
-        notice_submission=notices, qa_input_delivery=input_delivery, tracer=telemetry.tracer_provider.get_tracer("ai_res.worker_platform_api"),
+        notice_submission=notices, qa_input_delivery=input_delivery, consultation_delivery=consultation_delivery, model_call=model_call,
+        tracer=telemetry.tracer_provider.get_tracer("ai_res.worker_platform_api"),
     )
 
     @asynccontextmanager

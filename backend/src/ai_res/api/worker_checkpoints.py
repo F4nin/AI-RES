@@ -9,6 +9,8 @@ from opentelemetry.trace import Tracer
 from starlette.responses import JSONResponse
 
 from ai_res.application.worker_checkpoint_broker import WorkerCheckpointBroker
+from ai_res.application.worker_consultation_delivery import WorkerConsultationDelivery
+from ai_res.application.worker_model_call import WorkerModelCall
 from ai_res.application.worker_notice_submission import WorkerNoticeSubmission
 from ai_res.application.worker_qa_input_delivery import WorkerQAInputDelivery
 from ai_res.application.worker_result_submission import WorkerResultSubmission
@@ -30,8 +32,8 @@ _ACTIONS = {
 def create_worker_checkpoint_app(
     broker: WorkerCheckpointBroker, *, max_body_bytes: int, body_timeout_seconds: float,
     result_submission: WorkerResultSubmission | None = None, notice_submission: WorkerNoticeSubmission | None = None,
-    qa_input_delivery: WorkerQAInputDelivery | None = None,
-    tracer: Tracer | None = None,
+    qa_input_delivery: WorkerQAInputDelivery | None = None, consultation_delivery: WorkerConsultationDelivery | None = None,
+    model_call: WorkerModelCall | None = None, tracer: Tracer | None = None,
 ) -> FastAPI:
     if max_body_bytes <= 0 or not isfinite(body_timeout_seconds) or body_timeout_seconds <= 0:
         raise ValueError("Worker checkpoint API needs positive body and timeout limits.")
@@ -74,6 +76,20 @@ def create_worker_checkpoint_app(
             result = await qa_input_delivery.read(workerRunId, credential, body, method=request.method, path=raw_path, query=b"")
             return JSONResponse(result.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_defaults=True),
                                 headers={"Cache-Control": "no-store"})
+
+    if consultation_delivery is not None:
+        @app.post("/internal/v1/worker-runs/{workerRunId}/consultation-result/read")
+        async def read_consultation(request: Request, workerRunId: UUID) -> JSONResponse:
+            credential, raw_path, body = await signed_body(request)
+            result = await consultation_delivery.read(workerRunId, credential, body, method=request.method, path=raw_path)
+            return JSONResponse(result.model_dump(mode="json", by_alias=True, exclude_unset=True), headers={"Cache-Control": "no-store"})
+
+    if model_call is not None:
+        @app.post("/internal/v1/worker-runs/{workerRunId}/model/call")
+        async def call_model(request: Request, workerRunId: UUID) -> JSONResponse:
+            credential, path, body = await signed_body(request)
+            result = await model_call.execute(workerRunId, credential, body, method=request.method, path=path)
+            return JSONResponse(result.model_dump(mode="json", by_alias=True), headers={"Cache-Control": "no-store"})
 
     if result_submission is not None:
         @app.post("/internal/v1/worker-runs/{workerRunId}/result")

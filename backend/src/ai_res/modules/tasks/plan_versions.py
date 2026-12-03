@@ -21,6 +21,13 @@ _PLAN_VERSION = AggregateKind(
 )
 
 
+class DelegatedCoordinationOrigin(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    source_worker_run_id: UUID
+    coordination_request_id: UUID
+    source_task_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class PlanItemSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: UUID
@@ -31,6 +38,7 @@ class PlanItemSpec(BaseModel):
     description: str | None = None
     expected_output: str | None = None
     acceptance_criteria: tuple[str, ...] = ()
+    delegated_coordination: DelegatedCoordinationOrigin | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("title")
     @classmethod
@@ -74,6 +82,25 @@ class PlanSnapshot(BaseModel):
         return PlanGraph(tuple(PlanDependency(item.id, frozenset(item.predecessors)) for item in self.items), frozenset(self.entries))
 
 
+async def _delegated_source_task(
+    session: AsyncSession, organization_id: UUID, project_id: UUID, epic_id: UUID, origin: DelegatedCoordinationOrigin,
+) -> UUID:
+    parent = await session.scalar(text("""
+        SELECT request.task_id FROM agents.worker_coordination_requests request
+        JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.id,source.task_id)=
+            (request.organization_id,request.project_id,request.source_worker_run_id,request.task_id)
+        JOIN work.tasks task ON (task.organization_id,task.project_id,task.id,task.epic_id)=
+            (request.organization_id,request.project_id,request.task_id,request.epic_id)
+        WHERE (request.organization_id,request.project_id,request.epic_id,request.source_worker_run_id,request.id)=
+            (:org,:project,:epic,:source,:request)
+          AND request.request_type='DELEGATED_SUBTASK'
+    """), {"org": organization_id, "project": project_id, "epic": epic_id, "source": origin.source_worker_run_id,
+           "request": origin.coordination_request_id})
+    if not isinstance(parent, UUID):
+        raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Delegated coordination request unavailable.")
+    return parent
+
+
 class PlanVersionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
@@ -86,6 +113,20 @@ class PlanVersionRepository:
             snapshot.graph().order()
         except PlanGraphError as error:
             raise ProblemError(ErrorCode.VALIDATION_ERROR, f"Invalid plan graph: {error.code.value}.") from None
+        origins = tuple(item.delegated_coordination for item in snapshot.items if item.delegated_coordination is not None)
+        references = {(origin.source_worker_run_id, origin.coordination_request_id) for origin in origins}
+        if len(references) != len(origins):
+            raise ProblemError(ErrorCode.VALIDATION_ERROR, "A delegated request may bind only one item in a plan version.")
+        if origins:
+            items = []
+            for item in snapshot.items:
+                origin = item.delegated_coordination
+                if origin is not None:
+                    source_task_id = await _delegated_source_task(self._s, organization_id, project_id, epic_id, origin)
+                    origin = origin.model_copy(update={"source_task_id": source_task_id})
+                    item = item.model_copy(update={"delegated_coordination": origin})
+                items.append(item)
+            snapshot = snapshot.model_copy(update={"items": tuple(items)})
         # Preserve the stored representation and hash for plans without a Proposal.
         body = canonical_json(snapshot.model_dump(mode="json", exclude={"proposal_origin"} if snapshot.proposal_origin is None else None))
         digest = hashlib.sha256(body.encode()).digest()

@@ -9,10 +9,10 @@ import uuid
 
 import pytest
 
-from tests.runtime.helpers import compose, container_id, exec_in, inspect, sh
+from tests.runtime.helpers import PROJECT_NAME, compose, container_id, exec_in, inspect, sh
 
 OBS_SERVICES = ["otel-collector", "prometheus", "alertmanager", "loki", "tempo", "grafana"]
-OBS_NETWORK = "ai-res_observability"
+OBS_NETWORK = f"{PROJECT_NAME}_observability"
 FORBIDDEN_LABELS = {"project_id", "task_id", "worker_run_id", "trace_id", "span_id", "user_id", "organization_id", "request_id", "operation_id", "session_id",
                     "event_id", "aggregate_id", "workflow_id", "password", "token", "authorization"}
 SENDER = r'''
@@ -212,7 +212,7 @@ def test_stopping_every_telemetry_backend_does_not_break_the_api():
             st = inspect(svc)["State"]
             assert st["Status"] == "running" and st["Health"]["Status"] == "healthy", svc
     finally:
-        compose("up", "-d", "--no-deps", *stopped, timeout=300)
+        assert compose("start", *stopped, timeout=300).returncode == 0
     assert poll(lambda: all(inspect(s)["State"].get("Health", {}).get("Status") == "healthy" for s in stopped if s != "otel-collector")
                 and inspect("otel-collector")["State"]["Status"] == "running", timeout=120), "the stack recovers"
     assert _api_probe()[0] == "401"

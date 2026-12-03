@@ -14,6 +14,7 @@ from ai_res.api.platform_auth_control import register_native_auth_control
 from ai_res.api.platform_v2 import create_platform_v2_app
 from ai_res.application.manager_coordination_control import ManagerCoordinationControl
 from ai_res.application.manager_readiness_control import ManagerReadinessControl
+from ai_res.application.manager_readiness_input import ManagerReadinessInputControl
 from ai_res.application.manager_worker_result_receipt import ManagerWorkerResultReceiptControl
 from ai_res.application.manager_worker_review_control import ManagerWorkerReviewControl
 from ai_res.application.native_auth_control import NativeAuthControl
@@ -32,6 +33,7 @@ def create_listener(
     settings: Settings, *, require_native_auth: bool = False, coordination: ManagerCoordinationControl | None = None,
     readiness: ManagerReadinessControl | None = None,
     worker_review: ManagerWorkerReviewControl | None = None, worker_receipt: ManagerWorkerResultReceiptControl | None = None,
+    readiness_input: ManagerReadinessInputControl | None = None,
 ) -> uvicorn.Config:
     certificate, key = settings.platform_tls_certificate_file, settings.platform_tls_key_file
     body_limit, credential_limit = settings.platform_request_max_bytes, settings.platform_credential_max_bytes
@@ -46,6 +48,8 @@ def create_listener(
         raise ConfigError("the private listener requires verified PostgreSQL TLS")
     if (coordination is not None or readiness is not None or worker_review is not None or worker_receipt is not None) and not require_native_auth:
         raise ConfigError("Manager coordination and readiness require native authorization")
+    if readiness_input is not None and readiness is None:
+        raise ConfigError("Manager readiness input requires a paired decision authority")
     if settings.service_public_keys_file is None:
         raise ConfigError("the private listener requires the Manager public key registry")
 
@@ -77,7 +81,7 @@ def create_listener(
     factory = create_session_factory(engine)
     control = PlatformOperationControl(
         factory, failure_codes=frozenset(settings.platform_operation_failure_codes), coordination=coordination, readiness=readiness,
-        worker_review=worker_review, worker_receipt=worker_receipt,
+        worker_review=worker_review, worker_receipt=worker_receipt, readiness_input=readiness_input,
     )
     app = create_platform_v2_app(
         control, verifier, max_body_bytes=limits.max_body_bytes,

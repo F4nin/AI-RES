@@ -9,14 +9,17 @@ from ai_res.modules.iam.platform_credentials import WorkerPlatformAction, Worker
 
 def test_worker_ar2_scope_matches_the_private_contract():
     root = Path(__file__).resolve().parents[3]
-    source = root / "contracts/internal/AI_RES_Worker_Runtime_Internal_API_v0.1.yaml"
-    contract = yaml.safe_load(source.read_text())
+    internal = root / "contracts/internal"
+    contract = yaml.safe_load((internal / "AI_RES_Worker_Runtime_Internal_API_v0.3.yaml").read_text())
+    legacy = yaml.safe_load((internal / "AI_RES_Worker_Runtime_Internal_API_v0.2.yaml").read_text())
     run_id = uuid4()
     actions = {
         WorkerPlatformRequest(action, run_id, b"").path.replace(str(run_id), "{workerRunId}"): action.value
         for action in WorkerPlatformAction
     }
     assert actions == {path: item["post"]["x-ai-res-action"] for path, item in contract["paths"].items()}
+    assert {path: contract["paths"][path] for path in legacy["paths"]} == legacy["paths"]
+    assert {schema: contract["components"]["schemas"][schema] for schema in legacy["components"]["schemas"]} == legacy["components"]["schemas"]
 
 
 def test_checkpoint_pending_writes_preserve_task_identity_and_order():

@@ -11,14 +11,15 @@ from uuid import UUID
 import httpx
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from ai_res.llm import LLMLimits
+from ai_res.llm import LLMLimits, LLMRequest, UnconfiguredLLMGateway
+from ai_res.llm.types import FinishReason, LLMResponse, ModelIdentity, Usage
 from ai_res.modules.iam.platform_credentials import PlatformCredentialLimits, WorkerPlatformCredentialIssuer
 from ai_res.modules.iam.service_tokens import _unique, load_private_key
 from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformTransientError
 from ai_res.orchestration.worker_execution import WorkerDispatch
 from ai_res.platform.checkpoint_contract import WireModel
 from ai_res.platform.config import ConfigError, Settings
-from ai_res.platform.worker_runtime_contract import WorkerPlatformAction, WorkerPlatformRequest
+from ai_res.platform.worker_runtime_contract import WorkerConsultationResult, WorkerModelReply, WorkerPlatformAction, WorkerPlatformRequest
 from ai_res.platform.worker_runtime_contract import WorkerRuntimeInput as WorkerRuntimeInput
 from ai_res.runtime.worker_reasoning import WorkerReasoningInput
 
@@ -93,9 +94,35 @@ def worker_platform_transport_factory(
     return bind
 
 
-class HttpWorkerRunPlatform:
+class WorkerPlatformModelGateway(UnconfiguredLLMGateway):
+    """Request only the model call assigned to the current Worker Activity."""
+
     def __init__(self, transport: WorkerPlatformTransport) -> None:
         self._transport = transport
+
+    async def chat(self, request: LLMRequest) -> LLMResponse:
+        if (request.request_id != str(self._transport.dispatch.assignment_id) or not request.require_exact_profile
+                or request.stream or request.response_schema_ref is not None or request.tool_definitions_ref is not None):
+            raise PlatformPermanentError("Worker model call does not match the Activity")
+        # The Backend derives the model input and limits from its admitted
+        # envelope. Only the authenticated assignment tuple crosses the wire.
+        reply = await self._transport.call(WorkerPlatformAction.CALL_MODEL, {}, WorkerModelReply)
+        if reply.model_profile_id != request.model_profile_id:
+            raise PlatformPermanentError("Worker model call has a different assigned profile")
+        return LLMResponse(
+            identity=ModelIdentity(
+                reply.model_profile_id, reply.profile_key, reply.profile_version, reply.provider, reply.provider_model_id,
+                reply.pinned_model_version,
+            ),
+            output=reply.output, usage=Usage(reply.input_tokens, reply.output_tokens), finish_reason=FinishReason.STOP,
+            latency_ms=reply.latency_ms,
+        )
+
+
+class HttpWorkerRunPlatform:
+    def __init__(self, transport: WorkerPlatformTransport, *, on_input: Callable[[], None] | None = None) -> None:
+        self._transport = transport
+        self._on_input = on_input
 
     def _require_dispatch(self, dispatch: WorkerDispatch) -> None:
         if dispatch != self._transport.dispatch:
@@ -104,10 +131,23 @@ class HttpWorkerRunPlatform:
     async def input_for(self, dispatch: WorkerDispatch) -> WorkerReasoningInput:
         self._require_dispatch(dispatch)
         data = await self._transport.call(WorkerPlatformAction.READ_INPUT, {}, WorkerRuntimeInput)
+        if self._on_input is not None:
+            self._on_input()
         return WorkerReasoningInput(
             data.envelope, data.model_profile_id, data.model_purpose, data.data_classification, data.budget_scope,
             LLMLimits(data.max_output_tokens, data.timeout_seconds), data.source_excerpts, data.existing_result_id,
         )
+
+    async def read_consultation_result(self, dispatch: WorkerDispatch, request_id: UUID) -> WorkerConsultationResult:
+        self._require_dispatch(dispatch)
+        if not isinstance(request_id, UUID):
+            raise PlatformPermanentError("Worker consultation requires an exact request ID")
+        result = await self._transport.call(
+            WorkerPlatformAction.READ_CONSULTATION_RESULT, {"coordinationRequestId": str(request_id)}, WorkerConsultationResult,
+        )
+        if result.coordination_request_id != request_id:
+            raise PlatformPermanentError("Worker consultation result belongs to another request")
+        return result
 
     async def record_result(self, dispatch: WorkerDispatch, result: Mapping[str, Any], *, idempotency_key: str) -> UUID:
         self._require_dispatch(dispatch)

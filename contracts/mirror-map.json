@@ -1,5 +1,5 @@
 {
-  "manifest": "docs/architecture/AI_RES_Architecture_Baseline_Manifest_v1.18.json",
+  "manifest": "docs/architecture/AI_RES_Architecture_Baseline_Manifest_v1.28.json",
   "sourceDir": "docs/architecture",
   "files": [
     {
@@ -75,8 +75,20 @@
       "source": "AI_RES_Plan_Worker_Dispatch_Internal_API_v1.1.yaml"
     },
     {
+      "published": "internal/AI_RES_Plan_Worker_Dispatch_Internal_API_v1.2.yaml",
+      "source": "AI_RES_Plan_Worker_Dispatch_Internal_API_v1.2.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Plan_Worker_Dispatch_Internal_API_v1.3.yaml",
+      "source": "AI_RES_Plan_Worker_Dispatch_Internal_API_v1.3.yaml"
+    },
+    {
       "published": "internal/AI_RES_Manager_Coordination_Internal_API_v1.0.yaml",
       "source": "AI_RES_Manager_Coordination_Internal_API_v1.0.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Coordination_Internal_API_v1.1.yaml",
+      "source": "AI_RES_Manager_Coordination_Internal_API_v1.1.yaml"
     },
     {
       "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.0.yaml",
@@ -85,6 +97,34 @@
     {
       "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.1.yaml",
       "source": "AI_RES_Manager_Worker_Result_Review_Internal_API_v1.1.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.2.yaml",
+      "source": "AI_RES_Manager_Worker_Result_Review_Internal_API_v1.2.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.3.yaml",
+      "source": "AI_RES_Manager_Worker_Result_Review_Internal_API_v1.3.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.4.yaml",
+      "source": "AI_RES_Manager_Worker_Result_Review_Internal_API_v1.4.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.6.yaml",
+      "source": "AI_RES_Manager_Worker_Result_Review_Internal_API_v1.6.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Worker_Runtime_Internal_API_v0.2.yaml",
+      "source": "AI_RES_Worker_Runtime_Internal_API_v0.2.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Worker_Runtime_Internal_API_v0.3.yaml",
+      "source": "AI_RES_Worker_Runtime_Internal_API_v0.3.yaml"
+    },
+    {
+      "published": "internal/AI_RES_Manager_Coordination_Internal_API_v1.2.yaml",
+      "source": "AI_RES_Manager_Coordination_Internal_API_v1.2.yaml"
     }
   ]
 }

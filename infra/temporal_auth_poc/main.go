@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -13,6 +14,7 @@ import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	temporallog "go.temporal.io/server/common/log"
+	"go.temporal.io/server/service/history/api/consultationactivity"
 	"go.temporal.io/server/temporal"
 	"google.golang.org/grpc"
 )
@@ -77,6 +79,22 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 	if claims == nil || target == nil || (!allowFixtureAuthorization && a.native == nil) {
 		return deny, nil
 	}
+	consultationValues := consultationHeaderValues(ctx)
+	if len(consultationValues) != 0 && target.APIName != workflowRPC+"DescribeWorkflowExecution" {
+		return deny, nil
+	}
+	if terminalValues := workerTerminalHeaderValues(ctx); len(terminalValues) != 0 {
+		request, ok := target.Request.(*workflowservice.DescribeWorkflowExecutionRequest)
+		if !ok || target.APIName != workflowRPC+"DescribeWorkflowExecution" || target.Namespace != namespace ||
+			claims.Subject != observer || a.native == nil || len(consultationValues) != 0 {
+			return deny, nil
+		}
+		if _, valid := verifyWorkerTerminalTicket(terminalValues, a.native.workerTerminalKey, request, time.Now()); valid {
+			// Terminal mode owns both bound status checks around the private read.
+			return allow, nil
+		}
+		return deny, nil
+	}
 	switch target.APIName {
 	case workflowRPC + "GetSystemInfo":
 		if claims.Subject == manager || claims.Subject == worker || claims.Subject == operator || claims.Subject == dispatcher ||
@@ -105,6 +123,14 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 	case workflowRPC + "DescribeWorkflowExecution":
 		if request, ok := target.Request.(*workflowservice.DescribeWorkflowExecutionRequest); ok && a.native != nil &&
 			claims.Subject == observer && target.Namespace == namespace {
+			if len(consultationValues) != 0 {
+				if consultationactivity.HistoryRoutingEnabled() {
+					if _, valid := verifyConsultationTicket(consultationValues, a.native.consultationKey, request, time.Now()); valid {
+						return allow, nil
+					}
+				}
+				return deny, nil
+			}
 			intent, exact := exactReconciliationDescribe(request, namespace)
 			if exact {
 				accepted, available := a.native.canDescribeReconciliationRun(ctx, intent)
@@ -166,6 +192,13 @@ func (a exactRPC) Authorize(ctx context.Context, claims *authorization.Claims, t
 		}
 		if request, ok := target.Request.(*workflowservice.SignalWorkflowExecutionRequest); ok && a.native != nil &&
 			claims.Subject == cancellation && target.Namespace == namespace {
+			if request.GetSignalName() == handoffStopSignal {
+				intent, exact := exactHandoffStopSignal(request, namespace)
+				if !exact {
+					return deny, nil
+				}
+				return assignedTaskDecision(a.native.checkExecutionAuthority(ctx, handoffStopAction, intent))
+			}
 			intent, exact := exactBoundCancellation(request, namespace)
 			if exact {
 				accepted, available := a.native.checkExecutionAuthority(ctx, "authorize-bound-cancel", intent)
@@ -342,11 +375,10 @@ func serveNativeTemporal(cfg *config.Config, mapper verifiedSAN, receipts *recei
 	if !allowFixtureAuthorization {
 		interceptors = append(interceptors, mapper.checkResponseIdentity)
 	}
-	interceptors = append(interceptors, boundRunStatusOnly)
 	if native != nil {
-		interceptors = append(interceptors, interceptAssignedStartResult, native.interceptPoll)
+		interceptors = append(interceptors, native.interceptWorkerTerminal, native.interceptConsultation, interceptAssignedStartResult, native.interceptPoll)
 	} else {
-		interceptors = append(interceptors, receipts.intercept)
+		interceptors = append(interceptors, boundRunStatusOnly, receipts.intercept)
 	}
 	dynamic := dynamicconfig.StaticClient{dynamicconfig.ExposeAuthorizerErrors.Key(): true}
 	if !allowFixtureAuthorization {

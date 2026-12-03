@@ -446,6 +446,15 @@ async def test_transient_errors_are_retried_with_bounded_jittered_backoff_and_re
     assert r.gw.ledger._accounts["run-1"].held_tokens == 0  # type: ignore[attr-defined]
 
 
+async def test_request_can_disable_transport_retry_on_a_bounded_profile():
+    p = profile()
+    rig = Rig(p)
+    rig.script.extend([E.ProviderUnavailable(), ok("must not be sent")])  # type: ignore[attr-defined]
+    with pytest.raises(E.ProviderUnavailable):
+        await rig.gw.chat(replace(request(p), require_exact_profile=True, allow_transport_retry=False))
+    assert len(rig.calls) == 1 and rig.sleeps == []
+
+
 async def test_retries_are_bounded_and_permanent_errors_are_not_retried():
     p = profile()
     r = Rig(p)

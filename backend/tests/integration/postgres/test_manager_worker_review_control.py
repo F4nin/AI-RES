@@ -209,12 +209,29 @@ async def test_exact_receipt_replay_after_terminal_source_still_requires_current
         connection.execute("""UPDATE agents.worker_runs SET status='UNVERIFIED',finished_at=clock_timestamp(),row_version=row_version+1
             WHERE id=%s""", (command.worker_run_id,))
     assert await control.execute(credential, record, tenant) == receipt
-    for denied in (command, replace(record, decision=decision(snapshot)),
+    recovery = replace(command, receipt_decision_id=proposal.decision_id)
+    recovered = await control.execute(credential, recovery, tenant)
+    assert recovered == {"operationId": tenant.operation_id, "workerRunId": str(command.worker_run_id),
+                         "workerResultId": str(command.worker_result_id), "decisionId": str(proposal.decision_id)}
+    for denied in (command, replace(recovery, receipt_decision_id=uuid4()), replace(recovery, worker_result_id=uuid4()),
+                   replace(recovery, workflow_run_id=uuid4()), replace(record, decision=decision(snapshot)),
                    replace(record, decision=proposal.model_copy(update={"expected_worker_run_version": snapshot["workerRunVersion"] + 1})),
                    replace(record, decision=proposal.model_copy(update={"rationale": "Changed opinion"}))):
         with pytest.raises(ProblemError):
             await control.execute(credential, denied, tenant)
+    with world.connect() as connection:
+        connection.execute("UPDATE platform.operation_execution_assignments SET allowed_actions=ARRAY[%s]::text[] WHERE id=%s",
+                           (READ, credential.assignment_id))
+    with pytest.raises(ProblemError) as denied:
+        await control.execute(credential, recovery, tenant)
+    assert denied.value.code is ErrorCode.RESOURCE_NOT_FOUND
+    with world.connect() as connection:
+        connection.execute("UPDATE platform.operation_execution_assignments SET allowed_actions=ARRAY[%s,%s]::text[] WHERE id=%s",
+                           (READ, RECORD, credential.assignment_id))
     policy.mode = "revoked"
+    with pytest.raises(ProblemError) as denied:
+        await control.execute(credential, recovery, tenant)
+    assert denied.value.code is ErrorCode.RESOURCE_NOT_FOUND
     with pytest.raises(ProblemError) as denied:
         await control.execute(credential, record, tenant)
     assert denied.value.code is ErrorCode.RESOURCE_NOT_FOUND
@@ -322,17 +339,26 @@ async def test_review_audit_failure_rolls_back_opinion_and_verification(world, e
         assert connection.execute("SELECT count(*) FROM governance.worker_result_verifications").fetchone() == (0,)
 
 
-async def supply_qa(world, engine, command, *, outcome, record_findings=True):  # noqa: F811
+async def supply_qa(world, engine, command, *, outcome, record_findings=True, bind_planned_definition=False):  # noqa: F811
     """Synthetic already-admitted QA fixture; no native start or real model claims."""
     with world.connect() as connection:
         connection.execute("""
             UPDATE platform.operation_execution_assignments SET workflow_contract_version=1,
                 allowed_actions=ARRAY['operation.acknowledge_start']::text[] WHERE operation_id=%s
         """, (command.operation_id,))
-        definition = seed_worker_definition_version(connection, role="QUALITY_ASSURANCE", output_schema_id="qa.output",
-            acceptance_schema={"type": "object", "required": ["outcome"]})
+        if bind_planned_definition:
+            definition, model, schema_id, schema_version, acceptance_schema = connection.execute("""
+                SELECT d.id,p.model_profile_id,d.output_schema_id,d.output_schema_version,d.acceptance_schema
+                FROM governance.worker_verification_plans p
+                JOIN agents.worker_definition_versions d ON d.id=p.qa_definition_version_id
+                WHERE p.source_worker_run_id=%s
+            """, (command.worker_run_id,)).fetchone()
+        else:
+            schema_id, schema_version, acceptance_schema = "qa.output", "1", {"type": "object", "required": ["outcome"]}
+            definition = seed_worker_definition_version(connection, role="QUALITY_ASSURANCE", output_schema_id=schema_id,
+                acceptance_schema=acceptance_schema)
+            model, = connection.execute("SELECT id FROM platform.model_profiles WHERE status='APPROVED' LIMIT 1").fetchone()
         actor, = connection.execute("SELECT id FROM iam.users ORDER BY id LIMIT 1").fetchone()
-        model, = connection.execute("SELECT id FROM platform.model_profiles WHERE status='APPROVED' LIMIT 1").fetchone()
     async with tenant_uow(engine) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
         runs = WorkerRunRepository(uow.session)
@@ -359,13 +385,13 @@ async def supply_qa(world, engine, command, *, outcome, record_findings=True):  
             "tools": [], "modelProfileId": str(model), "classification": "INTERNAL", "egressPolicy": "EXTERNAL", "budgetProfileVersion": "qa-v1"})
         authorized = await authorize_worker_grant(AllowSyntheticGrant(), qa, scope, expires_at=utc_now() + timedelta(minutes=5), timeout_seconds=1)
         grant = await record_worker_grant(uow.session, authorized, correlation_id=uuid4())
-        outputs = WorkerOutputContracts({("qa.output", "1"): {"type": "object", "required": ["outcome"]}})
+        outputs = WorkerOutputContracts({(schema_id, schema_version): acceptance_schema})
         item = await uow.session.scalar(text("SELECT item_id FROM work.plan_item_tasks WHERE task_id=:task"), {"task": source.task_id})
         gate = await seed_dispatch_evidence(uow.session, replace(evaluation(qa.id), worker_definition_version_id=definition,
             context_package_version_id=qa_context.version_id, output_contract_version="1.1",
             grant_snapshot_ref={"id": str(grant.id), "scopeHash": grant.scope_hash}),
             [NewCheck("OUTPUT", "PASS", "INFO", details={"verificationMethods": {f"{item}:1": "INDEPENDENT_QA"}})],
-            output_hash=outputs.fingerprint(OutputContractRef(definition, "1.1", "qa.output", "1")))
+            output_hash=outputs.fingerprint(OutputContractRef(definition, "1.1", schema_id, schema_version)))
         await runs.start(qa, gate, spec("worker_run.started"))
         qa = await runs.get(qa.id)
         await runs.transition(qa, "RUNNING", spec("worker_run.resumed"))

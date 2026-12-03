@@ -55,9 +55,11 @@ from ai_res.api.serve_platform_v2 import create_listener
 from ai_res.api.serve_worker_checkpoints import create_worker_checkpoint_listener
 from ai_res.application import assigned_dispatch
 from ai_res.application.assigned_dispatch import AssignedDeliveryBackend
+from ai_res.application.manager_coordination_control import CoordinationPolicyGrant, ManagerCoordinationControl
 from ai_res.application.native_auth_control import NativeAuthControl
 from ai_res.application.observe_operations import BoundExecutionObservationRequest, TemporalExecutionObserver
 from ai_res.application.plan_approval_consumer import PlanApprovalSchedule
+from ai_res.application.plan_coordination_notice import publish_plan_coordination_notice
 from ai_res.application.plan_dispatch_wake import _deliver_page
 from ai_res.application.platform_control import PlatformOperationControl
 from ai_res.application.readiness_dispatch import DispatchLease
@@ -103,11 +105,12 @@ from ai_res.modules.tasks.repository import NewEpic, NewTask, TaskRepository
 from ai_res.modules.worker_coordination.admission import CoordinationBudget, CoordinationLimits
 from ai_res.modules.worker_runs.repository import NewWorkerRun, WorkerRunRepository
 from ai_res.orchestration.activities import WorkerActivities
-from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter, AssignedPlanDispatchWaker
+from ai_res.orchestration.client import AssignedOperationCanceller, AssignedOperationStarter, AssignedPlanCoordinationNotifier, AssignedPlanDispatchWaker
 from ai_res.orchestration.contracts import (
     CANCEL_DESTINATION,
     EXECUTION_ASSIGNMENT_REF,
     MANAGER_INTAKE_WORKFLOW,
+    PLAN_COORDINATION_NOTICE_SIGNAL,
     PLAN_DISPATCH_WAKE_SIGNAL,
     PLAN_EXECUTION_WORKFLOW,
     PLAN_WORKFLOW_CONTRACT_VERSION,
@@ -116,7 +119,15 @@ from ai_res.orchestration.contracts import (
     PlanDispatchWake,
     workflow_id_for,
 )
-from ai_res.orchestration.manager_workflows import BoundWorkflowCall, ManagerIntakeWorkflow, PlanExecutionWorkflow
+from ai_res.orchestration.manager_workflows import (
+    ACTIVE_READINESS_LOOKUP_PREFIX,
+    PLAN_ASSESS_READINESS,
+    PLAN_RESOLVE_COORDINATION,
+    PLAN_REVIEW_COORDINATION,
+    BoundWorkflowCall,
+    ManagerIntakeWorkflow,
+    PlanExecutionWorkflow,
+)
 from ai_res.orchestration.platform_port import PlatformPermanentError, PlatformTransientError
 from ai_res.orchestration.worker_execution import WorkerDispatch, WorkerExecutionReceipt
 from ai_res.orchestration.workflows import ACTIVITY_TIMEOUT
@@ -126,7 +137,8 @@ from ai_res.platform.ports import Effect, PolicyDecision, PolicyRequest
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.platform.telemetry import build_tracer_provider
 from ai_res.runtime.assigned_manager import compose_assigned_manager
-from ai_res.runtime.manager_activities import assigned_manager_worker
+from ai_res.runtime.manager_activities import ManagerCoordinationConfig, assigned_manager_worker
+from ai_res.runtime.manager_coordination_reasoning import ManagerCoordinationModelRoute, ManagerCoordinationReasoning
 from ai_res.runtime.manager_reasoning import ManagerReasoning, ManagerReasoningInput
 from ai_res.runtime.platform_control_client import ManagerHttpPlatform, PlatformControlClient
 from ai_res.runtime.worker_checkpoint_client import HttpWorkerCheckpointPort
@@ -160,7 +172,7 @@ def candidate_history(storage: Pg, run_id: UUID) -> list[HistoryEvent]:
 async def exercise_worker_transport(
     w: World, epic: UUID, manager: Client, worker: Client, delivery_backend: AssignedDeliveryBackend,
     *, control: PlatformControlClient, directory: Path, platform_host: str, ca: Path, cert: Path, server_key: Path,
-    recovery_probes: dict | None = None, wake_dispatcher: Client | None = None,
+    wake_dispatcher: Client, recovery_probes: dict | None = None,
 ) -> None:
     """Run the production Plan workflow against a ready or subsequently revoked assignment."""
     factory, org = w.services.factory, w.iam.org_a
@@ -191,6 +203,7 @@ async def exercise_worker_transport(
         parent = await OperationAssignments(uow.session).register(
             operation.id, namespace=manager.namespace, assignment_id=parent_id, actions=frozenset({
                 PlatformAction.ACKNOWLEDGE_START, PlatformAction.CONFIRM_CANCELLATION, PlatformAction.READ_WORKER_DISPATCH,
+                PlatformAction.READ_COORDINATION_EVENT, PlatformAction.READ_COORDINATION_REQUEST, PlatformAction.RECORD_COORDINATION_DECISION,
             }),
             contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
         )
@@ -274,7 +287,21 @@ async def exercise_worker_transport(
             # The fixture has already prepared the approved work.
             return await self.acknowledge_manager_start(reference)
 
-    manager_poller = assigned_manager_worker(manager, PreparedPlanPlatform(control, None), None, build_id="ai-res-manager-probe-1")
+    model = profile()
+    rig = Rig(model)
+    rationale = "The native fixture does not need a second Worker."
+    rig.gw.transport.script.append(TransportResult(
+        output=json.dumps({"outcome": "REJECT", "rationale": rationale}), finish_reason=FinishReason.STOP, usage=Usage(3, 7),
+    ))
+
+    async def coordination_route(call, proposal):
+        assert call.reference.assignment_id == str(parent_id) and proposal.source_worker_run_id == run.id
+        return ManagerCoordinationModelRoute(model.id, "run-1", "INTERNAL", LLMLimits(100, 5), 512)
+
+    manager_poller = assigned_manager_worker(
+        manager, PreparedPlanPlatform(control, None), None, build_id="ai-res-manager-probe-1",
+        coordination=ManagerCoordinationConfig(ManagerCoordinationReasoning(rig.gw), coordination_route, 4096),
+    )
     if recovery_probes is not None:
         checks = 0
         denied = asyncio.Event()
@@ -292,7 +319,6 @@ async def exercise_worker_transport(
         try:
             async with manager_poller, asyncio.timeout(45):
                 await denied.wait()
-                assert wake_dispatcher is not None
                 waker = AssignedPlanDispatchWaker(wake_dispatcher, deadline=timedelta(seconds=2))
                 assert await _deliver_page(factory, waker, org, w.p1, None, 2) is None
                 assert w.rows("""
@@ -413,7 +439,43 @@ async def exercise_worker_transport(
                     assert w.count("agents.worker_results", "worker_run_id=%s", run.id) == 0
                 assert w.count("agents.worker_notices", "worker_run_id=%s", run.id) == 2
                 assert w.count("agents.worker_coordination_requests", "source_worker_run_id=%s", run.id) == 1
-                assert w.count("audit.outbox_events", "envelope #>> '{data,sourceWorkerRunId}'=%s", str(run.id)) == 1
+                assert w.count("audit.outbox_events", """
+                    event_type='worker.coordination.requested' AND envelope #>> '{data,sourceWorkerRunId}'=%s
+                """, str(run.id)) == 1
+                if first:
+                    event_id, = w.rows(
+                        "SELECT requested_event_id FROM agents.worker_coordination_requests WHERE source_worker_run_id=%s", run.id,
+                    )[0]
+                    notifier = AssignedPlanCoordinationNotifier(wake_dispatcher, deadline=timedelta(seconds=2))
+                    with pytest.raises(RPCError) as unknown_event:
+                        await notifier.signal(operation.id, workflow_run, uuid4())
+                    assert unknown_event.value.status is RPCStatusCode.PERMISSION_DENIED
+                    assert await publish_plan_coordination_notice(
+                        factory, notifier, organization_id=org, project_id=w.p1, event_id=event_id, delivery=True,
+                    )
+                    async with asyncio.timeout(8):
+                        while not w.rows(
+                            "SELECT 1 FROM agents.worker_coordination_manager_decisions WHERE source_worker_run_id=%s", run.id,
+                        ):
+                            await asyncio.sleep(0.05)
+                    assert w.rows("""
+                        SELECT outcome,rationale FROM agents.worker_coordination_manager_decisions WHERE source_worker_run_id=%s
+                    """, run.id) == [("REJECT", rationale)]
+                    expected = {f"{ACTIVE_READINESS_LOOKUP_PREFIX}{event_id}/{attempt}" for attempt in (1, 2)}
+                    async with asyncio.timeout(8):
+                        while True:
+                            history = candidate_history(w.iam.pg, workflow_run)
+                            lookups = {
+                                event.event_id for event in history if event.HasField("activity_task_scheduled_event_attributes")
+                                and event.activity_task_scheduled_event_attributes.activity_id in expected
+                            }
+                            completed = {
+                                event.activity_task_completed_event_attributes.scheduled_event_id for event in history
+                                if event.HasField("activity_task_completed_event_attributes")
+                            }
+                            if len(lookups & completed) == len(expected):
+                                break
+                            await asyncio.sleep(0.05)
                 return await platform.record_result(dispatch, result_payload, idempotency_key=key)
 
         async def checkpoint_roundtrip(self, digest: bytes, result_id: UUID, *, first: bool) -> None:
@@ -564,7 +626,14 @@ async def exercise_worker_transport(
             assert [
                 event.workflow_execution_signaled_event_attributes.signal_name for event in history
                 if event.HasField("workflow_execution_signaled_event_attributes")
-            ] == [PLAN_DISPATCH_WAKE_SIGNAL]
+            ] == [PLAN_DISPATCH_WAKE_SIGNAL, PLAN_COORDINATION_NOTICE_SIGNAL]
+            scheduled = [
+                event.activity_task_scheduled_event_attributes.activity_type.name for event in history
+                if event.HasField("activity_task_scheduled_event_attributes")
+            ]
+            assert scheduled.count(PLAN_RESOLVE_COORDINATION) == scheduled.count(PLAN_REVIEW_COORDINATION) == len(rig.calls) == 1
+            assert PLAN_ASSESS_READINESS not in scheduled
+            assert rationale.encode() not in History(events=history).SerializeToString()
             await Replayer(workflows=[PlanExecutionWorkflow]).replay_workflow(WorkflowHistory(workflow_id_for(operation.id), history))
         finally:
             checkpoint_server.should_exit = True
@@ -623,7 +692,12 @@ def migrated(request):
     return ComposePg() if COMPOSE_CANDIDATE else request.getfixturevalue("migrated")
 
 
-def candidate_listener(tmp_path, ca, cert, server_key, manager_key, native_key):
+from .deferred_manager_readiness import DeferredReadiness, DeferredReadinessInput, DeferredWorkerReview  # noqa: E402
+
+
+def candidate_listener(
+    tmp_path, ca, cert, server_key, manager_key, native_key, *, coordination=None, readiness=None, readiness_input=None, worker_review=None,
+):
     registry = tmp_path / "candidate.keys"
     registry.write_text("".join(
         f"{service} {base64.b64encode(key.public_key().public_bytes_raw()).decode()}\n"
@@ -638,7 +712,8 @@ def candidate_listener(tmp_path, ca, cert, server_key, manager_key, native_key):
         "AI_RES_PLATFORM_REQUEST_MAX_BYTES": "4096", "AI_RES_PLATFORM_CREDENTIAL_MAX_BYTES": "2048",
         "AI_RES_PLATFORM_LISTENER_MAX_CONNECTIONS": "32", "AI_RES_PLATFORM_API_TIMEOUT_SECONDS": "2",
         "AI_RES_PLATFORM_LISTENER_BIND_HOST": socket.gethostbyname("platform-api") if COMPOSE_NETWORK else "127.0.0.1",
-    }))
+    }), coordination=coordination, readiness=readiness, readiness_input=readiness_input, worker_review=worker_review,
+        require_native_auth=coordination is not None)
     return listener
 
 
@@ -817,6 +892,9 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
     replay_exhausted_start = networked and os.environ.get("G02_PROBE_REPLAY_EXHAUSTED_START") == "1"
     manager_timeout = networked and os.environ.get("G02_PROBE_MANAGER_TIMEOUT") == "1"
     paginate_history = networked and os.environ.get("G02_PROBE_PAGINATE_HISTORY") == "1"
+    handoff = networked and os.environ.get("G02_PROBE_HANDOFF") == "1"
+    consultation = networked and os.environ.get("G02_PROBE_CONSULTATION") == "1"
+    worker_model = networked and os.environ.get("G03_PROBE_WORKER_MODEL") == "1"
     frontend_host = "temporal-workflow" if networked else "127.0.0.1"
 
     w = World(iam_world, tmp_path, manager_dispatch_namespace="auth-poc")
@@ -873,10 +951,28 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
     platform_host = "platform-api" if networked else "127.0.0.1"
     ca, cert, server_key = certificates(tmp_path / "private-platform", hostname=platform_host)
     manager_key, native_key = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    consultation_key = Ed25519PrivateKey.generate() if handoff or consultation or worker_model else None
+    if consultation_key is not None:
+        (native_dir / "consultation-observer.pub").write_bytes(consultation_key.public_key().public_bytes_raw())
+    terminal_key = Ed25519PrivateKey.generate() if consultation or worker_model else None
+    if terminal_key is not None:
+        (native_dir / "worker-terminal-observer.pub").write_bytes(terminal_key.public_key().public_bytes_raw())
     ttl = timedelta(seconds=20)
     limits = PlatformCredentialLimits(timedelta(seconds=30), timedelta(seconds=1), 4096, 2048)
     if candidate:
-        config = candidate_listener(tmp_path, storage.sslrootcert, cert, server_key, manager_key, native_key)
+        class FixtureCoordinationPolicy:
+            async def authorize(self, binding):
+                return CoordinationPolicyGrant(binding, frozenset(binding.request.input_refs), utc_now() + ttl, True)
+
+            async def revalidate(self, session, grant):
+                return True
+
+        coordination = ManagerCoordinationControl(w.services.factory, FixtureCoordinationPolicy(), timeout_seconds=2) if networked else None
+        deferred_readiness = (DeferredReadiness(), DeferredReadinessInput(), DeferredWorkerReview()) if networked and handoff else (None, None, None)
+        config = candidate_listener(
+            tmp_path, storage.sslrootcert, cert, server_key, manager_key, native_key, coordination=coordination,
+            readiness=deferred_readiness[0], readiness_input=deferred_readiness[1], worker_review=deferred_readiness[2],
+        )
         app = config.app
     else:
         verifier = PlatformCredentialVerifier([manager_key.public_key()], limits, auth_control_keys=[native_key.public_key()])
@@ -971,6 +1067,40 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                         await asyncio.to_thread(probe_internode_tls, client_dir, internode_port, untrusted_identity)
             publisher = await client(client_dir, native_port, "dispatcher", host=frontend_host, rpc_identity="ai-res-outbox-dispatcher")
             runtime = await client(client_dir, native_port, "manager", host=frontend_host, lazy=False, rpc_identity="ai-res-manager-runtime")
+            if handoff or consultation or worker_model:
+                from .native_handoff_scenario import exercise_native_handoff
+
+                worker = await client(client_dir, native_port, "worker", host=frontend_host, lazy=False, rpc_identity="ai-res-worker-runtime")
+                cancellation = await client(client_dir, native_port, "backend-cancellation", host=frontend_host)
+                delivery = AssignedDeliveryBackend(
+                    w.services.factory, start_client=publisher, cancel_client=cancellation, cancel_deadline=timedelta(seconds=2),
+                )
+                assert consultation_key is not None
+                consultation_client = await client(client_dir, native_port, "reconciliation-observer", host=frontend_host)
+                if worker_model:
+                    from .native_worker_model_scenario import exercise_native_worker_model
+
+                    await exercise_native_worker_model(
+                        w, runtime, delivery, control, candidate_history, consultation_client, consultation_key,
+                        client_dir, native_port, ca, cert, server_key,
+                    )
+                    return
+                if consultation:
+                    from .native_consultation_scenario import exercise_native_consultation
+
+                    assert terminal_key is not None
+                    await exercise_native_consultation(
+                        w, runtime, worker, delivery, control, candidate_history, consultation_client, consultation_key,
+                        terminal_key, platform_host, ca, cert, server_key, monkeypatch,
+                    )
+                    return
+                await exercise_native_handoff(
+                    w, runtime, worker, delivery, control, candidate_history,
+                    CONTRACTS / "asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.6.yaml", platform_host, ca, cert, server_key, monkeypatch,
+                    deferred_readiness=deferred_readiness, consultation_client=consultation_client, consultation_key=consultation_key, native_dir=native_dir,
+                    terminal_timeout=os.environ.get("G03_PROBE_HANDOFF_TIMEOUT") == "1",
+                )
+                return
             observer = await client(client_dir, native_port, "operator", host=frontend_host)
             reconciler = await client(client_dir, native_port, "reconciliation-observer", host=frontend_host)
             start_fields = []
@@ -1436,51 +1566,66 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                 async with assigned_manager_worker(runtime, ManagerHttpPlatform(control, model_context), ManagerReasoning(gateway),
                                                    build_id="ai-res-manager-probe-1"):
                     async with asyncio.timeout(15):
-                        while w.rows("SELECT status FROM operations.operations WHERE id=%s", cancel_plan) != [("WAITING_FOR_DEPENDENCY",)]:
-                            await asyncio.sleep(0.05)
-                    mapped_items = w.rows("SELECT item_id,task_id FROM work.plan_item_tasks WHERE operation_id=%s", cancel_plan)
-                    assert len(mapped_items) == 1
-                    async with await w.client("analyst") as analyst:
-                        cancelled_plan = await send(analyst, "post", f"/operations/{cancel_plan}/cancel", {}, key())
-                        assert cancelled_plan.status_code == 202, cancelled_plan.json()
-                        assert cancelled_plan.json()["status"] == "CANCEL_REQUESTED"
-                    assert await legacy.run_once() == 0
-                    outage = Dispatcher(dispatcher_factory, backend_delivery, contract, DispatcherConfig(
-                        owner="protected-cancel-outage", destinations=(CANCEL_DESTINATION,), assigned_namespace=backend_delivery.namespace,
-                        max_attempts=1,
-                    ))
-
-                    async def cancel_unavailable(*_args):
-                        raise TimeoutError
-
-                    with monkeypatch.context() as patch:
-                        patch.setattr(AssignedOperationCanceller, "signal", cancel_unavailable)
-                        assert await outage.run_once() == 0
-                    (cancel_event, status, attempts, generation, namespace), = w.rows("""
-                        SELECT event_id,status,attempt_count,replay_count,dispatch_namespace
-                        FROM audit.outbox_events WHERE aggregate_id=%s AND destination=%s
-                    """, cancel_plan, CANCEL_DESTINATION)
-                    assert (status, attempts, generation, namespace) == ("QUARANTINED", 1, 0, reconciler.namespace)
-                    cancel_bound = BoundExecutionObservationRequest(
-                        UUID(cancel_plan_input.assignment_id), cancel_plan, PLAN_EXECUTION_WORKFLOW, cancel_plan_run, reconciler.namespace,
-                        cancel_plan_input.contract_version,
-                    )
-                    assert (await reconciliation.observe(cancel_bound)).state is ExecutionState.RUNNING
-                    cli_settings = {
-                        "AI_RES_ENVIRONMENT": "test", "AI_RES_DB_HOST": iam_world.pg.host, "AI_RES_DB_SSLMODE": "verify-full",
-                        "AI_RES_DB_USER": "ai_res_outbox_dispatcher", "AI_RES_DB_SSLROOTCERT_FILE": str(iam_world.pg.sslrootcert),
-                        "AI_RES_DB_PASSWORD_FILE": str(COMPOSE_SECRETS / "outbox_db_password"),
-                    }
-                    replay_command = ["replay", "--event-id", str(cancel_event)]
-                    assert await asyncio.to_thread(outbox_cli, replay_command, cli_settings) == 2
-                    assert await asyncio.to_thread(outbox_cli, [*replay_command, "--confirm"], cli_settings) == 0
-                    assert await asyncio.to_thread(outbox_cli, [*replay_command, "--confirm"], cli_settings) == 2
-                    assert await legacy.run_once() == 0
-                    assert await protected.run_once() == 1
-                    async with asyncio.timeout(15):
-                        while not any(event.HasField("workflow_execution_completed_event_attributes")
+                        while not any(event.HasField("timer_started_event_attributes")
                                       for event in candidate_history(storage, cancel_plan_run)):
                             await asyncio.sleep(0.05)
+                    assert w.rows("SELECT status FROM operations.operations WHERE id=%s", cancel_plan) == [("WAITING_FOR_DEPENDENCY",)]
+                mapped_items = w.rows("SELECT item_id,task_id FROM work.plan_item_tasks WHERE operation_id=%s", cancel_plan)
+                assert len(mapped_items) == 1
+                async with await w.client("analyst") as analyst:
+                    cancelled_plan = await send(analyst, "post", f"/operations/{cancel_plan}/cancel", {}, key())
+                    assert cancelled_plan.status_code == 202, cancelled_plan.json()
+                    assert cancelled_plan.json()["status"] == "CANCEL_REQUESTED"
+                assert await legacy.run_once() == 0
+                outage = Dispatcher(dispatcher_factory, backend_delivery, contract, DispatcherConfig(
+                    owner="protected-cancel-outage", destinations=(CANCEL_DESTINATION,), assigned_namespace=backend_delivery.namespace,
+                    max_attempts=1,
+                ))
+
+                async def cancel_unavailable(*_args):
+                    raise TimeoutError
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(AssignedOperationCanceller, "signal", cancel_unavailable)
+                    assert await outage.run_once() == 0
+                (cancel_event, status, attempts, generation, namespace), = w.rows("""
+                    SELECT event_id,status,attempt_count,replay_count,dispatch_namespace
+                    FROM audit.outbox_events WHERE aggregate_id=%s AND destination=%s
+                """, cancel_plan, CANCEL_DESTINATION)
+                assert (status, attempts, generation, namespace) == ("QUARANTINED", 1, 0, reconciler.namespace)
+                cancel_bound = BoundExecutionObservationRequest(
+                    UUID(cancel_plan_input.assignment_id), cancel_plan, PLAN_EXECUTION_WORKFLOW, cancel_plan_run, reconciler.namespace,
+                    cancel_plan_input.contract_version,
+                )
+                assert (await reconciliation.observe(cancel_bound)).state is ExecutionState.RUNNING
+                cli_settings = {
+                    "AI_RES_ENVIRONMENT": "test", "AI_RES_DB_HOST": iam_world.pg.host, "AI_RES_DB_SSLMODE": "verify-full",
+                    "AI_RES_DB_USER": "ai_res_outbox_dispatcher", "AI_RES_DB_SSLROOTCERT_FILE": str(iam_world.pg.sslrootcert),
+                    "AI_RES_DB_PASSWORD_FILE": str(COMPOSE_SECRETS / "outbox_db_password"),
+                }
+                replay_command = ["replay", "--event-id", str(cancel_event)]
+                assert await asyncio.to_thread(outbox_cli, replay_command, cli_settings) == 2
+                assert await asyncio.to_thread(outbox_cli, [*replay_command, "--confirm"], cli_settings) == 0
+                assert await asyncio.to_thread(outbox_cli, [*replay_command, "--confirm"], cli_settings) == 2
+                assert await legacy.run_once() == 0
+                assert await protected.run_once() == 1
+                async with assigned_manager_worker(runtime, ManagerHttpPlatform(control, model_context), ManagerReasoning(gateway),
+                                                   build_id="ai-res-manager-probe-1"):
+                    try:
+                        # The Plan may already be sleeping for its 30-second status recheck.
+                        async with asyncio.timeout(45):
+                            while not any(event.HasField("workflow_execution_completed_event_attributes")
+                                          for event in candidate_history(storage, cancel_plan_run)):
+                                await asyncio.sleep(0.05)
+                    except TimeoutError:
+                        history = [
+                            (event.event_id, event.event_type, event.activity_task_scheduled_event_attributes.activity_type.name)
+                            for event in candidate_history(storage, cancel_plan_run)
+                        ]
+                        authority = w.rows("""
+                            SELECT reason,action FROM platform.platform_auth_events ORDER BY occurred_at DESC LIMIT 20
+                        """)
+                        pytest.fail(f"Native Plan cancellation timed out. History={history!r}, authority outcomes={authority!r}")
                 assert w.rows("SELECT status FROM operations.operations WHERE id=%s", cancel_plan) == [("CANCELLED",)]
                 assert w.rows("SELECT item_id,task_id FROM work.plan_item_tasks WHERE operation_id=%s", cancel_plan) == mapped_items
                 assert w.rows("SELECT status,attempt_count,replay_count FROM audit.outbox_events WHERE aggregate_id=%s AND destination=%s",
@@ -1593,7 +1738,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
             if networked and not any((lose_start_response, replay_exhausted_start, manager_timeout, paginate_history)):
                 worker = await client(client_dir, native_port, "worker", host=frontend_host, lazy=False, rpc_identity="ai-res-worker-runtime")
                 await exercise_worker_transport(w, epic, runtime, worker, backend_delivery, control=control, directory=tmp_path,
-                                                platform_host=platform_host, ca=ca, cert=cert, server_key=server_key)
+                                                platform_host=platform_host, ca=ca, cert=cert, server_key=server_key, wake_dispatcher=publisher)
                 await exercise_worker_transport(w, epic, runtime, worker, backend_delivery, control=control, directory=tmp_path,
                                                 platform_host=platform_host, ca=ca, cert=cert, server_key=server_key,
                                                 recovery_probes=recovery_probes, wake_dispatcher=publisher)

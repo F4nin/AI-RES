@@ -15,8 +15,20 @@ env:
   UV_VERSION: "0.11.31"
 jobs:
   backend:
+    if: ${{ always() }}
+    needs: [backend-core, backend-bifrost, backend-native]
     runs-on: ubuntu-24.04
-    # Includes cold native candidate builds as well as PostgreSQL integration.
+    timeout-minutes: 5
+    steps:
+      - name: Require each backend job to pass
+        env:
+          CORE: ${{ needs.backend-core.result }}
+          BIFROST: ${{ needs.backend-bifrost.result }}
+          NATIVE: ${{ needs.backend-native.result }}
+        run: test "$CORE" = success && test "$BIFROST" = success && test "$NATIVE" = success
+
+  backend-core:
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -26,12 +38,35 @@ jobs:
       - run: make backend-install
       - run: make backend-check   # ruff, mypy --strict, import-linter
       # PostgreSQL 16 integration tests (Testcontainers, same image digest as Compose): migrations, roles/grants audit, RLS, tenant context, drift
-      - run: make backend-test
+      - run: make backend-test-core
         env:
           # Identify the running test/build if a runner stalls; retain every test.
           PYTEST_ADDOPTS: "-vv --durations=15 -o faulthandler_timeout=180"
       - name: dependency audit (locked runtime set)
         run: make backend-audit
+
+  backend-bifrost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with: { version: "${{ env.UV_VERSION }}" }
+      - run: make backend-install
+      - run: make backend-test-bifrost
+        env:
+          PYTEST_ADDOPTS: "-vv --durations=15 -o faulthandler_timeout=180"
+
+  backend-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with: { version: "${{ env.UV_VERSION }}" }
+      - run: make backend-install
       - name: Build isolated G02 Temporal and test runner
         shell: bash
         run: |
@@ -63,6 +98,14 @@ jobs:
           backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_candidate --network --native-runtime
           backend/.venv/bin/python -B -m infra.temporal_auth_poc.protected_candidate
           backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_cutover
+      - name: G03 native CONSULTATION
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --consultation
+      - name: G03 protected Worker model call
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --worker-model
+      - name: G03 native HANDOFF and independent QA
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --handoff
+      - name: G03 native HANDOFF with terminal source timeout
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --handoff-timeout
       - name: SBOM and blocking scan for the native Temporal image
         run: infra/scripts/supply_chain.sh --g02-native-only
 
@@ -85,7 +128,7 @@ jobs:
             touch "infra/secrets/runtime/$n"
           done
       - run: make infra-check
-      - run: cd infra && uv run --locked pytest -q --ignore=tests/runtime
+      - run: make infra-test-static
       - name: repository secret scan
         run: cd infra && uv run --locked python scripts/scan_secrets.py
       - name: pinned image digests still match the registry

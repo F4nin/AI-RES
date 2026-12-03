@@ -1,6 +1,19 @@
 # Local development overrides. Never loosens hardening, networks or published ports (checked by scripts/check_compose.py).
+networks:
+  app:
+    ipam:
+      # Use a free private /24 when another local checkout owns the default subnet.
+      config: !override
+        - subnet: "${LOCAL_APP_SUBNET_PREFIX:-172.28.20}.0/24"
+          ip_range: "${LOCAL_APP_SUBNET_PREFIX:-172.28.20}.128/25"
+
 services:
+  reverse-proxy:
+    networks:
+      app:
+        ipv4_address: "${LOCAL_APP_SUBNET_PREFIX:-172.28.20}.2"
   api:
     environment:
       AI_RES_ENVIRONMENT: local
       AI_RES_LOG_LEVEL: DEBUG
+      AI_RES_TRUSTED_PROXY_CIDRS: "${LOCAL_APP_SUBNET_PREFIX:-172.28.20}.2/32"

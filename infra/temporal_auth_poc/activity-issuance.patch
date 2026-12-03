@@ -1,0 +1,86 @@
+--- a/service/matching/matching_engine.go
++++ b/service/matching/matching_engine.go
+@@ -30,6 +30,7 @@
+ 	tokenspb "go.temporal.io/server/api/token/v1"
+ 	"go.temporal.io/server/common"
+ 	"go.temporal.io/server/common/backoff"
++	"go.temporal.io/server/common/activityissuance"
+ 	"go.temporal.io/server/common/clock"
+ 	hlc "go.temporal.io/server/common/clock/hybrid_logical_clock"
+ 	"go.temporal.io/server/common/cluster"
+@@ -907,7 +908,7 @@
+ 			requestClone = common.CloneProto(request)
+ 			requestClone.WorkerVersionCapabilities.BuildId = ""
+ 		}
+-		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task)
++		resp, start, err := e.recordActivityTaskStarted(ctx, requestClone, task)
+ 		if err != nil {
+ 			switch err := err.(type) {
+ 			case *serviceerror.Internal, *serviceerror.DataLoss:
+@@ -997,7 +998,14 @@
+ 			continue pollLoop
+ 		}
+ 		task.finish(nil, true)
+-		return e.createPollActivityTaskQueueResponse(task, resp, opMetrics), nil
++		pollResponse := e.createPollActivityTaskQueueResponse(task, resp, opMetrics)
++		if request.GetIdentity() == "ai-res-worker-runtime" &&
++			pollResponse.GetActivityType().GetName() == "execute_worker_run" &&
++			pollResponse.GetWorkflowType().GetName() == "PlanExecutionWorkflow" {
++			wire := pollResponse.ProtoReflect()
++			wire.SetUnknown(activityissuance.Encode(wire.GetUnknown(), start))
++		}
++		return pollResponse, nil
+ 	}
+ }
+ 
+@@ -2869,7 +2877,7 @@
+ 	ctx context.Context,
+ 	pollReq *workflowservice.PollActivityTaskQueueRequest,
+ 	task *internalTask,
+-) (*historyservice.RecordActivityTaskStartedResponse, error) {
++) (*historyservice.RecordActivityTaskStartedResponse, activityissuance.Start, error) {
+ 
+ 	metrics.OperationCounter.With(e.metricsHandler).Record(
+ 		1,
+@@ -2885,7 +2893,7 @@
+ 			CallerType: headers.CallerTypeAPI,
+ 		})
+ 		if err != nil {
+-			return nil, err
++			return nil, activityissuance.Start{}, err
+ 		}
+ 	}
+ 
+@@ -2906,7 +2914,11 @@
+ 		VersionDirective:    task.event.Data.VersionDirective,
+ 	}
+ 
+-	return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
++	response, err := e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
++	if err != nil {
++		return nil, activityissuance.Start{}, err
++	}
++	return response, activityissuance.Start{RequestID: recordStartedRequest.RequestId, Stamp: recordStartedRequest.Stamp}, nil
+ }
+ 
+ // newRecordTaskStartedContext creates a context for recording
+--- a/service/frontend/workflow_handler.go
++++ b/service/frontend/workflow_handler.go
+@@ -35,6 +35,7 @@
+ 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+ 	"go.temporal.io/server/client/frontend"
+ 	"go.temporal.io/server/common"
++	"go.temporal.io/server/common/activityissuance"
+ 	"go.temporal.io/server/common/archiver"
+ 	"go.temporal.io/server/common/archiver/provider"
+ 	"go.temporal.io/server/common/backoff"
+@@ -1151,6 +1152,9 @@
+ 		PollerId:    pollerID,
+ 		PollRequest: request,
+ 	})
++	if err == nil && matchingResponse != nil {
++		activityissuance.Record(ctx, matchingResponse.GetTaskToken(), matchingResponse.ProtoReflect().GetUnknown())
++	}
+ 	if err != nil {
+ 		contextWasCanceled := wh.cancelOutstandingPoll(childCtx, namespaceID, enumspb.TASK_QUEUE_TYPE_ACTIVITY, request.TaskQueue, pollerID)
+ 		if contextWasCanceled {

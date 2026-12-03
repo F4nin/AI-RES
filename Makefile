@@ -15,7 +15,7 @@ contracts-baseline:
 	rm -rf baseline.new && mkdir -p baseline.new && cp -R openapi asyncapi json-schema baseline.new/ && \
 	rm -rf baseline && mv baseline.new baseline
 
-.PHONY: backend-install backend-check backend-test backend-test-unit db-snapshot
+.PHONY: backend-install backend-check backend-test backend-test-core backend-test-bifrost backend-test-unit db-snapshot
 
 backend-install:
 	cd backend && uv sync --locked
@@ -27,6 +27,16 @@ backend-check:
 backend-test:
 	cd backend && uv run --locked pytest -q
 
+# Complementary CI jobs. Keep the unfiltered local pre-pr target above.
+BIFROST_TESTS := $(patsubst backend/%,%,$(wildcard backend/tests/integration/test_*bifrost*.py))
+
+backend-test-core:
+	cd backend && uv run --locked pytest -q $(addprefix --ignore=,$(BIFROST_TESTS))
+
+backend-test-bifrost:
+	@test -n "$(BIFROST_TESTS)" || { echo "No Bifrost integration test files found" >&2; exit 1; }
+	cd backend && uv run --locked pytest -q $(BIFROST_TESTS)
+
 # Fast subset without Docker (graph, config, tenant-context argument safety, import rules, event envelope vs AsyncAPI).
 backend-test-unit:
 	cd backend && uv run --locked pytest -q tests/unit tests/architecture tests/contract
@@ -35,7 +45,7 @@ backend-test-unit:
 db-snapshot:
 	cd backend && UPDATE_SCHEMA_SNAPSHOT=1 uv run --locked pytest -q tests/integration/postgres/test_schema_drift.py::test_migrated_schema_matches_committed_snapshot -rs
 
-.PHONY: infra-scan-secrets infra-install infra-check infra-test infra-verify-digests
+.PHONY: infra-scan-secrets infra-install infra-check infra-test infra-test-static infra-verify-digests
 
 infra-install:
 	cd infra && uv sync --locked
@@ -50,6 +60,10 @@ infra-check:
 
 infra-test:
 	cd infra && uv run --locked pytest -q
+
+# The lifecycle gate runs the live-stack tests separately with AI_RES_REQUIRE_STACK=1.
+infra-test-static:
+	cd infra && uv run --locked pytest -q --ignore=tests/runtime
 
 # Network-dependent: every pinned digest must still match the registry.
 infra-verify-digests:
@@ -110,7 +124,7 @@ pre-push-fast: backend-check backend-test-unit
 infra-scan-secrets:
 	cd infra && uv run --locked python scripts/scan_secrets.py
 
-pre-pr: contracts-check contracts-test renovate-check backend-check backend-test infra-check infra-scan-secrets up infra-test infra-test-runtime llm-poc-up llm-poc-check
+pre-pr: contracts-check contracts-test renovate-check backend-check backend-test infra-check infra-scan-secrets up infra-test-static infra-test-runtime llm-poc-up llm-poc-check
 	@echo "pre-pr: all CI-equivalent checks passed. Linux CI on GitHub Actions is still the final evidence."
 
 .PHONY: renovate-check

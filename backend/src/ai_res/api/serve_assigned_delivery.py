@@ -17,6 +17,7 @@ from temporalio.service import TLSConfig
 from ai_res.api.assigned_delivery import create_assigned_delivery_app
 from ai_res.application.assigned_delivery_control import AssignedDeliveryControl
 from ai_res.application.assigned_dispatch import AssignedDeliveryBackend
+from ai_res.application.plan_coordination_notice import run_plan_coordination_notice_delivery
 from ai_res.application.plan_dispatch_wake import run_plan_dispatch_wake_delivery
 from ai_res.application.reconcile_scheduler import load_bound_start_schedule
 from ai_res.application.worker_review_consumer import run_worker_review_consumer
@@ -25,7 +26,7 @@ from ai_res.db.session import create_session_factory
 from ai_res.modules.events.contract import EventContract
 from ai_res.modules.iam.platform_credentials import PlatformCredentialLimits, PlatformCredentialVerifier
 from ai_res.modules.iam.service_tokens import load_public_keys
-from ai_res.orchestration.client import AssignedPlanDispatchWaker, temporal_runtime
+from ai_res.orchestration.client import AssignedPlanCoordinationNotifier, AssignedPlanDispatchWaker, temporal_runtime
 from ai_res.platform.config import ConfigError, Settings, load_settings
 from ai_res.platform.export import install_telemetry
 from ai_res.platform.ports import ServiceName
@@ -102,6 +103,11 @@ def create_listener(settings: Settings) -> uvicorn.Config:
                 if schedule is not None and schedule.plan_dispatch_wake:
                     waker = AssignedPlanDispatchWaker(start, deadline=timedelta(seconds=schedule.rpc_timeout_seconds))
                     workers.append(tasks.create_task(run_plan_dispatch_wake_delivery(factory, waker, schedule), name="plan-dispatch-wake-delivery"))
+                if schedule is not None and schedule.plan_coordination_notice:
+                    notifier = AssignedPlanCoordinationNotifier(start, deadline=timedelta(seconds=schedule.rpc_timeout_seconds))
+                    workers.append(tasks.create_task(
+                        run_plan_coordination_notice_delivery(factory, notifier, schedule), name="plan-coordination-notice-delivery",
+                    ))
                 if schedule is not None and schedule.worker_review_findings:
                     workers.append(tasks.create_task(
                         run_worker_review_consumer(factory, schedule, namespace=settings.temporal_namespace),

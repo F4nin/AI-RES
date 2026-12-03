@@ -84,7 +84,7 @@ def test_offline_sql_is_reviewable_and_secret_free():
     assert "coordination_request_id IS NULL AND notice_type IN" in sql and "coordination_request_id IS NOT NULL AND notice_type IN" in sql
     assignment_actions = "DROP CONSTRAINT ck_operation_assignment_actions,"
     assignment_replacements = sql.split(assignment_actions)
-    assert len(assignment_replacements) == 7  # 0122/0123 add exact Plan-v2 review/receipt actions.
+    assert len(assignment_replacements) == 9  # 0127 adds exact Plan v2 readiness/coordination input actions.
     assert all(fragment.count("ADD CONSTRAINT ck_operation_assignment_actions CHECK") == 1 for fragment in assignment_replacements[1:])
     guarded_sql = guarded_sql.replace(assignment_actions, "")
     nonce_issuers = "DROP CONSTRAINT ck_platform_nonce_issuer,"
@@ -93,22 +93,39 @@ def test_offline_sql_is_reviewable_and_secret_free():
     assert all(fragment.count("ADD CONSTRAINT ck_platform_nonce_issuer CHECK") == 1 for fragment in nonce_replacements[1:])
     native_audit = "DROP CONSTRAINT ck_platform_auth_reason,"
     native_audit_add = "ADD CONSTRAINT ck_platform_auth_reason CHECK"
-    assert sql.count("CONSTRAINT ck_platform_auth_reason CHECK") == 9
+    assert sql.count("CONSTRAINT ck_platform_auth_reason CHECK") == 10
     replacements = sql.split(native_audit)
-    assert len(replacements) == 9
+    assert len(replacements) == 10
     assert all(fragment.count(native_audit_add) == 1 for fragment in replacements[1:])
+    handoff_stop_audit = replacements[-1]
+    assert "'AUTHORIZE_HANDOFF_SOURCE_STOP'" in handoff_stop_audit
     guarded_sql = guarded_sql.replace(native_audit, "").replace(nonce_issuers, "")
     dispatch_constraint_replacements = (
         ("DROP CONSTRAINT ck_mcall_status, DROP CONSTRAINT ck_mcall_final,", ("ck_mcall_status", "ck_mcall_final")),
         ("DROP CONSTRAINT ck_maa_type, DROP CONSTRAINT ck_maa_reason, DROP CONSTRAINT ck_maa_event_reason,",
          ("ck_maa_type", "ck_maa_reason", "ck_maa_event_reason")),
-        ("DROP CONSTRAINT task_events_event_type_check,", ("task_events_event_type_check",)),
     )
     for removal, names in dispatch_constraint_replacements:
         assert sql.count(removal) == 1
         replacement = sql.split(removal, 1)[1].split(";", 1)[0]
         assert all(f"ADD CONSTRAINT {name} CHECK" in replacement for name in names)
         guarded_sql = guarded_sql.replace(removal, "")
+    handoff_checks = (
+        "worker_coordination_executions_run_purpose_check",
+        "worker_coordination_executions_handoff_disposition_ref_check",
+    )
+    handoff_expansion = sql.rsplit("ALTER TABLE agents.worker_coordination_executions", 1)[1].split(";", 1)[0]
+    for name in handoff_checks:
+        removal = f"DROP CONSTRAINT {name},"
+        assert sql.count(removal) == 1
+        assert handoff_expansion.count(removal) == handoff_expansion.count(f"ADD CONSTRAINT {name}") == 1
+        guarded_sql = guarded_sql.replace(removal, "")
+    task_constraint = "DROP CONSTRAINT task_events_event_type_check,"
+    task_replacements = sql.split(task_constraint)
+    assert len(task_replacements) == 3  # 0118 and 0125 only expand canonical event names.
+    assert all(" ".join(fragment.split(";", 1)[0].split()).count("ADD CONSTRAINT task_events_event_type_check CHECK") == 1
+               for fragment in task_replacements[1:])
+    guarded_sql = guarded_sql.replace(task_constraint, "")
     assert "CREATE CONSTRAINT TRIGGER trg_require_model_dispatch_audit AFTER UPDATE ON platform.model_admission_calls" in sql
     for reviewed_statement in (
         restore_actor_fix, observed_pin_expand, *trigger_drops, outbox_split, coordination_split, completion_split, notice_type_expand,

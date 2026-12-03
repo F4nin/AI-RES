@@ -211,10 +211,13 @@ def _reservations(pg: Pg, run: UUID) -> tuple[int, int]:
 class _ChatTransport:
     conservative_usage_on_error = True
 
-    def __init__(self, pg: Pg, run_id: UUID, observation: IdentityObservation | None = None) -> None:
+    def __init__(
+        self, pg: Pg, run_id: UUID, observation: IdentityObservation | None = None, *, output: str = "Synthetic QA output.",
+    ) -> None:
         self._pg = pg
         self._run_id = run_id
         self._observation = observation
+        self._output = output
         self.calls: list[TransportCall] = []
         self.holds_on_call: list[tuple[int, int]] = []
 
@@ -222,7 +225,7 @@ class _ChatTransport:
         self.calls.append(call)
         self.holds_on_call.append(_reservations(self._pg, self._run_id))
         return TransportResult(
-            output="Synthetic QA output.", finish_reason=FinishReason.STOP, usage=Usage(4, 4), observation=self._observation,
+            output=self._output, finish_reason=FinishReason.STOP, usage=Usage(4, 4), observation=self._observation,
             provider_request_ref=self._observation.provider_request_ref if self._observation is not None else None,
         )
 

@@ -19,6 +19,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/grpc"
@@ -130,14 +131,19 @@ func TestWorkerPollRequiresDurableReceiptBeforeDeliveringToken(t *testing.T) {
 	poll := &workflowservice.PollActivityTaskQueueRequest{Namespace: namespace, Identity: workerRPCIdentity,
 		TaskQueue: &taskqueuepb.TaskQueue{Name: assignedWorkerQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}}
 	method := &grpc.UnaryServerInfo{FullMethod: workflowRPC + "PollActivityTaskQueue"}
-	handler := func(context.Context, any) (any, error) { return polled, nil }
+	start := activityissuance.Encode(nil, activityissuance.Start{RequestID: sampleID, Stamp: 7})
+	handler := func(ctx context.Context, _ any) (any, error) {
+		activityissuance.Record(ctx, polled.GetTaskToken(), start)
+		return polled, nil
+	}
 	replies := 0
 	client := workerAuthorizationTestClient(t, func(request *http.Request) int {
 		replies++
 		var body workerIssuance
 		if request.URL.Path != "/internal/auth-control/v1/register-worker-activity" ||
 			json.NewDecoder(request.Body).Decode(&body) != nil || body.ScheduledEventID != 19 || body.Attempt != 1 ||
-			body.AssignmentID != sampleID || body.Principal != "WORKER_RUNTIME" || body.TokenSHA256 == "" {
+			body.AssignmentID != sampleID || body.Principal != "WORKER_RUNTIME" || body.TokenSHA256 == "" ||
+			body.NativeStart != (activityissuance.Start{RequestID: sampleID, Stamp: 7}) {
 			t.Error("native registration did not carry the exact issuance")
 		}
 		if replies == 1 {
@@ -145,7 +151,11 @@ func TestWorkerPollRequiresDurableReceiptBeforeDeliveringToken(t *testing.T) {
 		}
 		return http.StatusNoContent
 	})
-	if got, err := client.interceptPoll(ctx, poll, method, handler); got != nil || err == nil {
+	noCapture := func(context.Context, any) (any, error) { return polled, nil }
+	if got, err := client.interceptPoll(ctx, poll, method, noCapture); got != nil || err == nil || replies != 0 {
+		t.Fatal("a Worker poll without an accepted native start reached registration")
+	}
+	if got, err := client.interceptPoll(ctx, poll, method, handler); got != nil || err == nil || replies != 1 {
 		t.Fatal("task released without durable registration")
 	}
 	if got, err := client.interceptPoll(ctx, poll, method, handler); got != polled || err != nil {
@@ -417,6 +427,17 @@ func TestManagerReviewActivityExactBindingAndSinglePaidAttempt(t *testing.T) {
 		!exactActivity(activity, receipt, scope) {
 		t.Fatal("exact Plan v2 review rejected or expanded intake scope")
 	}
+	recovery := proto.Clone(activity).(*commandpb.ScheduleActivityTaskCommandAttributes)
+	recovery.ActivityType.Name = managerQARecoveryActivity
+	recovery.ActivityId = managerQARecoveryPrefix + strings.TrimPrefix(activity.ActivityId, managerReviewActivityPrefix)
+	recovery.RetryPolicy = &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"PermanentPlatformError"}}
+	if !exactActivity(recovery, receipt, scope) || permittedManagerActivity("ManagerIntakeWorkflow", managerQARecoveryActivity) {
+		t.Fatal("exact unpaid QA recovery rejected or expanded intake scope")
+	}
+	recovery.ActivityId = activity.ActivityId
+	if exactActivity(recovery, receipt, scope) {
+		t.Fatal("paid review activity ID accepted on unpaid QA recovery")
+	}
 	for _, mutation := range []func(*commandpb.ScheduleActivityTaskCommandAttributes){
 		func(value *commandpb.ScheduleActivityTaskCommandAttributes) { value.RetryPolicy.MaximumAttempts = 2 },
 		func(value *commandpb.ScheduleActivityTaskCommandAttributes) { value.ActivityId += "bad" },
@@ -444,6 +465,174 @@ func TestManagerReviewActivityExactBindingAndSinglePaidAttempt(t *testing.T) {
 	scope.WorkflowContractVersion = 1
 	if exactActivity(activity, receipt, scope) {
 		t.Fatal("legacy Plan major accepted review")
+	}
+}
+
+func TestActiveReadinessLookupExposesOnlyAnAssignedInputHash(t *testing.T) {
+	ref := boundActivityInput{sampleID, assignedOperation{sampleID, sampleID, sampleID}, "operation-" + sampleID, sampleID}
+	canonical, _ := json.Marshal(assignedInput{sampleID, planWorkerWorkflowMajor, ref.Operation})
+	digest := sha256.Sum256(canonical)
+	scope := workflowTaskContext{AssignmentID: sampleID, WorkflowType: "PlanExecutionWorkflow",
+		WorkflowContractVersion: planWorkerWorkflowMajor, InputSha256: hex.EncodeToString(digest[:]), OperationStatus: "RUNNING"}
+	receipt := nativeTaskReceipt{OperationID: sampleID, WorkflowRunID: sampleID}
+	prefix := activeReadinessLookupPrefix + sampleID
+	for _, suffix := range []string{"/1", "/2", "/3", "/01"} {
+		attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
+			ActivityId: prefix + suffix, ActivityType: &commonpb.ActivityType{Name: planDispatchReadActivity},
+			TaskQueue: &taskqueuepb.TaskQueue{Name: assignedManagerQueue}, Input: commandPayload(t, ref),
+			ScheduleToCloseTimeout: durationpb.New(30 * time.Second), StartToCloseTimeout: durationpb.New(30 * time.Second),
+			RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"PermanentPlatformError"}},
+		}
+		if exactActivity(attributes, receipt, scope) != (suffix == "/1" || suffix == "/2") {
+			t.Fatalf("unexpected scheduling authority for %s", suffix)
+		}
+		attributes.ScheduleToCloseTimeout = durationpb.New(time.Minute)
+		if exactActivity(attributes, receipt, scope) {
+			t.Fatal("active readiness lookup allowed to exceed its budget")
+		}
+	}
+	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewActivityTaskToken(
+		sampleID, "operation-"+sampleID, sampleID, 19, prefix+"/1", planDispatchReadActivity, 1, nil, 0,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := workerAuthorizationTestClient(t, func(request *http.Request) int {
+		if request.URL.Path != "/internal/auth-control/v1/check-task" {
+			t.Error("active readiness lookup attempted to authorize another action")
+			return http.StatusForbidden
+		}
+		return http.StatusNoContent
+	})
+	readinessHash, badHash := strings.Repeat("a", 64), strings.Repeat("0", 63)
+	for i, lookup := range []planDispatchReadinessLookup{
+		{planDispatchLookup{nil, sampleID}, &readinessHash},
+		{planDispatchLookup{nil, sampleID}, nil},
+		{planDispatchLookup{&workerDispatch{sampleID, sampleID, sampleID, sampleID, sampleID}, sampleID}, nil},
+		{planDispatchLookup{nil, sampleID}, &badHash},
+		{planDispatchLookup{nil, "foreign"}, &readinessHash},
+	} {
+		result := &workflowservice.RespondActivityTaskCompletedRequest{
+			Identity: managerRPCIdentity, Namespace: namespace, TaskToken: token, Result: commandPayload(t, lookup),
+		}
+		if accepted, available := client.allowActivityCompletion(t.Context(), result); !available || accepted != (i < 2) {
+			t.Fatalf("unexpected completion authority for active readiness result %d", i)
+		}
+	}
+}
+
+func TestActiveHandoffLookupBindsExactWakeAndSource(t *testing.T) {
+	const wake = "ad921637-0a7b-4fa7-a544-43b2ea1af771"
+	const source = "377ad908-6270-4187-8c82-742525829686"
+	const successor = "2f5d65f3-41c7-4f07-b309-dd14d77e4792"
+	activityID := activeHandoffLookupPrefix + wake + "/" + source
+	ref := boundActivityInput{sampleID, assignedOperation{sampleID, sampleID, sampleID}, "operation-" + sampleID, sampleID}
+	canonical, _ := json.Marshal(assignedInput{sampleID, planWorkerWorkflowMajor, ref.Operation})
+	digest := sha256.Sum256(canonical)
+	scope := workflowTaskContext{AssignmentID: sampleID, WorkflowType: "PlanExecutionWorkflow",
+		WorkflowContractVersion: planWorkerWorkflowMajor, InputSha256: hex.EncodeToString(digest[:]), OperationStatus: "RUNNING"}
+	receipt := nativeTaskReceipt{OperationID: sampleID, WorkflowRunID: sampleID}
+	attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId: activityID, ActivityType: &commonpb.ActivityType{Name: planDispatchReadActivity},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: assignedManagerQueue}, Input: commandPayload(t, ref),
+		ScheduleToCloseTimeout: durationpb.New(30 * time.Second), StartToCloseTimeout: durationpb.New(30 * time.Second),
+		RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"PermanentPlatformError"}},
+	}
+	if !exactActivity(attributes, receipt, scope) {
+		t.Fatal("exact active HANDOFF lookup was rejected")
+	}
+	for _, suffix := range []string{"/2", "/extra", "/1", "/3", "/2/2"} {
+		attributes.ActivityId = activityID + suffix
+		if exactActivity(attributes, receipt, scope) != (suffix == "/2") {
+			t.Fatalf("unexpected active HANDOFF scheduling authority for %s", suffix)
+		}
+	}
+	attributes.ActivityId = activityID + "/2"
+	attributes.ScheduleToCloseTimeout = durationpb.New(time.Minute)
+	if exactActivity(attributes, receipt, scope) {
+		t.Fatal("active HANDOFF lookup allowed to exceed its budget")
+	}
+
+	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewActivityTaskToken(
+		sampleID, "operation-"+sampleID, sampleID, 19, activityID+"/2", planDispatchReadActivity, 1, nil, 0,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{http.StatusNoContent, http.StatusForbidden, http.StatusServiceUnavailable} {
+		client := workerAuthorizationTestClient(t, func(request *http.Request) int {
+			switch request.URL.Path {
+			case "/internal/auth-control/v1/check-task":
+				return http.StatusNoContent
+			case "/internal/auth-control/v1/authorize-plan-dispatch-wake":
+				var intent map[string]string
+				if err := json.NewDecoder(request.Body).Decode(&intent); err != nil ||
+					intent["expectedDispatchId"] != sampleID || intent["sourceWorkerRunId"] != source ||
+					intent["eventId"] != wake || intent["invalidatedAssignmentId"] != "" ||
+					intent["operationId"] != sampleID || intent["workflowRunId"] != sampleID || intent["namespace"] != namespace {
+					t.Error("completion did not request the exact wake, source and dispatch")
+					return http.StatusForbidden
+				}
+				return status
+			case "/internal/auth-control/v1/authorize-worker-schedule":
+				if status != http.StatusNoContent {
+					t.Error("dispatch was checked after witness denial")
+				}
+				return http.StatusNoContent
+			default:
+				t.Error("completion requested an unexpected authority")
+				return http.StatusForbidden
+			}
+		})
+		dispatch := workerDispatch{
+			AssignmentID: sampleID, OperationID: sampleID, ReadinessEvaluationID: sampleID,
+			RunGrantID: sampleID, WorkerRunID: successor,
+		}
+		result := &workflowservice.RespondActivityTaskCompletedRequest{
+			Identity: managerRPCIdentity, Namespace: namespace, TaskToken: token,
+			Result: commandPayload(t, planDispatchReadinessLookup{planDispatchLookup{&dispatch, sampleID}, nil}),
+		}
+		accepted, available := client.allowActivityCompletion(t.Context(), result)
+		if available != (status != http.StatusServiceUnavailable) || accepted != available {
+			t.Fatalf("unexpected completion authority for witness response %d", status)
+		}
+		if status == http.StatusForbidden {
+			var waiting planDispatchLookup
+			if !exactTaskPayload(result.GetResult(), &waiting) || waiting.Dispatch != nil || waiting.OperationID != sampleID {
+				t.Fatal("witness denial left an unverified dispatch in the history")
+			}
+		}
+		if status == http.StatusNoContent {
+			var lookup planDispatchReadinessLookup
+			if !exactTaskPayload(result.GetResult(), &lookup) || lookup.Dispatch == nil || lookup.Dispatch.WorkerRunID != successor {
+				t.Fatal("the exact successor did not survive the witness check")
+			}
+		}
+		dispatch.WorkerRunID = source
+		result.Result = commandPayload(t, planDispatchReadinessLookup{planDispatchLookup{&dispatch, sampleID}, nil})
+		if accepted, available := client.allowActivityCompletion(t.Context(), result); accepted || !available {
+			t.Fatal("the source was accepted as its own successor")
+		}
+	}
+	malformed, err := tasktoken.NewSerializer().Serialize(tasktoken.NewActivityTaskToken(
+		sampleID, "operation-"+sampleID, sampleID, 19, activityID+"/3", planDispatchReadActivity, 1, nil, 0,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := workerAuthorizationTestClient(t, func(request *http.Request) int {
+		if request.URL.Path != "/internal/auth-control/v1/check-task" {
+			t.Error("malformed HANDOFF completion requested another authority")
+			return http.StatusForbidden
+		}
+		return http.StatusNoContent
+	})
+	result := &workflowservice.RespondActivityTaskCompletedRequest{
+		Identity: managerRPCIdentity, Namespace: namespace, TaskToken: malformed,
+		Result: commandPayload(t, planDispatchLookup{nil, sampleID}),
+	}
+	if accepted, available := client.allowActivityCompletion(t.Context(), result); accepted || !available {
+		t.Fatal("malformed HANDOFF completion fell through to an ordinary dispatch lookup")
 	}
 }
 
@@ -506,8 +695,19 @@ func TestManagerReviewPatchPermitsOnlyOneExactMarkerAndExistingCommand(t *testin
 			Deprecated bool   `json:"deprecated"`
 		}{managerReviewPatch, false}),
 	}}
-	if !exactManagerReviewPatch(patch, scope) {
+	if managerReviewPatchID(patch, scope) == "" {
 		t.Fatal("exact review patch rejected")
+	}
+	for _, id := range []string{managerReadinessPatch, managerReviewTerminalRecheckPatch, replacementDispatchPatch, managerCoordinationPatch, managerCoordinationReviewPatch,
+		activeCoordinationReadinessPatch, activeCoordinationTimerPatch, handoffSuccessorRecoveryPatch, workerTerminalReceiptPatch} {
+		current := proto.Clone(patch).(*commandpb.RecordMarkerCommandAttributes)
+		current.Details["patch-data"] = commandPayload(t, struct {
+			ID         string `json:"id"`
+			Deprecated bool   `json:"deprecated"`
+		}{id, false})
+		if managerReviewPatchID(current, scope) == "" {
+			t.Fatalf("exact G03 patch rejected: %s", id)
+		}
 	}
 	for _, mutate := range []func(*commandpb.RecordMarkerCommandAttributes){
 		func(value *commandpb.RecordMarkerCommandAttributes) { value.MarkerName = "arbitrary" },
@@ -523,7 +723,7 @@ func TestManagerReviewPatchPermitsOnlyOneExactMarkerAndExistingCommand(t *testin
 	} {
 		changed := proto.Clone(patch).(*commandpb.RecordMarkerCommandAttributes)
 		mutate(changed)
-		if exactManagerReviewPatch(changed, scope) {
+		if managerReviewPatchID(changed, scope) != "" {
 			t.Fatal("arbitrary marker expanded the review patch scope")
 		}
 	}
@@ -545,19 +745,72 @@ func TestManagerReviewPatchPermitsOnlyOneExactMarkerAndExistingCommand(t *testin
 		Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
 			TimerId: "1", StartToFireTimeout: durationpb.New(30 * time.Second),
 		}}}
-	for index, commands := range [][]*commandpb.Command{{marker, timer}, {marker, marker}, {timer, timer}, {timer, marker}, {marker, timer, timer}} {
-		request := &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: namespace, Identity: managerRPCIdentity, TaskToken: token, Commands: commands}
-		accepted, available := client.allowWorkflowCompletion(t.Context(), request)
-		if !available || accepted != (index == 0) {
-			t.Fatal("review patch loosened the one-action command boundary")
+	searchMetadata := func(key, kind string, ids []string) *commandpb.Command {
+		t.Helper()
+		data, err := json.Marshal(ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+			Attributes: &commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes{
+				UpsertWorkflowSearchAttributesCommandAttributes: &commandpb.UpsertWorkflowSearchAttributesCommandAttributes{
+					SearchAttributes: &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
+						key: {Metadata: map[string][]byte{"encoding": []byte("json/plain"), "type": []byte(kind)}, Data: data},
+					}},
+				},
+			},
 		}
 	}
+	patchMetadata := searchMetadata("TemporalChangeVersion", "KeywordList", []string{managerReviewPatch, managerReadinessPatch})
+	coordinationMarker := proto.Clone(marker).(*commandpb.Command)
+	coordinationMarker.GetRecordMarkerCommandAttributes().Details["patch-data"] = commandPayload(t, struct {
+		ID         string `json:"id"`
+		Deprecated bool   `json:"deprecated"`
+	}{activeCoordinationTimerPatch, false})
+	coordinationMetadata := searchMetadata("TemporalChangeVersion", "KeywordList", []string{managerReviewPatch, activeCoordinationTimerPatch})
+	shortTimer := proto.Clone(timer).(*commandpb.Command)
+	shortTimer.GetStartTimerCommandAttributes().StartToFireTimeout = durationpb.New(time.Second)
+	noncanonical := proto.Clone(patchMetadata).(*commandpb.Command)
+	record := noncanonical.GetUpsertWorkflowSearchAttributesCommandAttributes().GetSearchAttributes().GetIndexedFields()["TemporalChangeVersion"]
+	record.Data = append([]byte(" "), record.Data...)
+	tests := []struct {
+		name     string
+		commands []*commandpb.Command
+		allowed  bool
+	}{
+		{"existing marker and action", []*commandpb.Command{marker, timer}, true},
+		{"SDK marker metadata and action", []*commandpb.Command{marker, patchMetadata, timer}, true},
+		{"coordination timer marker and action", []*commandpb.Command{coordinationMarker, coordinationMetadata, timer}, true},
+		{"coordination marker leaves timer authority fixed", []*commandpb.Command{coordinationMarker, coordinationMetadata, shortTimer}, false},
+		{"metadata without marker", []*commandpb.Command{patchMetadata, timer}, false},
+		{"metadata after action", []*commandpb.Command{marker, timer, patchMetadata}, false},
+		{"two metadata writes", []*commandpb.Command{marker, patchMetadata, patchMetadata}, false},
+		{"two markers", []*commandpb.Command{marker, marker}, false},
+		{"two actions", []*commandpb.Command{marker, timer, timer}, false},
+		{"late marker", []*commandpb.Command{timer, marker}, false},
+		{"other attribute", []*commandpb.Command{marker, searchMetadata("CustomKeyword", "KeywordList", []string{managerReviewPatch}), timer}, false},
+		{"wrong attribute type", []*commandpb.Command{marker, searchMetadata("TemporalChangeVersion", "Text", []string{managerReviewPatch}), timer}, false},
+		{"missing patch", []*commandpb.Command{marker, searchMetadata("TemporalChangeVersion", "KeywordList", []string{managerReadinessPatch}), timer}, false},
+		{"arbitrary patch", []*commandpb.Command{marker, searchMetadata("TemporalChangeVersion", "KeywordList", []string{managerReviewPatch, "other"}), timer}, false},
+		{"duplicate patch", []*commandpb.Command{marker, searchMetadata("TemporalChangeVersion", "KeywordList", []string{managerReviewPatch, managerReviewPatch}), timer}, false},
+		{"noncanonical JSON", []*commandpb.Command{marker, noncanonical, timer}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: namespace, Identity: managerRPCIdentity, TaskToken: token, Commands: test.commands}
+			accepted, available := client.allowWorkflowCompletion(t.Context(), request)
+			if !available || accepted != test.allowed {
+				t.Fatal("review patch changed the command authority")
+			}
+		})
+	}
 	scope.WorkflowContractVersion = 1
-	if exactManagerReviewPatch(patch, scope) {
+	if managerReviewPatchID(patch, scope) != "" {
 		t.Fatal("legacy Plan accepted review patch")
 	}
 	scope.WorkflowContractVersion, scope.WorkflowType = planWorkerWorkflowMajor, "ManagerIntakeWorkflow"
-	if exactManagerReviewPatch(patch, scope) {
+	if managerReviewPatchID(patch, scope) != "" {
 		t.Fatal("intake accepted review patch")
 	}
 }
@@ -649,7 +902,9 @@ func TestManagerReceiptCompletionKeepsOnlyExactResultReference(t *testing.T) {
 			value := sampleID
 			resultID = &value
 		}
-		result := managerReceiptResult{workerDispatch{sampleID, sampleID, sampleID, sampleID, sampleID}, sampleID, phase, resultID}
+		result := managerReceiptResult{
+			Dispatch: workerDispatch{sampleID, sampleID, sampleID, sampleID, sampleID}, OperationID: sampleID, Status: phase, WorkerResultID: resultID,
+		}
 		request := &workflowservice.RespondActivityTaskCompletedRequest{
 			TaskToken: token, Result: commandPayload(t, result), Identity: managerRPCIdentity, Namespace: namespace,
 		}
@@ -657,6 +912,16 @@ func TestManagerReceiptCompletionKeepsOnlyExactResultReference(t *testing.T) {
 			t.Fatal("exact receipt completion rejected")
 		}
 		foreign := "22222222-2222-4222-a222-222222222222"
+		terminal := result
+		terminal.Terminal = true
+		if got := exactManagerReceiptResult(commandPayload(t, terminal), sampleID, activityID); got != (phase == "WAITING") {
+			t.Fatal("terminal flag did not require an exact WAITING frame without a Result")
+		}
+		terminal.Dispatch.WorkerRunID = foreign
+		if exactManagerReceiptResult(commandPayload(t, terminal), sampleID, activityID) {
+			t.Fatal("accepted terminal receipt for another Run")
+		}
+
 		for _, mutation := range []func(*managerReceiptResult){
 			func(value *managerReceiptResult) { value.OperationID = foreign },
 			func(value *managerReceiptResult) { value.Dispatch.OperationID = foreign },
@@ -673,6 +938,142 @@ func TestManagerReceiptCompletionKeepsOnlyExactResultReference(t *testing.T) {
 			if accepted, _ := client.allowActivityCompletion(t.Context(), request); accepted {
 				t.Fatal("unbound receipt completion accepted")
 			}
+		}
+	}
+}
+
+func TestAssignedReadinessUsesExactReferencesAndOneAttempt(t *testing.T) {
+	start, _ := exactAssignedStart(newAssignedFixture(), namespace)
+	input := managerReadinessInput{sampleID, strings.Repeat("a", 64),
+		boundActivityInput{sampleID, assignedOperation{sampleID, sampleID, sampleID}, start.WorkflowID, sampleID}}
+	canonical, _ := json.Marshal(assignedInput{sampleID, planWorkerWorkflowMajor, input.Reference.Operation})
+	digest := sha256.Sum256(canonical)
+	scope := workflowTaskContext{AssignmentID: sampleID, WorkflowType: "PlanExecutionWorkflow",
+		WorkflowContractVersion: planWorkerWorkflowMajor, InputSha256: hex.EncodeToString(digest[:]), OperationStatus: "RUNNING"}
+	receipt := nativeTaskReceipt{OperationID: sampleID, WorkflowRunID: sampleID}
+	activity := &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId: managerReadinessPrefix + sampleID, ActivityType: &commonpb.ActivityType{Name: managerReadinessActivity},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: assignedManagerQueue}, Input: commandPayload(t, input),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute), StartToCloseTimeout: durationpb.New(30 * time.Second),
+		RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
+	}
+	if !exactActivity(activity, receipt, scope) || permittedManagerActivity("ManagerIntakeWorkflow", managerReadinessActivity) {
+		t.Fatal("valid Plan v2 readiness rejected or intake admitted")
+	}
+	changed := proto.Clone(activity).(*commandpb.ScheduleActivityTaskCommandAttributes)
+	changed.RetryPolicy.MaximumAttempts = 2
+	if exactActivity(changed, receipt, scope) {
+		t.Fatal("readiness scheduled with a paid retry")
+	}
+	changed = proto.Clone(activity).(*commandpb.ScheduleActivityTaskCommandAttributes)
+	input.InputHash = strings.Repeat("F", 64)
+	changed.Input = commandPayload(t, input)
+	if exactActivity(changed, receipt, scope) {
+		t.Fatal("noncanonical digest accepted")
+	}
+	if !exactManagerReadinessResult(commandPayload(t, map[string]any{"decision_id": nil}), activity.ActivityId) ||
+		!exactManagerReadinessResult(commandPayload(t, map[string]any{"decision_id": sampleID}), activity.ActivityId) ||
+		exactManagerReadinessResult(commandPayload(t, map[string]any{"decision_id": "foreign"}), activity.ActivityId) ||
+		exactManagerReadinessResult(commandPayload(t, map[string]any{"decision_id": sampleID, "opinion": "READY"}), activity.ActivityId) {
+		t.Fatal("readiness completion did not require an exact references-only receipt")
+	}
+}
+
+func TestPlanReadinessLookupDoesNotAdmitContentOrDispatch(t *testing.T) {
+	client := &nativeAuthorizationClient{}
+	receipt := nativeTaskReceipt{OperationID: sampleID}
+	digest := strings.Repeat("a", 64)
+	lookup := planDispatchLookup{OperationID: sampleID}
+	for _, output := range []any{lookup, planDispatchReadinessLookup{lookup, nil}, planDispatchReadinessLookup{lookup, &digest}} {
+		request := &workflowservice.RespondActivityTaskCompletedRequest{Result: commandPayload(t, output)}
+		if accepted, _ := client.allowPlanDispatchResult(t.Context(), request, receipt); !accepted {
+			t.Fatal("valid waiting/readiness result rejected")
+		}
+	}
+	for _, output := range []any{
+		planDispatchReadinessLookup{planDispatchLookup{&workerDispatch{}, sampleID}, &digest},
+		map[string]any{"dispatch": nil, "operation_id": sampleID, "readiness_input_hash": digest, "criteria": "foreign text"},
+	} {
+		request := &workflowservice.RespondActivityTaskCompletedRequest{Result: commandPayload(t, output)}
+		if accepted, _ := client.allowPlanDispatchResult(t.Context(), request, receipt); accepted {
+			t.Fatal("unexpected content or both alternatives admitted")
+		}
+	}
+}
+
+func TestCoordinationResolutionUsesExactEventAndCompactReceipt(t *testing.T) {
+	start, _ := exactAssignedStart(newAssignedFixture(), namespace)
+	ref := boundActivityInput{sampleID, assignedOperation{sampleID, sampleID, sampleID}, start.WorkflowID, sampleID}
+	canonical, _ := json.Marshal(assignedInput{sampleID, planWorkerWorkflowMajor, ref.Operation})
+	digest := sha256.Sum256(canonical)
+	scope := workflowTaskContext{AssignmentID: sampleID, WorkflowType: "PlanExecutionWorkflow",
+		WorkflowContractVersion: planWorkerWorkflowMajor, InputSha256: hex.EncodeToString(digest[:]), OperationStatus: "RUNNING"}
+	receipt := nativeTaskReceipt{OperationID: sampleID, WorkflowRunID: sampleID}
+	activity := &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId: managerCoordinationPrefix + sampleID + "/1", ActivityType: &commonpb.ActivityType{Name: managerCoordinationActivity},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: assignedManagerQueue}, Input: commandPayload(t, managerCoordinationInput{sampleID, ref}),
+		ScheduleToCloseTimeout: durationpb.New(30 * time.Second), StartToCloseTimeout: durationpb.New(30 * time.Second),
+		RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{"PermanentPlatformError"}},
+	}
+	if !exactActivity(activity, receipt, scope) || permittedManagerActivity("ManagerIntakeWorkflow", managerCoordinationActivity) {
+		t.Fatal("valid coordination scheduling rejected or legacy intake admitted")
+	}
+	foreign := proto.Clone(activity).(*commandpb.ScheduleActivityTaskCommandAttributes)
+	foreign.Input = commandPayload(t, managerCoordinationInput{"11111111-1111-4111-8111-111111111111", ref})
+	if exactActivity(foreign, receipt, scope) {
+		t.Fatal("foreign event accepted")
+	}
+	id := sampleID
+	result := managerCoordinationResult{&id, sampleID, sampleID, &id, "PENDING"}
+	if !exactManagerCoordinationResult(commandPayload(t, result), receipt.OperationID, activity.ActivityId) {
+		t.Fatal("exact result rejected")
+	}
+	result.Status = "UNAVAILABLE"
+	if exactManagerCoordinationResult(commandPayload(t, result), receipt.OperationID, activity.ActivityId) {
+		t.Fatal("unavailable receipt leaked request references")
+	}
+}
+
+func TestCoordinationReviewBoundAndSingleAttempt(t *testing.T) {
+	start, _ := exactAssignedStart(newAssignedFixture(), namespace)
+	ref := boundActivityInput{sampleID, assignedOperation{sampleID, sampleID, sampleID}, start.WorkflowID, sampleID}
+	canonical, _ := json.Marshal(assignedInput{sampleID, planWorkerWorkflowMajor, ref.Operation})
+	digest := sha256.Sum256(canonical)
+	scope := workflowTaskContext{AssignmentID: sampleID, WorkflowType: "PlanExecutionWorkflow",
+		WorkflowContractVersion: planWorkerWorkflowMajor, InputSha256: hex.EncodeToString(digest[:]), OperationStatus: "RUNNING"}
+	receipt := nativeTaskReceipt{OperationID: sampleID, WorkflowRunID: sampleID}
+	activity := &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId: managerCoordinationReviewPrefix + sampleID + "/1", ActivityType: &commonpb.ActivityType{Name: managerCoordinationReviewActivity},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: assignedManagerQueue}, Input: commandPayload(t, managerCoordinationInput{sampleID, ref}),
+		ScheduleToCloseTimeout: durationpb.New(30 * time.Second), StartToCloseTimeout: durationpb.New(30 * time.Second),
+		RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
+	}
+	if !exactActivity(activity, receipt, scope) || permittedManagerActivity("ManagerIntakeWorkflow", managerCoordinationReviewActivity) {
+		t.Fatal("valid Plan v2 review rejected or intake admitted")
+	}
+	activity.RetryPolicy.MaximumAttempts = 2
+	if exactActivity(activity, receipt, scope) {
+		t.Fatal("review scheduled with a paid retry")
+	}
+	activity.RetryPolicy.MaximumAttempts = 1
+	activity.ScheduleToCloseTimeout = durationpb.New(time.Minute)
+	if exactActivity(activity, receipt, scope) {
+		t.Fatal("oversized coordination schedule admitted")
+	}
+	for _, outcome := range []struct {
+		status string
+		id     any
+		ok     bool
+	}{
+		{"RECORDED", sampleID, true}, {"RECORDED", nil, false},
+		{"PREFLIGHT_WAITING", nil, true}, {"PREFLIGHT_WAITING", sampleID, false},
+		{"SKIPPED", nil, true}, {"SKIPPED", sampleID, false}, {"APPROVE", nil, false},
+	} {
+		result := commandPayload(t, map[string]any{
+			"decision_id": outcome.id, "event_id": sampleID, "operation_id": sampleID, "status": outcome.status,
+		})
+		if exactManagerCoordinationDecision(result, sampleID, activity.ActivityId) != outcome.ok {
+			t.Fatalf("unexpected review receipt admitted for %s", outcome.status)
 		}
 	}
 }

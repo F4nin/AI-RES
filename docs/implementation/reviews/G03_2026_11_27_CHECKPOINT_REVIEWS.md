@@ -1,5 +1,23 @@
 # G03 · bounded reviews checkpoint · 2026-11-27
 
+## ADR-288 · S25 · rework Gate и первый вход
+
+Проверен рабочий diff ветки `feat/g03-worker-execution` на HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`. Независимые Codex
+reviewers работали read-only. `task_completion_review` оценил
+SQL lineage, Policy и повторную сверку Gate/lease/start.
+`qa_review_projection` проверил scope фонового сканера, повтор
+после ошибок и тестовое покрытие.
+
+| Findings | Исправление и повторная сверка |
+|---|---|
+| HIGH. Tenant/namespace scanner мог подготовить rework соседнего PlanItem с бюджетом текущего host. | Host передаёт PlanAcceptanceBinding. Выборка сверяет PlanVersion/hash/PlanItem, транзакция подготовки повторяет сверку и проверяет критерии до durable эффектов. Внутренний producer требует привязку для rework. |
+| MEDIUM. Таймаут всего page мог оставить cursor перед кандидатом, который повторяет ошибку. | Выполнение кандидата ограничено по времени. Ошибка выбранного кандидата продвигает cursor. В тесте с внедрённым таймаутом следующая выборка начинается после его позиции. |
+
+Повторное review подтвердило устранение findings, новых CRITICAL/HIGH
+не выявило. Покрытие ограничено configured host и действующей
+контрактной поверхностью. Регрессионные команды записаны в S25.
+
 **Scope:** рабочий G03 diff ветки `feat/g03-worker-execution` поверх
 `a4a9e5d78f1d058e8448c27c6d7458b6477135b4`; ADR-277–283.
 Это журнал отдельных независимых проверок в цикле разработки, **не финальный G7**

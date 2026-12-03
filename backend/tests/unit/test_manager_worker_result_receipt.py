@@ -71,12 +71,14 @@ async def test_recovery_rejects_foreign_unbound_or_unbounded_http_fields(review,
             await _control(client, credentials[0]).read_worker_result_receipt(reference, dispatch)
 
 
-@pytest.mark.parametrize("state", ["waiting", "found", "forbidden", "invalid"])
+@pytest.mark.parametrize("state", ["waiting", "found", "forbidden", "invalid", "terminal"])
 async def test_recovery_activity_is_unpaid_and_returns_only_exact_references(review, state):  # noqa: F811
     reference, run, _, _, _ = review
     dispatch, result = _dispatch(reference, run), uuid4()
     platform, reasoning = AsyncMock(), AsyncMock()
     platform.read_worker_result_receipt.return_value = None if state == "waiting" else result
+    if state == "terminal":
+        platform.read_worker_result_receipt.return_value = "TERMINAL"
     if state == "forbidden":
         platform.read_worker_result_receipt.side_effect = PlatformWorkerResultPending("private refusal")
     elif state == "invalid":
@@ -91,5 +93,33 @@ async def test_recovery_activity_is_unpaid_and_returns_only_exact_references(rev
         assert receipt.dispatch == dispatch and receipt.operation_id == reference.operation.operation_id
         assert receipt.status == ("FOUND" if state == "found" else "WAITING")
         assert receipt.worker_result_id == (result if state == "found" else None)
+        assert getattr(receipt, "terminal", False) == (state == "terminal")
     reasoning.draft.assert_not_awaited()
     platform.record_worker_result_review.assert_not_awaited()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_terminal_response_requires_signed_opt_in(review, credentials, enabled):  # noqa: F811
+    reference, run, _, _, _ = review
+    dispatch = _dispatch(reference, run)
+    issuer, verifier = credentials
+
+    def respond(request):
+        assert ("includeTerminal" in json.loads(request.content)) is enabled
+        proof = verifier.verify(
+            request.headers["authorization"].split(" ")[1],
+            PlatformRequest(PlatformAction.READ_WORKER_RESULT_RECEIPT, dispatch.operation_id, request.content),
+            received_method="POST", received_path=request.url.raw_path, received_query=request.url.query,
+        )
+        assert proof.assignment_id == UUID(reference.assignment_id)
+        return httpx.Response(200, headers={"cache-control": "no-store"}, json={
+            "operationId": reference.operation.operation_id, "workerRunId": str(run), "status": "TERMINAL",
+        })
+
+    async with httpx.AsyncClient(base_url="https://platform.test", transport=httpx.MockTransport(respond)) as client:
+        control = _control(client, issuer)
+        if enabled:
+            assert await control.read_worker_result_receipt(reference, dispatch, include_terminal=True) == "TERMINAL"
+        else:
+            with pytest.raises(PlatformPermanentError):
+                await control.read_worker_result_receipt(reference, dispatch)

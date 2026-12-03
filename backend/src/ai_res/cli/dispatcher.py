@@ -22,7 +22,7 @@ from ai_res.modules.events.temporal_start import TemporalCancelPublisher, Tempor
 from ai_res.modules.iam.platform_credentials import AssignedDeliveryCredentialIssuer, PlatformCredentialLimits
 from ai_res.modules.iam.service_tokens import load_private_key
 from ai_res.orchestration.client import OperationCanceller, OperationStarter, connect
-from ai_res.orchestration.contracts import CANCEL_DESTINATION, START_DESTINATION
+from ai_res.orchestration.contracts import CANCEL_DESTINATION, HANDOFF_CANCEL_DESTINATION, START_DESTINATION
 from ai_res.platform.config import ConfigError, Settings, load_settings
 from ai_res.platform.export import install_telemetry
 from ai_res.platform.redaction import configure_logging
@@ -71,9 +71,11 @@ async def _run(env: Mapping[str, str]) -> None:
     try:
         owner = f"{socket.gethostname()}-{os.getpid()}"
         async with delivery_publisher(settings, owner) as publisher:
+            assigned = settings.assigned_delivery_url is not None
+            destinations = (START_DESTINATION, CANCEL_DESTINATION, HANDOFF_CANCEL_DESTINATION) if assigned else (START_DESTINATION, CANCEL_DESTINATION)
             config = DispatcherConfig(
-                owner=owner, destinations=(START_DESTINATION, CANCEL_DESTINATION),
-                assigned_namespace=settings.temporal_namespace if settings.assigned_delivery_url is not None else None,
+                owner=owner, destinations=destinations,
+                assigned_namespace=settings.temporal_namespace if assigned else None,
             )
             await Dispatcher(create_session_factory(engine), publisher, contract, config).run_forever(stop)
     finally:

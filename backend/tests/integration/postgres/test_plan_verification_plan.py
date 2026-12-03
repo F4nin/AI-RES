@@ -30,7 +30,7 @@ class SyntheticReviewMechanism:
         return config.mechanism_version == self.version
 
 
-async def _scenario(world, engine_for, *, source_is_qa=False, expected_output=None, definition_version_id=None, qa_definition_version_id=None):  # noqa: F811
+async def _scenario(world, engine_for, *, source_is_qa=False, expected_output=None, definition_version_id=None, qa_definition_version_id=None, **plan_options):  # noqa: F811
     from ai_res.application.plan_verification_plan import PlanVerificationConfig
     options = {}
     if definition_version_id is not None:
@@ -40,7 +40,7 @@ async def _scenario(world, engine_for, *, source_is_qa=False, expected_output=No
             options["definition_version_id"] = seed_worker_definition_version(
                 connection, role="QUALITY_ASSURANCE", output_schema_id="qa.output", acceptance_schema={"type": "object", "required": ["outcome"]},
             )
-    engine, _, run, context, model, decision, _ = await _policy_fixture(world, engine_for, expected_output=expected_output, **options)
+    engine, _, run, context, model, decision, _ = await _policy_fixture(world, engine_for, expected_output=expected_output, **options, **plan_options)
     with world.connect() as connection:
         qa_definition = qa_definition_version_id or seed_worker_definition_version(
             connection, role="QUALITY_ASSURANCE", output_schema_id="qa.output", acceptance_schema={"type": "object", "required": ["outcome"]},

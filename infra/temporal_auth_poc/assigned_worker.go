@@ -13,6 +13,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -67,6 +68,7 @@ type workerTaskToken struct {
 type workerIssuance struct {
 	workerTaskToken
 	workerAssignmentBinding
+	NativeStart activityissuance.Start `json:"nativeStart"`
 }
 
 type workerReply struct {
@@ -124,6 +126,8 @@ func exactWorkerSchedule(
 	return workerSchedule{binding, assignment}, ok
 }
 
+const maxAssignedWorkerActivityBudget = 15 * time.Minute
+
 func boundedWorkerTiming(attributes *commandpb.ScheduleActivityTaskCommandAttributes) bool {
 	// Use the existing native command envelope ceiling. Run deadlines and grant
 	// expiry are domain policy and checked separately by the Backend.
@@ -131,7 +135,7 @@ func boundedWorkerTiming(attributes *commandpb.ScheduleActivityTaskCommandAttrib
 	start := attributes.GetStartToCloseTimeout()
 	heartbeat := attributes.GetHeartbeatTimeout()
 	retry := attributes.GetRetryPolicy()
-	return boundedDuration(budget, 15*time.Minute) &&
+	return boundedDuration(budget, maxAssignedWorkerActivityBudget) &&
 		boundedDuration(start, budget.AsDuration()) && boundedDuration(heartbeat, start.AsDuration()) &&
 		retry != nil && retry.GetMaximumAttempts() > 0 &&
 		allowedFields(retry.ProtoReflect(), "maximum_attempts", "initial_interval", "maximum_interval", "backoff_coefficient") &&
@@ -175,7 +179,7 @@ func decodeWorkerTask(raw []byte) (workerTaskToken, bool) {
 }
 
 func (c *nativeAuthorizationClient) registerWorkerPoll(
-	ctx context.Context, poll *workflowservice.PollActivityTaskQueueResponse,
+	ctx context.Context, poll *workflowservice.PollActivityTaskQueueResponse, start activityissuance.Start,
 ) (accepted, available bool) {
 	token, ok := decodeWorkerTask(poll.GetTaskToken())
 	ref := poll.GetWorkflowExecution()
@@ -190,7 +194,11 @@ func (c *nativeAuthorizationClient) registerWorkerPoll(
 	if !exact {
 		return false, true
 	}
-	return c.checkExecutionAuthority(ctx, "register-worker-activity", workerIssuance{token, assignment})
+	accepted, available = c.checkExecutionAuthority(ctx, "register-worker-activity", workerIssuance{token, assignment, start})
+	if accepted && c.checkIssuedStart != nil && !c.checkIssuedStart(ctx, poll.GetTaskToken(), start) {
+		return false, false
+	}
+	return accepted, available
 }
 
 func emptyWorkerDetails(details *commonpb.Payloads) bool {
@@ -303,5 +311,11 @@ func (c *nativeAuthorizationClient) heartbeatWorker(
 	if !ok {
 		return false, true
 	}
-	return c.checkWorkerReply(ctx, token, "HEARTBEAT", "")
+	accepted, available = c.checkWorkerReply(ctx, token, "HEARTBEAT", "")
+	if accepted || !available {
+		return accepted, available
+	}
+	// A revoked HANDOFF source may report an empty heartbeat to receive
+	// cancellation. The exact latest issuance and committed transfer are verified separately.
+	return c.checkExecutionAuthority(ctx, handoffStopAction, token)
 }

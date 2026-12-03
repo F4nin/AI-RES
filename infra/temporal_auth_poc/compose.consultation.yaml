@@ -1,0 +1,8 @@
+# Only the disposable PostgreSQL candidate admits the temporary test operator.
+services:
+  postgres:
+    environment:
+      AI_RES_POSTGRES_ALLOW_CONSULTATION_OPERATOR: "1"
+  candidate-native:
+    environment:
+      G02_PROBE_CONSULTATION: "1"

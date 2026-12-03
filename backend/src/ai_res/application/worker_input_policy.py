@@ -34,6 +34,7 @@ class _InputScope(BaseModel):
 
 _ALLOWED_ACTIONS = WORKER_CHECKPOINT_ACTIONS | {
     WorkerPlatformAction.READ_INPUT, WorkerPlatformAction.STORE_NOTICE, WorkerPlatformAction.STORE_RESULT,
+    WorkerPlatformAction.READ_CONSULTATION_RESULT, WorkerPlatformAction.CALL_MODEL,
 }
 
 

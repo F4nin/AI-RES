@@ -811,12 +811,17 @@ async def test_readiness_evaluation_and_canonical_events_commit_together(
                     SELECT count(*) FROM execution.readiness_evaluations WHERE worker_run_id=:run
                 """), {"run": run.id}) == 0
             if outcome == "READY":
-                unrelated = PlanItemSpec(id=uuid4(), title="Separate branch", task_type="ANALYSIS")
-                await PlanVersionRepository(uow.session).propose(
-                    ORG_A, PRJ_A, epic, plan_spec.model_copy(update={
-                        "entries": (*plan_spec.entries, unrelated.id), "items": (*plan_spec.items, unrelated),
-                    }),
-                )
+                async with uow.session.begin_nested() as stale_plan:
+                    unrelated = PlanItemSpec(id=uuid4(), title="Separate branch", task_type="ANALYSIS")
+                    await PlanVersionRepository(uow.session).propose(
+                        ORG_A, PRJ_A, epic, plan_spec.model_copy(update={
+                            "entries": (*plan_spec.entries, unrelated.id), "items": (*plan_spec.items, unrelated),
+                        }),
+                    )
+                    with pytest.raises(ProblemError, match="VERSION_CONFLICT") as stale:
+                        await produce(assignment, output_contracts)
+                    assert stale.value.detail == "The WorkerRun requires a new readiness evaluation."
+                    await stale_plan.rollback()
                 with pytest.raises(ProblemError, match="VERSION_CONFLICT"):
                     await produce(assignment, WorkerOutputContracts({("test.output", "1"): {"type": "string"}}))
                 if resumes_plan:
@@ -1245,7 +1250,7 @@ async def test_readiness_evaluation_and_canonical_events_commit_together(
                 unbound = replace(worker_input, envelope=dict(worker_input.envelope) | {
                     "runPurpose": "CONSULTATION", "parentWorkerRunId": str(uuid4()), "coordinationRequestId": str(uuid4()),
                 })
-                with pytest.raises(IntegrityError, match="stored coordination lineage"):
+                with pytest.raises(ProblemError, match="ACCESS_DENIED"):
                     await start_worker_run(
                         uow.session, lease, snapshot=refreshed, checks=live, manager=manager, output_contracts=output_contracts,
                         lifetime=timedelta(minutes=3), authority_expires_at=expiry, correlation_id=scope.correlation_id,

@@ -70,9 +70,7 @@ DECLARE
     scope record;
 BEGIN
     IF nullif(current_setting('app.checkpoint_worker_run_id',true),'')::uuid IS DISTINCT FROM worker_run_ref
-        OR NOT platform.matches_worker_checkpoint_action(
-            assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
-        ) THEN RETURN false; END IF;
+        THEN RETURN false; END IF;
     IF action_ref IN ('worker_run.checkpoint_write','worker_run.checkpoint_pending_writes') THEN
         IF NOT EXISTS (SELECT 1 FROM langgraph.worker_checkpoint_commands c
             WHERE c.worker_run_id=worker_run_ref AND c.idempotency_key=command_ref
@@ -81,14 +79,27 @@ BEGIN
         THEN RETURN false; END IF;
     ELSIF command_ref IS NOT NULL THEN RETURN false;
     END IF;
-    SELECT binding.organization_id,binding.project_id,binding.correlation_id INTO scope
-    FROM platform.resolve_worker_input_resume(
-        assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
-    ) binding
-    JOIN execution.worker_run_grants g ON (g.id,g.worker_run_id,g.organization_id,g.project_id)=
-        (grant_ref,worker_run_ref,binding.organization_id,binding.project_id)
-    WHERE g.policy_version=policy_ref;
-    IF NOT FOUND THEN RETURN false; END IF;
+    -- Provision runs before Alembic, including on an already running database.
+    IF to_regprocedure('platform.resolve_worker_input_resume(uuid,uuid,uuid,uuid,uuid,bytea,timestamptz,text)') IS NOT NULL THEN
+        SELECT binding.organization_id,binding.project_id,binding.correlation_id INTO scope
+        FROM platform.resolve_worker_input_resume(
+            assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
+        ) binding;
+    ELSIF platform.matches_worker_checkpoint_action(
+        assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
+    ) THEN
+        SELECT binding.organization_id,binding.project_id,binding.correlation_id INTO scope
+        FROM platform.resolve_worker_input_resume(
+            assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
+        ) binding;
+    ELSE
+        RETURN false;
+    END IF;
+    IF NOT FOUND OR NOT EXISTS (
+        SELECT 1 FROM execution.worker_run_grants g
+        WHERE (g.id,g.worker_run_id,g.organization_id,g.project_id,g.policy_version)=
+              (grant_ref,worker_run_ref,scope.organization_id,scope.project_id,policy_ref)
+    ) THEN RETURN false; END IF;
 
     INSERT INTO audit.audit_events(id,organization_id,project_id,occurred_at,actor_type,actor_id,
         action,object_type,object_id,result,correlation_id,details)

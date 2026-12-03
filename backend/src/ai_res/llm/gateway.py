@@ -384,7 +384,10 @@ class GovernedLLMGateway:
             attempts = 0
             try:
                 for index, profile in enumerate(profiles):
-                    max_attempts = self._policy.retry_max_attempts if profile.retry_class is RetryClass.BOUNDED else 1
+                    max_attempts = (
+                        self._policy.retry_max_attempts
+                        if profile.retry_class is RetryClass.BOUNDED and (request is None or request.allow_transport_retry) else 1
+                    )
                     for n in range(1, max_attempts + 1):
                         if not self._breaker.allow(profile.id):
                             last = last or CircuitOpen("circuit is open for this profile")  # a real earlier failure stays the reported cause

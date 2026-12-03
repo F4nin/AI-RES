@@ -21,15 +21,22 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import context_resources_current, worker_context_resources
 from ai_res.application.manager_worker_review_control import _decision_fingerprint
+from ai_res.application.plan_completion import (
+    complete_plan_operation,
+    reconciled_handoff_reservations,
+    reconciled_rework_lineage,
+    retire_unstarted_handoff_reservations,
+)
+from ai_res.application.plan_execution import PLAN_TASK_AGGREGATE
 from ai_res.application.worker_rework import materialize_rework_run
 from ai_res.application.worker_verification import _independent_evidence
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter
 from ai_res.modules.context.repository import ContextRepository
-from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.aggregate_events import EventSpec, append_event
 from ai_res.modules.events.envelope import DOMAIN_DESTINATION
 from ai_res.modules.rules.types import canonical_hash
-from ai_res.modules.tasks.plan_versions import PlanSnapshot
+from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot
 from ai_res.modules.worker_runs.repository import TERMINAL, NewWorkerRun, WorkerRunRepository, WorkerRunRow
 from ai_res.modules.worker_runs.results import WorkerResultScope
 from ai_res.modules.worker_verification.decision import VerificationTarget
@@ -47,6 +54,37 @@ _OUTCOMES = metrics.get_meter(__name__).create_counter("ai_res.plan.worker_resul
 _DEFER = {ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.ACCESS_DENIED, ErrorCode.VERSION_CONFLICT,
           ErrorCode.STATE_TRANSITION_NOT_ALLOWED, ErrorCode.VALIDATION_ERROR, ErrorCode.POLICY_ENGINE_UNAVAILABLE}
 
+# Both bounded sweeps use aliases c (opinion) and w (PRIMARY).
+PENDING_DECISION_SQL = """(
+    w.status IN ('REVIEW_PENDING','QA_PENDING')
+    OR (w.status='COMPLETED' AND c.qa_outcome='PASS' AND c.verification_status='VERIFIED'
+        AND (w.derived_from_worker_run_id IS NULL OR w.derivation_reason='REWORK')
+        AND c.decision->'reasonCodes'='["ACCEPTANCE_CRITERIA_SATISFIED"]'::jsonb
+        AND EXISTS (
+            SELECT 1 FROM agents.worker_run_events completed
+            JOIN operations.operations op ON (op.organization_id,op.project_id,op.id,op.status)=
+                (w.organization_id,w.project_id,w.operation_id,'RUNNING')
+            JOIN work.tasks task ON (task.organization_id,task.project_id,task.operation_id,task.id)=
+                (w.organization_id,w.project_id,w.operation_id,w.task_id)
+            JOIN execution.readiness_evaluations gate ON (gate.worker_run_id,gate.id)=(w.id,w.started_with_readiness_evaluation_id)
+            JOIN governance.worker_result_reviews review ON (review.organization_id,review.project_id,review.id,
+                review.source_worker_run_id,review.source_result_id)=(w.organization_id,w.project_id,c.qa_review_id,w.id,c.worker_result_id)
+            JOIN agents.worker_runs qa ON (qa.organization_id,qa.project_id,qa.operation_id,qa.task_id,qa.id)=
+                (w.organization_id,w.project_id,w.operation_id,w.task_id,review.reviewer_worker_run_id)
+            WHERE completed.worker_run_id=w.id AND completed.aggregate_sequence=w.last_event_sequence
+              AND completed.event_type='worker_run.completed' AND completed.causation_id=c.id
+              AND task.status='READY' AND task.row_version=gate.task_version
+              AND qa.status='COMPLETED'
+        ))
+)"""
+
+_TASK_EXECUTION_TRANSITIONS = (
+    # Plan v2 records its validated dispatch and first entry without a separate
+    # queued Run event. The admitted start attests both scheduling and entry.
+    ("READY", "SCHEDULED", "task.state.changed", "worker_run.started"),
+    ("SCHEDULED", "IN_PROGRESS", "task.started", "worker_run.started"),
+    ("IN_PROGRESS", "REVIEW_PENDING", "task.state.changed", "worker_run.review_requested"),
+)
 
 @dataclass(frozen=True, slots=True, repr=False)
 class WorkerResultConsumerBinding:
@@ -101,6 +139,10 @@ class _Loaded:
     verification: Any
     qa: Any
     plan: Any
+    task_status: str
+    task_epic_id: UUID
+    item: PlanItemSpec
+    terminal_event_id: UUID | None
 
 
 def _denied() -> ProblemError:
@@ -186,12 +228,16 @@ class PlanWorkerResultConsumer:
         if parent is None:
             return None
         params.update(operation=parent.operation_id, task=parent.task_id)
-        if await session.scalar(text("""
-            SELECT id FROM operations.operations WHERE (organization_id,project_id,id,status)=(:org,:project,:operation,'RUNNING') FOR NO KEY UPDATE
-        """), params) is None:
+        operation_status = await session.scalar(text("""
+            SELECT status FROM operations.operations
+            WHERE (organization_id,project_id,id)=(:org,:project,:operation) AND status IN ('RUNNING','SUCCEEDED')
+            FOR UPDATE
+        """), params)
+        if operation_status is None:
             return None
         task = (await session.execute(text("""
-            SELECT t.row_version,t.acceptance_criteria,t.title,t.description,t.task_type,item.item_id,version.snapshot,version.content_hash
+            SELECT t.row_version,t.status,t.epic_id,t.acceptance_criteria,t.title,t.description,t.task_type,
+                   item.item_id,version.snapshot,version.content_hash
             FROM work.tasks t JOIN work.plan_item_tasks item ON (item.organization_id,item.project_id,item.operation_id,item.task_id)=
                 (t.organization_id,t.project_id,t.operation_id,t.id)
             JOIN work.plan_executions e ON (e.organization_id,e.project_id,e.operation_id)=(t.organization_id,t.project_id,t.operation_id)
@@ -204,7 +250,8 @@ class PlanWorkerResultConsumer:
             JOIN work.epics epic ON (epic.organization_id,epic.project_id,epic.id)=(t.organization_id,t.project_id,t.epic_id)
             JOIN project.projects project ON (project.organization_id,project.id)=(t.organization_id,t.project_id)
             WHERE (t.organization_id,t.project_id,t.operation_id,t.id)=(:org,:project,:operation,:task)
-              AND t.status IN ('READY','SCHEDULED','IN_PROGRESS') AND approval.decision='APPROVE' AND item.item_id=ANY(approval.approved_items)
+              AND t.status IN ('READY','SCHEDULED','IN_PROGRESS','COMPLETED')
+              AND approval.decision='APPROVE' AND item.item_id=ANY(approval.approved_items)
               AND epic.status='ACTIVE' AND project.status='ACTIVE'
             FOR NO KEY UPDATE OF t FOR SHARE OF plan,epic,project
         """), params)).one_or_none()
@@ -219,8 +266,8 @@ class PlanWorkerResultConsumer:
             SELECT r.id AS result_id,r.payload,r.payload_hash,r.contract_version,s.evidence,s.context_version_id,
                 coalesce(s.worker_envelope,s.qa_envelope) AS envelope,s.evaluation_id,
                 d.id AS definition_id,d.input_contract_version,d.output_contract_version,d.output_schema_id,d.output_schema_version,
-                role.worker_role,e.output_contract_hash,g.scope_snapshot,g.scope_hash,
-                submitted.event_id,submitted.data,submitted.correlation_id,w.derivation_reason,w.attempt_number
+                role.worker_role,e.output_contract_hash,e.task_version AS gate_task_version,g.scope_snapshot,g.scope_hash,
+                submitted.event_id,submitted.data,submitted.correlation_id,w.derived_from_worker_run_id,w.derivation_reason,w.attempt_number
             FROM agents.worker_runs w JOIN agents.worker_results r ON (r.organization_id,r.project_id,r.worker_run_id)=
                 (w.organization_id,w.project_id,w.id)
             JOIN execution.worker_result_input_scopes s ON (s.organization_id,s.project_id,s.worker_run_id,s.context_version_id,s.evaluation_id)=
@@ -246,6 +293,31 @@ class PlanWorkerResultConsumer:
         run = await WorkerRunRepository(session).get(run_id)
         if run is None:
             return None
+        if (task.status == "COMPLETED" and run.status not in TERMINAL
+                or operation_status == "SUCCEEDED" and (task.status != "COMPLETED" or run.status not in {"COMPLETED", "REWORK_REQUIRED"})):
+            raise _denied()
+        if operation_status == "SUCCEEDED" and run.status == "REWORK_REQUIRED":
+            leaf = (await session.execute(text("""
+                SELECT completed.worker_run_id,opinion.qa_review_id
+                FROM work.task_events done
+                JOIN agents.worker_run_events completed ON completed.event_id=done.causation_id
+                JOIN governance.manager_worker_result_decisions opinion ON (opinion.organization_id,opinion.project_id,
+                    opinion.operation_id,opinion.assignment_id,opinion.workflow_run_id,opinion.worker_run_id,opinion.id)=
+                    (:org,:project,:operation,:assignment,:workflow,completed.worker_run_id,completed.causation_id)
+                WHERE done.task_id=:task AND done.aggregate_version=:task_version
+                  AND (done.event_type,done.schema_version,done.to_status)=('task.completed',1,'COMPLETED')
+                  AND (completed.event_type,completed.schema_version,completed.actor_type,completed.actor_id,completed.to_status)=
+                      ('worker_run.completed',1,'MANAGER',:assignment,'COMPLETED')
+                  AND opinion.decision->>'outcome'='ACCEPT_FOR_ORCHESTRATION'
+            """), params | {"assignment": parent.id, "workflow": parent.workflow_run_id, "task_version": task.row_version})).one_or_none()
+            if leaf is None or leaf.qa_review_id is None:
+                raise _denied()
+            lineage = await reconciled_rework_lineage(
+                session, organization_id=org, project_id=project, operation_id=run.operation_id, task_id=run.task_id,
+                run_id=leaf.worker_run_id, assignment_id=parent.id, workflow_run_id=parent.workflow_run_id, qa_review_id=leaf.qa_review_id,
+            )
+            if lineage is None or run.id not in lineage[0]:
+                raise _denied()
         if canonical_hash(source.payload) != bytes(source.payload_hash).hex() or source.envelope is None:
             raise _denied()
         try:
@@ -272,6 +344,7 @@ class PlanWorkerResultConsumer:
         if set(source.scope_snapshot.get("resources", ())) != resources or not source.scope_snapshot.get("classification"):
             raise _denied()
         opinion = verification = qa = obligation = qa_classification = None
+        terminal_event_id = None
         hashes: dict[str, Any] = {"payload": bytes(source.payload_hash).hex(), "envelope": canonical_hash(source.envelope),
                                   "grant": bytes(source.scope_hash).hex(), "context": context.content_hash, "plan": bytes(task.content_hash).hex()}
         if stage == "DECISION":
@@ -315,8 +388,11 @@ class PlanWorkerResultConsumer:
             ):
                 raise _denied()
             if run.status in TERMINAL:
-                if await session.scalar(text("SELECT causation_id FROM agents.worker_run_events WHERE worker_run_id=:run AND aggregate_sequence=:sequence"),
-                                        params | {"sequence": run.last_event_sequence}) != command:
+                terminal_event_id = await session.scalar(text("""
+                    SELECT event_id FROM agents.worker_run_events
+                    WHERE worker_run_id=:run AND aggregate_sequence=:sequence AND causation_id=:command
+                """), params | {"sequence": run.last_event_sequence})
+                if terminal_event_id is None:
                     raise _denied()
             elif run.status not in {"REVIEW_PENDING", "QA_PENDING"} or run.row_version != opinion.expected_worker_run_version:
                 raise _denied()
@@ -349,7 +425,7 @@ class PlanWorkerResultConsumer:
                                                        "recordedAt": qa.findings_recorded_at.isoformat()})
         return _Loaded(WorkerResultConsumerBinding(stage, command, org, project, run.operation_id, parent.id, parent.workflow_run_id,
             run.id, source.result_id, run.row_version, task.row_version, source.scope_snapshot["classification"], qa_classification, resources,
-            canonical_hash(hashes)), run, source, opinion, verification, qa, obligation)
+            canonical_hash(hashes)), run, source, opinion, verification, qa, obligation, task.status, task.epic_id, items[0], terminal_event_id)
 
     async def _apply(self, session: AsyncSession, loaded: _Loaded, grant: WorkerResultConsumerGrant) -> ConsumedPlanWorkerResult:
         run, source, bound = loaded.run, loaded.source, loaded.binding
@@ -394,13 +470,14 @@ class PlanWorkerResultConsumer:
         opinion, verification = loaded.opinion, loaded.verification
         derived = None
         if run.status in TERMINAL:
+            if run.status == "COMPLETED" and loaded.task_status != "COMPLETED" and loaded.terminal_event_id is not None:
+                await self._complete_task(session, loaded, grant, loaded.terminal_event_id)
             if run.status == "REWORK_REQUIRED":
                 derived = await session.scalar(text("""
-                    SELECT child.id FROM agents.worker_runs child JOIN agents.worker_run_events decision
-                        ON decision.worker_run_id=:run AND decision.aggregate_sequence=:sequence
-                    WHERE child.derived_from_worker_run_id=:run AND child.derivation_reason='REWORK'
-                      AND child.rework_source_event_id=decision.event_id
-                """), {"run": run.id, "sequence": run.last_event_sequence})
+                    SELECT child.id FROM agents.worker_runs child
+                    WHERE (child.organization_id,child.project_id,child.derived_from_worker_run_id,child.derivation_reason)=
+                        (:org,:project,:run,'REWORK') AND child.rework_source_event_id=:event
+                """), {"org": bound.organization_id, "project": bound.project_id, "run": run.id, "event": loaded.terminal_event_id})
             return ConsumedPlanWorkerResult(run.id, run.status, derived)
         outcome = opinion.decision["outcome"]
         blocked = (loaded.plan is None or verification.human_approval_required or verification.escalation_required
@@ -412,7 +489,10 @@ class PlanWorkerResultConsumer:
         if (outcome == "ACCEPT_FOR_ORCHESTRATION" and not blocked and source.payload.get("resultStatus") == "COMPLETED"
                 and verification.verification_status in {"VERIFIED", "VERIFIED_WITH_LIMITATIONS"}
                 and (not requires_qa or loaded.qa is not None and loaded.qa.outcome.value == verification.qa_outcome == "PASS")):
-            await move("COMPLETED", "worker_run.completed", manager=True)
+            event = await move(
+                "COMPLETED", "worker_run.completed", details={"resultRef": str(bound.worker_result_id)}, manager=True,
+            )
+            await self._complete_task(session, loaded, grant, event)
         elif outcome == "REQUIRE_REWORK" and not blocked and loaded.qa is not None and loaded.qa.outcome.value == "FAIL":
             event = await move("REWORK_REQUIRED", "worker_run.rework_required", manager=True, details={
                 "reviewId": str(opinion.qa_review_id), "reworkReasonCodes": opinion.decision["reasonCodes"], "derivedRunRequired": True,
@@ -431,6 +511,161 @@ class PlanWorkerResultConsumer:
         await self._audit(session, loaded, grant, "PLAN_WORKER_RESULT_DECISION_CONSUMED", run.status)
         return ConsumedPlanWorkerResult(run.id, run.status, derived)
 
+    async def _complete_task(self, session: AsyncSession, loaded: _Loaded, grant: WorkerResultConsumerGrant, cause: UUID) -> None:
+        """Project a fully verified PRIMARY outcome under the Operation and Task locks."""
+        bound, run, source = loaded.binding, loaded.run, loaded.source
+        criteria = loaded.item.acceptance_criteria
+        if (loaded.task_status != "READY" or source.envelope.get("runPurpose") not in {"PRIMARY", "HANDOFF"}
+                or source.gate_task_version != bound.task_version
+                or not criteria or any(not criterion.strip() for criterion in criteria)
+                or loaded.plan is None or loaded.verification.human_approval_required or loaded.verification.escalation_required
+                or loaded.verification.verification_mode == "HUMAN"
+                or ((loaded.plan.independent_qa_required or loaded.opinion.qa_review_id is not None)
+                    and (loaded.qa is None or loaded.qa.outcome.value != "PASS" or loaded.verification.qa_outcome != "PASS"))
+                or loaded.opinion.decision["outcome"] != "ACCEPT_FOR_ORCHESTRATION"
+                or source.payload.get("resultStatus") != "COMPLETED"
+                or loaded.verification.verification_status != "VERIFIED"
+                or loaded.opinion.decision["reasonCodes"] != ["ACCEPTANCE_CRITERIA_SATISFIED"]
+                or any(source.payload.get(field) for field in ("questions", "blockers", "limitations"))):
+            return
+        qa_run = None if loaded.qa is None else loaded.qa.assignment.reviewer_run_id
+        methods = await session.scalar(text("""
+            SELECT details->'verificationMethods' FROM execution.readiness_check_results
+            WHERE (worker_run_id,readiness_evaluation_id,check_code,result)=(:run,:gate,'OUTPUT','PASS')
+        """), {"run": run.id, "gate": source.evaluation_id})
+        supported = {"MANAGER_REVIEW"} if qa_run is None else {"MANAGER_REVIEW", "INDEPENDENT_QA"}
+        if (not isinstance(methods, dict) or methods.keys() != {f"{loaded.item.id}:{index}" for index in range(1, len(criteria) + 1)}
+                or any(not isinstance(method, str) or method not in supported for method in methods.values())):
+            return
+        params = {"org": bound.organization_id, "project": bound.project_id, "operation": bound.operation_id,
+                  "task": run.task_id, "run": run.id, "qa": qa_run}
+        reconciled = [run.id] if qa_run is None else [run.id, qa_run]
+        previous: list[UUID] = []
+        handoff = None
+        if source.envelope.get("runPurpose") == "HANDOFF":
+            # A HANDOFF successor owns all remaining work (NCP-34). The Task may close only after the exact source
+            # was stopped, its authority was revoked and its single request is the sole coordination on the Task.
+            if source.derived_from_worker_run_id is not None or qa_run is None or loaded.opinion.qa_review_id is None:
+                return
+            handoff = (await session.execute(text("""
+                SELECT e.parent_worker_run_id,e.coordination_request_id
+                FROM agents.worker_coordination_executions e
+                JOIN agents.worker_coordination_requests r ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=
+                    (e.organization_id,e.project_id,e.parent_worker_run_id,e.coordination_request_id)
+                JOIN agents.worker_runs src ON (src.organization_id,src.project_id,src.id)=(e.organization_id,e.project_id,e.parent_worker_run_id)
+                JOIN execution.worker_run_grants g ON (g.worker_run_id,g.id)=(src.id,r.source_grant_id)
+                WHERE (e.organization_id,e.project_id,e.child_worker_run_id)=(:org,:project,:run) AND e.run_purpose='HANDOFF'
+                  AND r.request_type='HANDOFF' AND (r.task_id,src.task_id,src.operation_id)=(:task,:task,:operation)
+                  AND src.status='CANCELLED' AND g.revoked_at IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM execution.worker_run_grants live WHERE live.worker_run_id=src.id AND live.revoked_at IS NULL)
+            """), params)).one_or_none()
+            if handoff is None:
+                return
+            reconciled.append(handoff.parent_worker_run_id)
+        if source.derived_from_worker_run_id is not None:
+            if qa_run is None or loaded.opinion.qa_review_id is None:
+                return
+            lineage = await reconciled_rework_lineage(
+                session, organization_id=bound.organization_id, project_id=bound.project_id, operation_id=bound.operation_id,
+                task_id=run.task_id, run_id=run.id, assignment_id=bound.assignment_id, workflow_run_id=bound.workflow_run_id,
+                qa_review_id=loaded.opinion.qa_review_id,
+            )
+            if lineage is None:
+                return
+            previous, reviewers = lineage
+            reconciled.extend(previous)
+            reconciled.extend(reviewers)
+        await retire_unstarted_handoff_reservations(
+            session, organization_id=bound.organization_id, project_id=bound.project_id, operation_id=bound.operation_id,
+            source_id=run.id, rework_ancestors=previous, source_completion_event_id=cause,
+            task_id=run.task_id, assignment_id=bound.assignment_id, policy_version=grant.policy_version,
+        )
+        retired_handoffs = await reconciled_handoff_reservations(
+            session, organization_id=bound.organization_id, project_id=bound.project_id, operation_id=bound.operation_id,
+            assignment_id=bound.assignment_id,
+        )
+        reconciled.extend(retired_handoffs.values())
+
+        if await session.scalar(text("""
+            SELECT EXISTS (SELECT 1 FROM agents.worker_coordination_requests request
+                LEFT JOIN agents.worker_coordination_manager_decisions manager
+                    ON (manager.organization_id,manager.project_id,manager.source_worker_run_id,manager.request_id)=
+                       (request.organization_id,request.project_id,request.source_worker_run_id,request.id)
+                LEFT JOIN agents.worker_coordination_policy_decisions policy
+                    ON (policy.organization_id,policy.project_id,policy.source_worker_run_id,policy.request_id,policy.manager_decision_id)=
+                       (request.organization_id,request.project_id,request.source_worker_run_id,request.id,manager.id)
+                WHERE (request.organization_id,request.project_id,request.task_id)=(:org,:project,:task)
+                  -- A final denial cannot authorize a child execution. Missing decisions still block completion.
+                  AND manager.outcome IS DISTINCT FROM 'REJECT' AND policy.effect IS DISTINCT FROM 'DENY'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM unnest(CAST(:retired_sources AS uuid[]),CAST(:retired_requests AS uuid[])) retired(source_id,request_id)
+                      WHERE (request.source_worker_run_id,request.id)=(retired.source_id,retired.request_id))
+                  AND (request.source_worker_run_id,request.id) IS DISTINCT FROM (CAST(:handoff_source AS uuid),CAST(:handoff_request AS uuid))
+                  -- A sibling request of the stopped HANDOFF source that never produced an execution is inert: binding
+                  -- (lock_coordination_source), dispatch admission and Manager decisions all require the source Run to be
+                  -- RUNNING, and the transfer already moved it to CANCEL_REQUESTED.
+                  AND (request.source_worker_run_id IS DISTINCT FROM CAST(:handoff_source AS uuid) OR EXISTS (
+                      SELECT 1 FROM agents.worker_coordination_executions executed
+                      WHERE (executed.organization_id,executed.project_id,executed.parent_worker_run_id,executed.coordination_request_id)=
+                          (request.organization_id,request.project_id,request.source_worker_run_id,request.id))))
+                OR EXISTS (SELECT 1 FROM agents.worker_runs
+                    WHERE (organization_id,project_id,operation_id,task_id)=(:org,:project,:operation,:task)
+                      AND ((id<>ALL(CAST(:reconciled AS uuid[]))
+                            -- HANDOFF only: a cancelled candidate that never started holds no authority.
+                            AND NOT (CAST(:handoff_source AS uuid) IS NOT NULL AND status='CANCELLED' AND started_at IS NULL))
+                           OR (id IS NOT DISTINCT FROM CAST(:qa AS uuid) AND status<>'COMPLETED')))
+        """), params | {"reconciled": reconciled,
+                        "retired_sources": [source_id for source_id, _ in retired_handoffs],
+                        "retired_requests": [request_id for _, request_id in retired_handoffs],
+                        "handoff_source": None if handoff is None else handoff.parent_worker_run_id,
+                        "handoff_request": None if handoff is None else handoff.coordination_request_id}):
+            return
+        predecessors = (await session.execute(text("""
+            SELECT mapped.item_id,t.status
+            FROM work.task_dependencies dependency
+            JOIN work.tasks t ON (t.organization_id,t.project_id,t.id)=
+                (dependency.organization_id,dependency.project_id,dependency.depends_on_task_id)
+            LEFT JOIN work.plan_item_tasks mapped ON (mapped.organization_id,mapped.project_id,mapped.operation_id,mapped.task_id)=
+                (t.organization_id,t.project_id,:operation,t.id)
+            WHERE (dependency.organization_id,dependency.project_id,dependency.task_id)=(:org,:project,:task)
+            ORDER BY t.id FOR SHARE OF t
+        """), params)).all()
+        if {row.item_id for row in predecessors} != set(loaded.item.predecessors) or any(row.status != "COMPLETED" for row in predecessors):
+            return
+        # Catch up the Task projection from durable Run facts. Commit the
+        # canonical intermediate transitions before recording completion.
+        facts = dict((await session.execute(text("""
+            SELECT DISTINCT ON (event_type) event_type,event_id
+            FROM agents.worker_run_events
+            WHERE worker_run_id=:run AND event_type=ANY(:types)
+            ORDER BY event_type,aggregate_sequence DESC
+        """), {"run": run.id, "types": [step[3] for step in _TASK_EXECUTION_TRANSITIONS]})).tuples().all())
+        if any(fact not in facts for _, _, _, fact in _TASK_EXECUTION_TRANSITIONS):
+            return
+        version = bound.task_version
+        identifiers = {"taskId": str(run.task_id), "epicId": str(loaded.task_epic_id)}
+        transitions = [(before, after, event, facts[fact]) for before, after, event, fact in _TASK_EXECUTION_TRANSITIONS]
+        transitions.append(("REVIEW_PENDING", "COMPLETED", "task.completed", cause))
+        for before, after, event_type, event_cause in transitions:
+            details = identifiers | {"previousStatus": before, "currentStatus": after} if event_type == "task.state.changed" else identifiers
+            appended = await append_event(
+                session, PLAN_TASK_AGGREGATE, aggregate_id=run.task_id, organization_id=bound.organization_id, project_id=bound.project_id,
+                operation_id=None, expected_version=version, changes={"status": after},
+                spec=EventSpec(event_type, 1, "SYSTEM", source.correlation_id, (DOMAIN_DESTINATION,),
+                    details, causation_id=event_cause, from_status=before, to_status=after),
+            )
+            version = appended.row_version
+        await SqlAuditWriter(session).write(AuditRecord(
+            action="PLAN_TASK_COMPLETED", outcome=AuditOutcome.SUCCEEDED, actor_type="SYSTEM",
+            organization_id=str(bound.organization_id), project_id=str(bound.project_id), resource_type="TASK", resource_id=str(run.task_id),
+            request_id=str(source.correlation_id), policy_version=grant.policy_version,
+            details={"workerRunId": str(run.id), "workerResultId": str(bound.worker_result_id), "decisionId": str(bound.command_id)},
+        ))
+        await complete_plan_operation(
+            session, operation_id=run.operation_id, assignment_id=bound.assignment_id,
+            task_event_id=appended.event_id, correlation_id=source.correlation_id, policy_version=grant.policy_version,
+        )
+
     async def _audit(self, session: AsyncSession, loaded: _Loaded, grant: WorkerResultConsumerGrant, action: str, status: str) -> None:
         bound = loaded.binding
         await SqlAuditWriter(session).write(AuditRecord(action=action, outcome=AuditOutcome.SUCCEEDED, actor_type="SYSTEM",
@@ -446,7 +681,7 @@ class PlanWorkerResultConsumer:
             ("agents.worker_run_events", "event_id",
              "c.event_type='worker_run.result_submitted' AND w.status IN ('RESULT_SUBMITTED','VALIDATING','REVIEW_PENDING')")
             if stage == "SUBMISSION" else
-            ("governance.manager_worker_result_decisions", "id", "w.status IN ('REVIEW_PENDING','QA_PENDING')")
+            ("governance.manager_worker_result_decisions", "id", PENDING_DECISION_SQL)
         )
         async with asyncio.timeout(self._timeout), UnitOfWork(self._factory) as uow:
             await uow.with_tenant(organization_id, project_id)

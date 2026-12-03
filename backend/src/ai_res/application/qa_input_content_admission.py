@@ -26,6 +26,7 @@ from ai_res.modules.context.repository import ContextRepository
 from ai_res.platform.clock import utc_now
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.platform.redaction import scan_secrets
+from ai_res.platform.worker_runtime_contract import WorkerPlatformAction
 from ai_res.worker_contracts.models import WorkerRunEnvelopeModel
 
 
@@ -101,7 +102,8 @@ class RequirementQAContentAdmission:
         envelope = WorkerRunEnvelopeModel.model_validate_json(facts.envelope_json)
         dispatch, proof, policy = authorized.dispatch, authorized.proof, authorized.policy
         if (sha256(facts.envelope_json.encode()).hexdigest() != facts.envelope_sha256
-                or (dispatch, proof) != (policy.dispatch, policy.proof) or authorized.action.value != "worker_run.read_input"
+                or (dispatch, proof) != (policy.dispatch, policy.proof)
+                or authorized.action not in {WorkerPlatformAction.READ_INPUT, WorkerPlatformAction.CALL_MODEL}
                 or facts.grant_scope_hash != authorized.grant_scope_hash
                 or facts.credential_expires_at != authorized.credential_expires_at
                 or authorized.credential_expires_at > policy.credential_expires_at
@@ -119,7 +121,8 @@ class RequirementQAContentAdmission:
         params = {"org": authorized.organization_id, "project": authorized.project_id, "operation": dispatch.operation_id,
                   "assignment": dispatch.assignment_id, "run": dispatch.worker_run_id, "grant": dispatch.run_grant_id,
                   "evaluation": dispatch.readiness_evaluation_id, "task": envelope.task_id, "definition": policy.facts.definition_version_id,
-                  "context": envelope.context_package_version_id, "policy": authorized.policy_version, "scope_hash": facts.grant_scope_hash}
+                  "context": envelope.context_package_version_id, "policy": authorized.policy_version,
+                  "scope_hash": facts.grant_scope_hash, "action": authorized.action.value}
         parent = await session.scalar(text("""
             SELECT p.id FROM platform.operation_execution_assignments p
             JOIN platform.worker_dispatch_assignments a ON a.operation_assignment_id=p.id
@@ -150,7 +153,7 @@ class RequirementQAContentAdmission:
               AND w.latest_readiness_evaluation_id=:evaluation AND w.derivation_reason='INDEPENDENT_REVIEW'
               AND d.status='ACTIVE' AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
               AND g.policy_version=:policy AND encode(g.scope_hash,'hex')=:scope_hash
-              AND g.scope_snapshot->'actions' ? 'worker_run.read_input'
+              AND g.scope_snapshot->'actions' ? :action
             FOR NO KEY UPDATE OF w FOR SHARE OF t,g
         """), params)).one_or_none()
         if row is None or (first and (row.status != "WAITING_FOR_GATE" or row.started_with_readiness_evaluation_id is not None)) or (

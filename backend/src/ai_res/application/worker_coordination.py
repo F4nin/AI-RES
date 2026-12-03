@@ -19,12 +19,17 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import context_resources_current
+from ai_res.application.worker_coordination_authority import CoordinationRunScope as CoordinationRunScope
+from ai_res.application.worker_coordination_authority import HandoffGateReservation, lock_coordination_source, lock_handoff_gate_reservation
 from ai_res.application.worker_dispatch import WorkerGrantScope
 from ai_res.application.worker_input_policy import worker_context_resources
 from ai_res.db.cas import canonical_json
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter
 from ai_res.modules.context.repository import ContextPackageSnapshot, ContextRepository
+from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION
+from ai_res.modules.iam.platform_credentials import PlatformAction
 from ai_res.modules.worker_coordination.admission import (
     CoordinationBudget,
     CoordinationLimits,
@@ -33,14 +38,16 @@ from ai_res.modules.worker_coordination.admission import (
     ManagerApproval,
     PolicyApproval,
     RunAuthority,
-    RunScope,
     check_coordination_request,
     check_derivative,
 )
 from ai_res.modules.worker_coordination.contracts import CoordinationType, EvidenceRef, OutputSchemaRef, WorkerCoordinationRequest
+from ai_res.modules.worker_runs.repository import WorkerRunRepository
+from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, PLAN_EXECUTION_WORKFLOW, PLAN_WORKFLOW_CONTRACT_VERSION, workflow_id_for
 from ai_res.platform.ids import new_id
 from ai_res.platform.ports import AuditOutcome, AuditRecord, Effect, PolicyDecision
 from ai_res.platform.problems import ErrorCode, ProblemError
+from ai_res.worker_contracts.coordination import HandoffSourceDisposition
 
 _TRACE_CONTEXT = TraceContextTextMapPropagator()
 
@@ -49,19 +56,6 @@ def _current_traceparent() -> str | None:
     headers: dict[str, str] = {}
     _TRACE_CONTEXT.inject(headers)
     return headers.get("traceparent")
-
-
-@dataclass(frozen=True, slots=True)
-class CoordinationRunScope:
-    organization_id: UUID
-    project_id: UUID
-    operation_id: UUID
-    worker_run_id: UUID
-    grant_id: UUID
-
-    def params(self) -> dict[str, UUID]:
-        return {"org": self.organization_id, "project": self.project_id, "operation": self.operation_id,
-                "run": self.worker_run_id, "grant": self.grant_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,10 +90,18 @@ class CoordinationPolicyObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class CoordinationExecutionAssignment:
+    id: UUID
+    workflow_run_id: UUID
+    namespace: str
+
+
+@dataclass(frozen=True, slots=True)
 class CoordinationExecutionCandidate:
     manager: ManagerCoordinationDecision
     child_evaluation_id: UUID
     child_grant_id: UUID
+    assignment: CoordinationExecutionAssignment | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -149,67 +151,6 @@ def _conflict() -> ProblemError:
     return ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Worker coordination already has a different record.")
 
 
-async def _lock_scope(session: AsyncSession, scope: CoordinationRunScope) -> tuple[RunScope, datetime]:
-    params = scope.params()
-    if await session.scalar(text("SELECT current_setting('transaction_isolation')")) != "read committed":
-        raise _unavailable()
-    operation = await session.scalar(text("""
-        SELECT id FROM operations.operations
-        WHERE (id,organization_id,project_id)=(:operation,:org,:project) AND status='RUNNING'
-        FOR SHARE
-    """), params)
-    if operation is None:
-        raise _unavailable()
-    definition = await session.scalar(text("""
-        SELECT worker_definition_version_id FROM agents.worker_runs
-        WHERE (id,operation_id,organization_id,project_id)=(:run,:operation,:org,:project)
-    """), params)
-    if not isinstance(definition, UUID):
-        raise _unavailable()
-    await session.execute(text("""
-        SELECT pg_advisory_xact_lock_shared(hashtextextended('ai_res.worker_definition_lifecycle:' || CAST(:definition AS text),0))
-    """), {"definition": definition})
-    run = (await session.execute(text("""
-        SELECT w.task_id,t.epic_id,t.row_version,w.deadline_at FROM agents.worker_runs w
-        JOIN work.tasks t ON (t.id,t.operation_id,t.organization_id,t.project_id)=
-            (w.task_id,w.operation_id,w.organization_id,w.project_id)
-        WHERE (w.id,w.operation_id,w.organization_id,w.project_id)=(:run,:operation,:org,:project)
-          AND w.status='RUNNING' AND w.started_at IS NOT NULL
-          AND w.worker_definition_version_id=:definition AND t.status IN ('READY','SCHEDULED','IN_PROGRESS')
-        FOR NO KEY UPDATE OF w FOR SHARE OF t
-    """), params | {"definition": definition})).one_or_none()
-    if run is None:
-        raise _unavailable()
-    expires = await session.scalar(text("""
-        SELECT g.expires_at FROM execution.worker_run_grants g
-        JOIN agents.worker_runs w ON w.id=g.worker_run_id
-        JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,w.started_with_readiness_evaluation_id)
-        JOIN agents.worker_definition_versions d ON d.id=w.worker_definition_version_id
-        JOIN execution.readiness_dispatch_leases l ON (l.worker_run_id,l.evaluation_id,l.snapshot_hash)=(w.id,e.id,e.snapshot_hash)
-        WHERE (g.id,g.worker_run_id,g.organization_id,g.project_id)=(:grant,:run,:org,:project)
-          AND g.revoked_at IS NULL AND jsonb_exists(g.scope_snapshot->'actions','worker_run.store_notice')
-          AND w.latest_readiness_evaluation_id=e.id AND e.evaluation_status='COMPLETED' AND e.gate_outcome='READY'
-          AND e.task_version=:task_version AND e.context_package_version_id=w.context_package_version_id
-          AND d.status='ACTIVE' AND e.worker_definition_version_id=d.id AND e.output_contract_version=w.output_contract_version
-          AND (d.input_contract_version,d.output_contract_version)=(w.input_contract_version,w.output_contract_version)
-          AND e.policy_engine_version=g.policy_version AND (e.grant_snapshot_ref->>'id')=g.id::text
-          AND (e.grant_snapshot_ref->>'scopeHash')=encode(g.scope_hash,'hex')
-          AND NOT EXISTS (
-              SELECT 1 FROM execution.readiness_evaluations newer
-              WHERE newer.worker_run_id=w.id AND newer.evaluation_number>e.evaluation_number
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM execution.readiness_evaluation_events invalidated
-              WHERE invalidated.evaluation_id=e.id AND invalidated.event_type='readiness_evaluation.stale'
-          )
-        FOR SHARE OF g
-    """), params | {"task_version": run.row_version})
-    if not isinstance(expires, datetime):
-        raise _unavailable()
-    authority = RunScope(scope.worker_run_id, scope.organization_id, scope.project_id, run.epic_id, run.task_id)
-    return authority, min(expires, run.deadline_at) if run.deadline_at is not None else expires
-
-
 async def _live_time(session: AsyncSession, expires: datetime) -> datetime:
     now = await session.scalar(text("SELECT clock_timestamp()"))
     if not isinstance(now, datetime) or now >= expires:
@@ -246,7 +187,7 @@ async def store_coordination_request(
     """Store a canonical Worker proposal under an already authenticated Run and ACL."""
     if (request.source_worker_run_id, request.project_id) != (scope.worker_run_id, scope.project_id):
         raise _unavailable()
-    authority, expires = await _lock_scope(session, scope)
+    authority, expires = await lock_coordination_source(session, scope)
     payload = canonical_json(request.model_dump(mode="json", by_alias=True, exclude_none=True))
     digest = sha256(payload.encode()).digest()
     params: dict[str, Any] = scope.params() | {"id": request.coordination_request_id, "key": request.idempotency_key}
@@ -298,7 +239,7 @@ async def store_coordination_request(
 async def _decision_scope(
     session: AsyncSession, reference: CoordinationRequestRef,
 ) -> tuple[dict[str, Any], CoordinationType, datetime]:
-    _, expires = await _lock_scope(session, reference.scope)
+    _, expires = await lock_coordination_source(session, reference.scope)
     params: dict[str, Any] = reference.scope.params() | {"id": reference.request_id, "digest": reference.request_hash}
     request_type = await session.scalar(text("""
         SELECT request_type FROM agents.worker_coordination_requests
@@ -352,10 +293,16 @@ async def read_pending_manager_coordination_proposal(
 async def record_manager_coordination_decision(
     session: AsyncSession, reference: CoordinationRequestRef, *, authenticated_manager_id: UUID,
     outcome: ManagerCoordinationOutcome, rationale: str, approved_child_run_id: UUID | None = None,
-    handoff_disposition_ref: UUID | None = None,
+    handoff_disposition_ref: UUID | None = None, source_run_disposition: HandoffSourceDisposition | None = None,
 ) -> ManagerCoordinationDecision:
     """Persist the authenticated Manager's decision about the exact immutable proposal."""
     params, request_type, expires = await _decision_scope(session, reference)
+    explicit_handoff = source_run_disposition is HandoffSourceDisposition.CANCEL_ON_SUCCESSOR_START
+    if source_run_disposition is not None and (
+        not explicit_handoff or handoff_disposition_ref is not None or request_type is not CoordinationType.HANDOFF
+        or outcome is not ManagerCoordinationOutcome.APPROVE or approved_child_run_id is None
+    ):
+        raise _unavailable()
     if ((outcome is ManagerCoordinationOutcome.CONVERT_TO_TASK and request_type is not CoordinationType.DELEGATED_SUBTASK)
             or (outcome is ManagerCoordinationOutcome.APPROVE and request_type is CoordinationType.DELEGATED_SUBTASK)
             or (approved_child_run_id is not None and (
@@ -363,7 +310,8 @@ async def record_manager_coordination_decision(
                     ManagerCoordinationOutcome.APPROVE, ManagerCoordinationOutcome.CONVERT_TO_TASK,
                 }
             ))
-            or ((approved_child_run_id is not None and request_type is CoordinationType.HANDOFF) != (handoff_disposition_ref is not None))
+            or ((approved_child_run_id is not None and request_type is CoordinationType.HANDOFF)
+                != (explicit_handoff or handoff_disposition_ref is not None))
             or not 1 <= len(rationale) <= 4000 or not rationale.strip()):
         raise _unavailable()
     existing = (await session.execute(text("""
@@ -372,17 +320,34 @@ async def record_manager_coordination_decision(
     """), params)).one_or_none()
     await _live_time(session, expires)
     if existing is not None:
-        if tuple(existing)[1:] != (authenticated_manager_id, outcome.value, rationale, approved_child_run_id, handoff_disposition_ref):
+        disposition_ref = existing.id if explicit_handoff else handoff_disposition_ref
+        if tuple(existing)[1:] != (authenticated_manager_id, outcome.value, rationale, approved_child_run_id, disposition_ref):
             raise _conflict()
-        return ManagerCoordinationDecision(reference, existing.id, outcome, approved_child_run_id, handoff_disposition_ref)
-    decision = ManagerCoordinationDecision(reference, new_id(), outcome, approved_child_run_id, handoff_disposition_ref)
+        return ManagerCoordinationDecision(reference, existing.id, outcome, approved_child_run_id, disposition_ref)
+    if approved_child_run_id is not None:
+        # Serialize a new reservation against the Run's first start.
+        child = await session.scalar(text("""
+            SELECT id FROM agents.worker_runs
+            WHERE (organization_id,project_id,id)=(:org,:project,:child)
+              AND status IN ('CREATED','PREPARING','WAITING_FOR_GATE','QUEUED')
+              AND derived_from_worker_run_id IS NULL AND derivation_reason IS NULL
+              AND started_with_readiness_evaluation_id IS NULL AND started_at IS NULL
+            FOR NO KEY UPDATE
+        """), params | {"child": approved_child_run_id})
+        if child is None:
+            raise _unavailable()
+        await _live_time(session, expires)
+    decision_id = new_id()
+    # The immutable decision is itself the disposition record for DOC-090.
+    disposition_ref = decision_id if explicit_handoff else handoff_disposition_ref
+    decision = ManagerCoordinationDecision(reference, decision_id, outcome, approved_child_run_id, disposition_ref)
     await session.execute(text("""
         INSERT INTO agents.worker_coordination_manager_decisions(
             organization_id,project_id,source_worker_run_id,request_id,id,manager_id,outcome,rationale,approved_child_run_id,
             handoff_disposition_ref,decision_traceparent
         ) VALUES (:org,:project,:run,:id,:decision,:manager,:outcome,:rationale,:child,:handoff,:traceparent)
     """), params | {"decision": decision.id, "manager": authenticated_manager_id, "outcome": outcome.value, "rationale": rationale,
-                      "child": approved_child_run_id, "handoff": handoff_disposition_ref, "traceparent": _current_traceparent()})
+                      "child": approved_child_run_id, "handoff": disposition_ref, "traceparent": _current_traceparent()})
     return decision
 
 
@@ -455,7 +420,41 @@ async def _prepare_execution(
         raise _unavailable()
     reference = manager.request
     scope = reference.scope
-    parent_scope, parent_expires = await _lock_scope(session, scope)
+    assigned = candidate.assignment
+    if assigned is not None:
+        # Match and lock the Manager assignment before the Operation, as in the
+        # signed decision path. Repeated in both transactions around Policy.
+        live = await session.scalar(text("""
+            SELECT p.id FROM platform.operation_execution_assignments p
+            JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.operation_id)=
+                (p.organization_id,p.project_id,p.operation_id)
+            JOIN platform.worker_dispatch_assignments dispatch ON
+                (dispatch.operation_assignment_id,dispatch.worker_run_id,dispatch.evaluation_id,dispatch.grant_id)=
+                (p.id,source.id,source.started_with_readiness_evaluation_id,:grant)
+            JOIN agents.worker_coordination_manager_decisions decision ON
+                (decision.organization_id,decision.project_id,decision.source_worker_run_id,decision.manager_id)=
+                (source.organization_id,source.project_id,source.id,p.id)
+            WHERE (p.organization_id,p.project_id,p.operation_id,p.id,p.workflow_id,p.workflow_run_id,p.namespace)=
+                (:org,:project,:operation,:assignment,:workflow,:workflow_run,:namespace)
+              AND p.start_admitted AND p.revoked_at IS NULL AND p.workflow_type=:workflow_type
+              AND p.workflow_contract_version=:major AND p.task_queue=:queue
+              AND :decision_action=ANY(p.allowed_actions)
+              AND (source.id,source.workflow_id,source.workflow_run_id)=(:run,p.workflow_id,p.workflow_run_id::text)
+              AND (decision.request_id,decision.id)=(:request,:decision)
+              AND (decision.handoff_disposition_ref IS DISTINCT FROM decision.id
+                   OR p.allowed_actions @> CAST(ARRAY[:read_readiness,:record_readiness] AS text[]))
+            FOR SHARE OF p
+        """), scope.params() | {
+            "assignment": assigned.id, "workflow": workflow_id_for(scope.operation_id), "workflow_run": assigned.workflow_run_id,
+            "namespace": assigned.namespace, "request": reference.request_id, "decision": manager.id, "workflow_type": PLAN_EXECUTION_WORKFLOW,
+            "major": PLAN_WORKFLOW_CONTRACT_VERSION, "queue": MANAGER_TASK_QUEUE,
+            "decision_action": PlatformAction.RECORD_COORDINATION_DECISION.value,
+            "read_readiness": PlatformAction.READ_WORKER_READINESS_INPUT.value,
+            "record_readiness": PlatformAction.RECORD_WORKER_READINESS.value,
+        })
+        if live != assigned.id:
+            raise _unavailable()
+    parent_scope, parent_expires = await lock_coordination_source(session, scope)
     params: dict[str, Any] = scope.params() | {
         "id": reference.request_id, "digest": reference.request_hash, "manager": manager.id, "outcome": manager.outcome.value,
         "child": manager.approved_child_run_id, "evaluation": candidate.child_evaluation_id, "child_grant": candidate.child_grant_id,
@@ -472,7 +471,8 @@ async def _prepare_execution(
         JOIN execution.worker_run_grants g ON (g.worker_run_id,g.id)=(w.id,request.source_grant_id)
         WHERE (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=(:org,:project,:run,:id)
           AND request.source_grant_id=:grant AND request.request_hash=:digest
-          AND request.request_type IN ('CONSULTATION','DELEGATED_SUBTASK')
+          AND (request.request_type IN ('CONSULTATION','DELEGATED_SUBTASK')
+               OR (:signed AND request.request_type='HANDOFF' AND m.outcome='APPROVE' AND m.handoff_disposition_ref=m.id))
           AND (m.id,m.outcome,m.approved_child_run_id)=(:manager,:outcome,:child)
           AND m.outcome IN ('APPROVE','CONVERT_TO_TASK')
           AND m.handoff_disposition_ref IS NOT DISTINCT FROM CAST(:handoff AS uuid)
@@ -482,9 +482,18 @@ async def _prepare_execution(
                     (request.organization_id,request.project_id,request.source_worker_run_id,request.id,m.id)
                 AND p.effect='DENY'
           )
-    """), params | {"handoff": manager.handoff_disposition_ref})).one_or_none()
+    """), params | {"handoff": manager.handoff_disposition_ref, "signed": assigned is not None})).one_or_none()
     if parent is None:
         raise _unavailable()
+    handoff = parent.request_type == CoordinationType.HANDOFF
+    if handoff:
+        if assigned is None:
+            raise _unavailable()
+        parent_expires = await lock_handoff_gate_reservation(
+            session, CoordinationRunScope(scope.organization_id, scope.project_id, scope.operation_id,
+                                          manager.approved_child_run_id, candidate.child_grant_id),
+            assigned.id, HandoffGateReservation(manager.id, limits.max_request_age),
+        )
     operations = await session.scalar(text("""
         SELECT o.id FROM operations.operations o
         JOIN agents.worker_runs w ON (w.operation_id,w.organization_id,w.project_id)=(o.id,o.organization_id,o.project_id)
@@ -506,7 +515,11 @@ async def _prepare_execution(
         SELECT w.worker_definition_version_id,w.context_package_version_id,w.created_at,w.deadline_at,
                t.id AS task_id,t.epic_id,d.output_schema_id,d.output_schema_version,
                l.id AS lease_id,least(l.expires_at,g.expires_at,w.deadline_at) AS expires_at,
-               g.scope_snapshot,g.scope_hash,g.policy_version,b.max_total_tokens,b.max_cost,b.currency
+               g.scope_snapshot,g.scope_hash,g.policy_version,b.max_total_tokens,b.max_cost,b.currency,
+               e.ready_snapshot#>>'{snapshot,task,plan_item_id}' AS plan_item_id,
+               (SELECT checks.details->'verificationMethods' FROM execution.readiness_check_results checks
+                WHERE (checks.worker_run_id,checks.readiness_evaluation_id,checks.check_code,checks.result)=(w.id,e.id,'OUTPUT','PASS')
+               ) AS verification_methods
         FROM agents.worker_runs w
         JOIN work.tasks t ON (t.id,t.operation_id,t.organization_id,t.project_id)=(w.task_id,w.operation_id,w.organization_id,w.project_id)
         JOIN agents.worker_definition_versions d ON d.id=w.worker_definition_version_id
@@ -524,6 +537,11 @@ async def _prepare_execution(
           AND (e.id,e.task_version,e.context_package_version_id,e.worker_definition_version_id,e.output_contract_version)=
               (:evaluation,t.row_version,w.context_package_version_id,w.worker_definition_version_id,w.output_contract_version)
           AND e.evaluation_status='COMPLETED' AND e.gate_outcome='READY' AND e.output_contract_hash IS NOT NULL
+          AND (NOT :signed OR (
+              e.ready_snapshot#>>'{snapshot,runtime_readiness_hash}' ~ '^[0-9a-f]{64}$'
+              AND e.ready_snapshot#>>'{snapshot,coordination_run_purpose}'=:request_type
+          ))
+          AND (NOT :handoff OR e.ready_snapshot#>>'{snapshot,handoff_decision_id}'=CAST(:manager AS text))
           AND g.revoked_at IS NULL AND g.policy_version=e.policy_engine_version
           AND e.grant_snapshot_ref->>'id'=g.id::text AND e.grant_snapshot_ref->>'scopeHash'=encode(g.scope_hash,'hex')
           AND g.scope_snapshot->>'budgetProfileVersion'=e.budget_profile_version
@@ -532,7 +550,10 @@ async def _prepare_execution(
           AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluation_events invalidated
                           WHERE invalidated.evaluation_id=e.id AND invalidated.event_type='readiness_evaluation.stale')
         FOR NO KEY UPDATE OF w FOR SHARE OF t,g
-    """), params | {"child_operation": operations, "epic": parent_scope.epic_id, "definition": version_id})).one_or_none()
+    """), params | {
+        "child_operation": operations, "epic": parent_scope.epic_id, "definition": version_id,
+        "signed": assigned is not None, "request_type": parent.request_type, "handoff": handoff,
+    })).one_or_none()
     if child is None:
         raise _unavailable()
     try:
@@ -545,6 +566,15 @@ async def _prepare_execution(
         output_schema = OutputSchemaRef.model_validate({"schemaId": child.output_schema_id, "schemaVersion": child.output_schema_version})
     except ValueError:
         raise _unavailable() from None
+    if assigned is not None:
+        if not isinstance(child.plan_item_id, str) or not all(criterion.mandatory for criterion in request.acceptance_criteria):
+            raise _unavailable()
+        expected_methods = {
+            f"{child.plan_item_id}:{number}": criterion.verification_method
+            for number, criterion in enumerate(request.acceptance_criteria, 1)
+        }
+        if child.verification_methods != expected_methods:
+            raise _unavailable()
     context = await ContextRepository(session).load(scope.organization_id, scope.project_id, child.context_package_version_id)
     if len(set(grant.resources)) != len(grant.resources) or set(grant.resources) != set(worker_context_resources(context)):
         raise _unavailable()
@@ -575,7 +605,10 @@ async def _prepare_execution(
         candidate, derivative, child.lease_id, bytes(child.scope_hash), tuple(sorted(grant.resources)), tuple(sorted(grant.actions)),
         child.policy_version, parent.correlation_id, authority_expires_at,
     )
-    return prepared, request, source, await _live_time(session, authority_expires_at)
+    now = await _live_time(session, authority_expires_at)
+    if not request.requested_at <= source.received_at <= now or now - source.received_at >= limits.max_request_age:
+        raise _unavailable()
+    return prepared, request, source, now
 
 
 async def bind_coordination_execution(
@@ -701,6 +734,10 @@ async def _audit_execution_denied(session: AsyncSession, result: CoordinationExe
     if prior_allow is None:
         decision_id = await _record_policy_coordination_decision(session, CoordinationPolicyObservation(candidate.manager, denied.decision))
         decision_ref = {"policyDecisionId": str(decision_id)}
+        if result.run_purpose is CoordinationType.HANDOFF:
+            cancelled_event = await _retire_denied_handoff_candidate(session, result, prepared, decision_id)
+            if cancelled_event is not None:
+                decision_ref["candidateCancelledEventId"] = str(cancelled_event)
     else:
         decision_ref = {"priorAllowDecisionId": str(prior_allow)}
     await SqlAuditWriter(session).write(AuditRecord(
@@ -713,3 +750,65 @@ async def _audit_execution_denied(session: AsyncSession, result: CoordinationExe
                  "grantScopeHash": prepared.grant_scope_hash.hex(), "policyAuthorityId": str(denied.authority_id),
                  "policyExpiresAt": denied.expires_at.isoformat(), **decision_ref},
     ))
+
+
+async def _retire_denied_handoff_candidate(
+    session: AsyncSession, result: CoordinationExecutionRef, prepared: PreparedCoordinationExecution, decision_id: UUID,
+) -> UUID | None:
+    """Reconcile the reserved successor while the final admission locks are held."""
+    manager = prepared.candidate.manager
+    scope = manager.request.scope
+    child = result.child_worker_run_id
+    cause = await session.scalar(text("""
+        SELECT denial.decision_event_id FROM agents.worker_coordination_policy_decisions denial
+        WHERE (denial.organization_id,denial.project_id,denial.source_worker_run_id,denial.request_id,denial.manager_decision_id,denial.id)=
+            (:org,:project,:run,:request,:manager,:decision)
+          AND denial.effect='DENY'
+    """), scope.params() | {"request": result.coordination_request_id, "manager": manager.id, "decision": decision_id})
+    if cause is None:
+        return None
+    return await cancel_unstarted_handoff_candidate(
+        session, organization_id=scope.organization_id, project_id=scope.project_id, operation_id=scope.operation_id,
+        child_id=child, correlation_id=prepared.correlation_id, cause=cause,
+    )
+
+
+async def cancel_unstarted_handoff_candidate(
+    session: AsyncSession, *, organization_id: UUID, project_id: UUID, operation_id: UUID,
+    child_id: UUID, correlation_id: UUID, cause: UUID,
+) -> UUID | None:
+    """Apply a verified reservation outcome under the caller's Operation lock."""
+    params = {"org": organization_id, "project": project_id, "operation": operation_id, "child": child_id}
+    locked = await session.scalar(text("""
+        SELECT id FROM agents.worker_runs child
+        WHERE (child.organization_id,child.project_id,child.operation_id,child.id)=(:org,:project,:operation,:child)
+          AND child.status IN ('WAITING_FOR_GATE','QUEUED')
+          AND child.started_at IS NULL AND child.started_with_readiness_evaluation_id IS NULL
+          AND child.derived_from_worker_run_id IS NULL AND child.derivation_reason IS NULL AND child.result_ref IS NULL
+        FOR NO KEY UPDATE
+    """), params)
+    if locked is None:
+        return None
+    # Check after acquiring the Run lock so any dispatch or completed first-start
+    # that committed while acquiring it is visible under READ COMMITTED.
+    if await session.scalar(text("""
+        SELECT EXISTS (SELECT 1 FROM platform.worker_dispatch_assignments WHERE worker_run_id=:child)
+            OR EXISTS (SELECT 1 FROM agents.worker_coordination_executions WHERE child_worker_run_id=:child)
+            OR EXISTS (SELECT 1 FROM agents.worker_results WHERE worker_run_id=:child)
+            OR EXISTS (SELECT 1 FROM governance.worker_result_reviews WHERE reviewer_worker_run_id=:child OR source_worker_run_id=:child)
+    """), params):
+        return None
+    runs = WorkerRunRepository(session)
+    run = await runs.get(child_id)
+    if run is None:
+        raise _unavailable()
+    await session.execute(text("""
+        UPDATE execution.worker_run_grants SET revoked_at=clock_timestamp()
+        WHERE (organization_id,project_id,worker_run_id)=(:org,:project,:child) AND revoked_at IS NULL
+    """), params)
+    cancelled = await runs.transition(run, "CANCELLED", EventSpec(
+        "worker_run.cancelled", 1, "SYSTEM", correlation_id, (DOMAIN_DESTINATION,),
+        {"cancellationOutcome": "CANCELLED", "sideEffectRefs": []}, causation_id=cause,
+        from_status=run.status, to_status="CANCELLED",
+    ))
+    return cancelled.event_id

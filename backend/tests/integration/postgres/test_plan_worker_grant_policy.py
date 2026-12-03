@@ -12,16 +12,18 @@ from ai_res.application.plan_execution import PLAN_TASKS_MATERIALIZED, create_ap
 from ai_res.application.plan_primary_preparation import prepare_plan_primary_candidate
 from ai_res.application.plan_task_preparation import prepare_plan_task_page
 from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
+from ai_res.application.platform_control import PlatformOperationCommand, PlatformOperationControl
 from ai_res.application.tools import project_tool_registry
 from ai_res.db.session import create_session_factory
 from ai_res.modules.context.repository import ContextRepository
+from ai_res.modules.iam.platform_credentials import PlatformAction, VerifiedPlatformCredential
 from ai_res.modules.operations.execution_authority import OperationAssignments
 from ai_res.modules.operations.repository import OperationRepository
 from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot, PlanVersionRepository
 from ai_res.modules.tasks.repository import NewEpic, TaskRepository
 from ai_res.modules.tools.contracts import ToolLimits
 from ai_res.modules.worker_runs.repository import WorkerRunRepository
-from ai_res.orchestration.contracts import PLAN_WORKFLOW_CONTRACT_VERSION
+from ai_res.orchestration.contracts import PLAN_WORKFLOW_CONTRACT_VERSION, workflow_id_for
 from ai_res.platform.clock import utc_now
 from ai_res.platform.ports import Effect, PolicyDecision, PolicyRequest, Principal, ServiceName
 
@@ -41,7 +43,9 @@ from .test_worker_reviews import qa_context_for_test
 pytestmark = pytest.mark.postgres
 
 
-async def _policy_fixture(world, engine_for, *, context_item_count=1, definition_version_id=WDV, fixture_number=1, expected_output=None):  # noqa: F811
+async def _policy_fixture(world, engine_for, *, context_item_count=1, definition_version_id=WDV, fixture_number=1,  # noqa: F811
+                          expected_output=None, start_plan=None, namespace="grant-policy-test", require_independent_qa=False,
+                          delegated_item=None):
     engine = engine_for("ai_res_api")
     email = f"grant-policy-{fixture_number}@example.test"
     with world.connect() as connection:
@@ -55,11 +59,12 @@ async def _policy_fixture(world, engine_for, *, context_item_count=1, definition
     async with tenant_uow(engine) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
         tasks = TaskRepository(uow.session)
-        epic = await tasks.create_epic(NewEpic(ORG_A, PRJ_A, "Grant Plan", "ACTIVE"))
+        epic = delegated_item[0] if delegated_item else await tasks.create_epic(NewEpic(ORG_A, PRJ_A, "Grant Plan", "ACTIVE"))
         plans = PlanVersionRepository(uow.session)
         plan, digest = await plans.propose(ORG_A, PRJ_A, epic, PlanSnapshot(
             goal="Authorize a primary grant", entries=(item,), items=(
-                PlanItemSpec(id=item, title="Review", task_type="ANALYSIS", expected_output=expected_output, acceptance_criteria=("Evidence",)),
+                PlanItemSpec(id=item, title="Review", task_type="ANALYSIS", expected_output=expected_output, acceptance_criteria=("Evidence",),
+                             delegated_coordination=None if delegated_item is None else delegated_item[1]),
             ),
         ))
         approval = await plans.decide(
@@ -68,35 +73,56 @@ async def _policy_fixture(world, engine_for, *, context_item_count=1, definition
             PolicyDecisionFactory.allow("approval-policy"), decision="APPROVE", approved=frozenset({item}), comment=None,
         )
         operation = await prepare_plan_execution(
-            uow.session, ORG_A, PRJ_A, plan, approval, uuid4(), dispatch_namespace="grant-policy-test",
-            workflow_contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
+            uow.session, ORG_A, PRJ_A, plan, approval, uuid4(), dispatch_namespace=namespace,
+            workflow_contract_version=PLAN_WORKFLOW_CONTRACT_VERSION, require_independent_qa=require_independent_qa,
         )
-        assignment = await uow.session.scalar(text("""
-            UPDATE platform.operation_execution_assignments SET start_admitted=true WHERE operation_id=:operation RETURNING id
-        """), {"operation": operation})
-        assert await OperationAssignments(uow.session).bind_run(assignment, operation, workflow_run)
+        if start_plan is None:
+            assignment = await uow.session.scalar(text("""
+                UPDATE platform.operation_execution_assignments SET start_admitted=true WHERE operation_id=:operation RETURNING id
+            """), {"operation": operation})
+            assert await OperationAssignments(uow.session).bind_run(assignment, operation, workflow_run)
+    if start_plan is not None:
+        assignment, workflow_run = await start_plan(operation)
+    async with tenant_uow(engine) as uow:
+        await uow.with_tenant(ORG_A, PRJ_A)
+        tasks = TaskRepository(uow.session)
         operations = OperationRepository(uow.session)
         for status, event in (("QUEUED", "operation.queued"), ("RUNNING", "operation.started")):
             current = await operations.get(operation)
             assert current is not None
             await operations.transition(current, status, spec(event))
-        task = await tasks.get_task(await create_approved_task(uow.session, operation, item))
-        assert task is not None
-        current = await operations.get(operation)
-        assert current is not None
-        correlation = await uow.session.scalar(text("""
-            SELECT correlation_id FROM platform.operation_execution_assignments WHERE id=:id
-        """), {"id": assignment})
-        await operations.transition(current, "WAITING_FOR_DEPENDENCY", replace(spec(
-            "operation.waiting_for_dependency", actor_type="MANAGER", reason_code=PLAN_TASKS_MATERIALIZED,
-            from_status="RUNNING", to_status="WAITING_FOR_DEPENDENCY",
-        ), correlation_id=correlation))
+        if delegated_item is None:
+            task = await tasks.get_task(await create_approved_task(uow.session, operation, item))
+            assert task is not None
+            current = await operations.get(operation)
+            assert current is not None
+            correlation = await uow.session.scalar(text("""
+                SELECT correlation_id FROM platform.operation_execution_assignments WHERE id=:id
+            """), {"id": assignment})
+            await operations.transition(current, "WAITING_FOR_DEPENDENCY", replace(spec(
+                "operation.waiting_for_dependency", actor_type="MANAGER", reason_code=PLAN_TASKS_MATERIALIZED,
+                from_status="RUNNING", to_status="WAITING_FOR_DEPENDENCY",
+            ), correlation_id=correlation))
         context_id, evidence = await qa_context_for_test(world, uow.session, number=fixture_number, item_count=context_item_count)
         context = await ContextRepository(uow.session).load(ORG_A, PRJ_A, context_id)
-    await prepare_plan_task_page(create_session_factory(engine), ORG_A, PRJ_A, namespace="grant-policy-test", page_size=1)
+    if delegated_item is not None:
+        control = PlatformOperationControl(create_session_factory(engine_for("ai_res_platform_api")), failure_codes=frozenset())
+        command = PlatformOperationCommand(operation, workflow_id_for(operation), workflow_run, PlatformAction.MATERIALIZE_PLAN_TASKS)
+        state = await control.execute(
+            VerifiedPlatformCredential(ServiceName.MANAGER_RUNTIME, assignment, uuid4(), utc_now() + timedelta(seconds=20)),
+            command, uuid4(),
+        )
+        assert state.status == "WAITING_FOR_DEPENDENCY"
+        with world.connect() as connection:
+            task_id, = connection.execute(
+                "SELECT task_id FROM work.plan_item_tasks WHERE (operation_id,item_id)=(%s,%s)", (operation, item),
+            ).fetchone()
+    else:
+        task_id = task.id
+    await prepare_plan_task_page(create_session_factory(engine), ORG_A, PRJ_A, namespace=namespace, page_size=1)
     async with tenant_uow(engine) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
-        task = await TaskRepository(uow.session).get_task(task.id)
+        task = await TaskRepository(uow.session).get_task(task_id)
         assert task is not None and task.status == "READY"
     decision = {
         "decisionId": str(uuid4()), "planItemId": str(item), "planVersionId": str(plan), "planHash": digest.hex(),

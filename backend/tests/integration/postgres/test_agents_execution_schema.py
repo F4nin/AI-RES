@@ -120,7 +120,7 @@ def test_audits_clean_and_tables_exist(world):
         "execution.worker_run_grants", "execution.worker_run_budgets", "execution.worker_budget_reservations",
         "execution.worker_budget_settlements", "execution.product_model_budget_reservations", "execution.product_model_budget_settlements",
         "execution.worker_result_input_scopes", "execution.worker_result_submission_receipts", "execution.worker_notice_submission_receipts",
-        "execution.assigned_worker_model_hold_bindings",
+        "execution.assigned_worker_model_hold_bindings", "execution.consultation_disclosure_grants",
     }
 
 

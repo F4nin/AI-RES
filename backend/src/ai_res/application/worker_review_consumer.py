@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.reconcile_scheduler import BoundStartSchedule
 from ai_res.application.worker_reviews import record_independent_review
+from ai_res.application.worker_verification import _independent_evidence
 from ai_res.db.session import UnitOfWork
+from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION
+from ai_res.modules.worker_runs.repository import WorkerRunRepository
 from ai_res.modules.worker_verification.decision import IndependentReview
 from ai_res.platform.problems import ErrorCode, ProblemError
 
@@ -37,18 +41,22 @@ _SUBMISSIONS = """
       AND w.derivation_reason='INDEPENDENT_REVIEW' AND w.derived_from_worker_run_id=review.source_worker_run_id
       AND s.qa_envelope->>'runPurpose'='INDEPENDENT_QA' AND s.qa_envelope->>'reviewId'=review.id::text
       AND p.namespace=:namespace AND p.workflow_type='PlanExecutionWorkflow' AND p.workflow_contract_version=2
-      AND p.start_admitted AND p.workflow_run_id IS NOT NULL
+      AND p.start_admitted AND p.workflow_run_id IS NOT NULL AND p.revoked_at IS NULL
       AND e.event_type='worker_run.result_submitted' AND e.schema_version=1 AND e.actor_type='WORKER' AND e.actor_id=w.id
       AND e.correlation_id=p.correlation_id AND result.payload->>'resultStatus'='COMPLETED'
+      AND w.result_ref->>'id'=result.id::text AND result.contract_version=w.output_contract_version
       AND e.data->>'resultRef'=result.id::text AND e.data->>'outputContractVersion'=result.contract_version
       AND e.data->>'contentChecksum'=encode(result.payload_hash,'hex')
 """
 _READ = text("""
-    SELECT review.id AS review_id,w.id AS reviewer_run_id,result.id AS result_id,e.correlation_id
-""" + _SUBMISSIONS + " AND e.event_id=:event")
+    SELECT review.id AS review_id,w.id AS reviewer_run_id,w.operation_id,result.id AS result_id,e.correlation_id
+""" + _SUBMISSIONS + " AND e.event_id=:event FOR SHARE OF p")
 _PAGE_FILTER = """
       AND (CAST(:after AS uuid) IS NULL OR e.event_id>:after)
-      AND NOT EXISTS (SELECT 1 FROM governance.worker_review_findings f WHERE f.review_id=review.id)
+      AND w.status IN ('RESULT_SUBMITTED','VALIDATING')
+      AND EXISTS (SELECT 1 FROM operations.operations op
+          WHERE (op.organization_id,op.project_id,op.id)=(w.organization_id,w.project_id,w.operation_id)
+            AND op.status IN ('RUNNING','WAITING_FOR_DEPENDENCY'))
     ORDER BY e.event_id
     LIMIT :limit
 """
@@ -59,16 +67,50 @@ _PAGE = text("SELECT e.event_id" + _SUBMISSIONS + _PAGE_FILTER)  # noqa: S608
 async def record_submitted_qa_review(
     session: AsyncSession, event_id: UUID, *, organization_id: UUID, project_id: UUID, namespace: str,
 ) -> IndependentReview | None:
-    """Use the tenant UoW and the immutable Review finding as the replay fence."""
-    candidate = (await session.execute(_READ, {
-        "event": event_id, "org": organization_id, "project": project_id, "namespace": namespace,
-    })).one_or_none()
+    """Validate the admitted QA result and request semantic review in the same UoW."""
+    params = {"event": event_id, "org": organization_id, "project": project_id, "namespace": namespace}
+    candidate = (await session.execute(_READ, params)).one_or_none()
     if candidate is None:
         return None
-    return await record_independent_review(
+    # Keep the same parent → Operation → Run lock order as result acceptance.
+    if await session.scalar(text("""
+        SELECT id FROM operations.operations
+        WHERE (organization_id,project_id,id)=(:org,:project,:operation)
+          AND status IN ('RUNNING','WAITING_FOR_DEPENDENCY')
+        FOR NO KEY UPDATE
+    """), params | {"operation": candidate.operation_id}) is None:
+        return None
+    status = await session.scalar(text("""
+        SELECT status FROM agents.worker_runs
+        WHERE (organization_id,project_id,operation_id,id)=(:org,:project,:operation,:run)
+          AND result_ref->>'id'=:result
+        FOR NO KEY UPDATE
+    """), params | {"operation": candidate.operation_id, "run": candidate.reviewer_run_id, "result": str(candidate.result_id)})
+    if status not in {"RESULT_SUBMITTED", "VALIDATING", "REVIEW_PENDING"}:
+        return None
+    finding = await record_independent_review(
         session, review_id=candidate.review_id, reviewer_run_id=candidate.reviewer_run_id,
         reviewer_result_id=candidate.result_id, correlation_id=candidate.correlation_id,
     )
+    if status == "REVIEW_PENDING":
+        return finding
+    if await _independent_evidence(session, finding.assignment.target, finding.assignment.review_id) != finding:
+        raise ProblemError(ErrorCode.ACCESS_DENIED, "The exact QA evidence is no longer available.")
+    runs = WorkerRunRepository(session)
+    run = await runs.get(candidate.reviewer_run_id)
+    assert run is not None
+    if run.status == "RESULT_SUBMITTED":
+        await runs.transition(run, "VALIDATING", EventSpec(
+            "worker_run.validation_completed", 1, "SYSTEM", candidate.correlation_id, (DOMAIN_DESTINATION,),
+            causation_id=event_id, from_status="RESULT_SUBMITTED", to_status="VALIDATING",
+        ))
+        run = await runs.get(candidate.reviewer_run_id)
+        assert run is not None
+    await runs.transition(run, "REVIEW_PENDING", EventSpec(
+        "worker_run.review_requested", 1, "SYSTEM", candidate.correlation_id, (DOMAIN_DESTINATION,),
+        causation_id=event_id, from_status="VALIDATING", to_status="REVIEW_PENDING",
+    ))
+    return finding
 
 
 async def process_worker_review_page(

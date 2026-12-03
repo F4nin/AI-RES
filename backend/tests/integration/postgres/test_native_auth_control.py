@@ -316,8 +316,20 @@ async def test_native_worker_schedule_checks_exact_live_authority(world, engine_
         assert (await check(failed, action=check_reply))[0].status_code == 403
         assert (await check(heartbeat, action=check_reply))[0].status_code == 403
         assert (await check(issued | {"identity": "ai-res-manager-runtime"}, action=register))[0].status_code == 422
-        duplicate, identical = await gather(check(issued, action=register), check(issued, action=register))
+        native_start = {"requestId": str(uuid4()), "stamp": 0}
+        exact_issuance = issued | {"nativeStart": native_start}
+        invalid_stamp = exact_issuance | {"nativeStart": native_start | {"stamp": -1}}
+        assert (await check(invalid_stamp, action=register))[0].status_code == 422
+        duplicate, identical = await gather(check(exact_issuance, action=register), check(exact_issuance, action=register))
         assert duplicate[0].status_code == identical[0].status_code == 204
+        for mismatch in ({"requestId": str(uuid4())}, {"stamp": 1}):
+            changed = exact_issuance | {"nativeStart": native_start | mismatch}
+            assert (await check(changed, action=register))[0].status_code == 403
+        assert (await check(issued, action=register))[0].status_code == 204
+        with world.connect() as connection:
+            assert connection.execute("""
+                SELECT native_start_request_id,native_start_stamp FROM platform.worker_activity_receipts WHERE token_digest=%s
+            """, (bytes.fromhex(issued["tokenSha256"]),)).fetchone() == (UUID(native_start["requestId"]), 0)
         await check_policy_refusals(issued["tokenSha256"])
         attempt, used = await authorize_input(issued["tokenSha256"])
         assert isinstance(attempt, AuthorizedWorkerFirstInput)
@@ -410,6 +422,9 @@ async def test_native_worker_schedule_checks_exact_live_authority(world, engine_
                 "digest": bytes.fromhex(retry["tokenSha256"]),
             }) is True
             await start_blocked_input(concurrent, uow.session, attempt, expected_error=ErrorCode.RESOURCE_NOT_FOUND)
+        # A legacy receipt remains valid for ordinary retries, but a
+        # subsequent request cannot attach native start metadata to it.
+        assert (await check(retry | {"nativeStart": {"requestId": str(uuid4()), "stamp": 0}}, action=register))[0].status_code == 403
         conflicting = retry | {"tokenSha256": "33" * 32}
         retries = await gather(check(retry, action=register), check(conflicting, action=register))
         assert [reply.status_code for reply, _ in retries] == [204, 403]

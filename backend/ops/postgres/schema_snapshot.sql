@@ -7,6 +7,7 @@
 -- ROLE ai_res_auditor_group NOLOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
 -- ROLE ai_res_backup LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
 -- ROLE ai_res_checkpointer_group NOLOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+-- ROLE ai_res_consultation_operator NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
 -- ROLE ai_res_consumer_group NOLOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
 -- ROLE ai_res_event_consumer LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS SET idle_in_transaction_session_timeout=30s, lock_timeout=2s, search_path=pg_catalog, statement_timeout=15s
 -- ROLE ai_res_migrator LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
@@ -438,7 +439,7 @@ ALTER FUNCTION agents.count_outstanding_worker_coordination(org_ref uuid, projec
 CREATE FUNCTION agents.guard_coordination_execution_facts() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog'
-    AS $$
+    AS $_$
         DECLARE authority_deadline timestamptz;
         BEGIN
             PERFORM 1 FROM operations.operations o
@@ -490,7 +491,40 @@ CREATE FUNCTION agents.guard_coordination_execution_facts() RETURNS trigger
               AND (m.id,m.approved_child_run_id,p.id,p.manager_decision_id,p.effect,p.policy_version)=
                   (NEW.manager_decision_id,child.id,NEW.policy_decision_id,m.id,'ALLOW',cg.policy_version)
               AND ((NEW.run_purpose='CONSULTATION' AND m.outcome='APPROVE') OR
-                   (NEW.run_purpose='DELEGATED_SUBTASK' AND m.outcome='CONVERT_TO_TASK' AND ct.id<>st.id))
+                   (NEW.run_purpose='DELEGATED_SUBTASK' AND m.outcome='CONVERT_TO_TASK' AND ct.id<>st.id) OR
+                   (NEW.run_purpose='HANDOFF' AND m.outcome='APPROVE' AND NEW.handoff_disposition_ref=m.handoff_disposition_ref
+                       AND parent.operation_id=child.operation_id AND ct.id=st.id AND child.attempt_number>parent.attempt_number
+                       AND child.status='WAITING_FOR_GATE'
+                       AND ce.ready_snapshot#>>'{snapshot,coordination_run_purpose}'='HANDOFF'
+                       AND ce.ready_snapshot#>>'{snapshot,handoff_decision_id}'=m.id::text
+                       AND ce.ready_snapshot#>>'{snapshot,runtime_readiness_hash}' ~ '^[0-9a-f]{64}$'
+                       AND EXISTS (
+                           SELECT 1 FROM platform.operation_execution_assignments assignment
+                           JOIN platform.worker_dispatch_assignments dispatch ON
+                               (dispatch.operation_assignment_id,dispatch.worker_run_id,dispatch.evaluation_id,dispatch.grant_id)=
+                               (assignment.id,parent.id,se.id,sg.id)
+                           WHERE (assignment.organization_id,assignment.project_id,assignment.operation_id,assignment.id)=
+                                 (parent.organization_id,parent.project_id,parent.operation_id,m.manager_id)
+                             AND (parent.workflow_id,parent.workflow_run_id)=
+                                 (assignment.workflow_id,assignment.workflow_run_id::text)
+                             AND assignment.workflow_id='operation-'||parent.operation_id::text
+                             AND (assignment.workflow_type,assignment.workflow_contract_version,assignment.task_queue)=
+                                 ('PlanExecutionWorkflow',2,'ai-res-manager')
+                             AND assignment.start_admitted AND assignment.revoked_at IS NULL
+                             AND assignment.allowed_actions @> ARRAY[
+                                 'manager.record_coordination_decision','plan.read_worker_readiness_input','plan.record_worker_readiness']
+                           FOR SHARE OF assignment NOWAIT
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agents.worker_coordination_manager_decisions later
+                           JOIN agents.worker_coordination_requests other
+                             ON (other.organization_id,other.project_id,other.source_worker_run_id,other.id)=
+                                (later.organization_id,later.project_id,later.source_worker_run_id,later.request_id)
+                           WHERE (later.organization_id,later.project_id,later.source_worker_run_id)=
+                                 (m.organization_id,m.project_id,m.source_worker_run_id)
+                             AND later.id<>m.id AND later.decided_at>=m.decided_at
+                             AND later.handoff_disposition_ref=later.id AND later.outcome='APPROVE' AND other.request_type='HANDOFF'
+                       )))
               AND so.status='RUNNING' AND co.status='RUNNING'
               AND parent.status='RUNNING' AND parent.started_at IS NOT NULL AND parent.latest_readiness_evaluation_id=se.id
               AND child.status IN ('WAITING_FOR_GATE','QUEUED') AND child.started_at IS NULL
@@ -538,7 +572,7 @@ CREATE FUNCTION agents.guard_coordination_execution_facts() RETURNS trigger
                     USING ERRCODE='integrity_constraint_violation';
             END IF;
             RETURN NEW;
-        END $$;
+        END $_$;
 
 ALTER FUNCTION agents.guard_coordination_execution_facts() OWNER TO ai_res_owner;
 
@@ -992,9 +1026,61 @@ CREATE FUNCTION audit.authorize_assigned_delivery(row_ref uuid, owner_ref text, 
             ELSE
                 SELECT e.* INTO leased FROM audit.outbox_events e
                 WHERE e.id=row_ref AND e.status='IN_FLIGHT' AND e.lease_owner=owner_ref
-                  AND e.attempt_count=attempt AND e.replay_count=generation AND e.dispatch_namespace=namespace_ref
-                  AND e.dispatch_assignment_id IS NOT NULL AND e.lease_until>clock_timestamp()
-                  AND e.destination IN ('orchestration.operation-start','orchestration.operation-cancel')
+                  AND e.attempt_count=attempt AND e.replay_count=generation AND e.lease_until>clock_timestamp()
+                  AND (
+                      (e.dispatch_namespace=namespace_ref AND e.dispatch_assignment_id IS NOT NULL
+                       AND e.destination IN ('orchestration.operation-start','orchestration.operation-cancel'))
+                      OR (
+                          e.handoff_namespace=namespace_ref AND e.handoff_assignment_id IS NOT NULL
+                          AND e.destination='orchestration.worker-handoff-cancel'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM platform.operation_execution_assignments p
+                              JOIN platform.worker_dispatch_assignments d ON d.operation_assignment_id=p.id
+                              WHERE (p.organization_id,p.project_id,p.operation_id,p.id,p.namespace,d.worker_run_id)=
+                                  (e.organization_id,e.project_id,e.handoff_operation_id,e.handoff_assignment_id,
+                                   e.handoff_namespace,e.aggregate_id)
+                              AND (
+                                  platform.matches_handoff_source_stop(
+                                      p.operation_id,p.workflow_run_id,p.namespace,e.event_id,d.worker_run_id,d.id,NULL,NULL,NULL
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM agents.worker_run_events settled
+                                      JOIN agents.worker_runs source ON source.id=settled.worker_run_id
+                                      JOIN agents.worker_run_events requested ON (requested.worker_run_id,requested.event_id)=
+                                          (source.id,e.event_id)
+                                      WHERE settled.worker_run_id=e.aggregate_id AND settled.causation_id=requested.event_id
+                                        AND (source.organization_id,source.project_id,source.operation_id)=
+                                            (p.organization_id,p.project_id,p.operation_id)
+                                        AND source.status='CANCELLED'
+                                        AND (source.workflow_id,source.workflow_run_id,source.started_with_readiness_evaluation_id)=
+                                            (p.workflow_id,p.workflow_run_id::text,d.evaluation_id)
+                                        AND (requested.event_type,requested.reason_code,requested.from_status,requested.to_status)=
+                                            ('worker_run.cancel_requested','HANDOFF_SUCCESSOR_STARTED','RUNNING','CANCEL_REQUESTED')
+                                        AND (settled.event_type,settled.from_status,settled.to_status)=
+                                            ('worker_run.cancelled','CANCEL_REQUESTED','CANCELLED')
+                                        AND (e.envelope#>>'{data,operationId}',e.envelope#>'{data,refs}')=(
+                                            p.operation_id::text,jsonb_build_array(
+                                                jsonb_build_object('resourceType','OPERATION_EXECUTION_ASSIGNMENT','resourceId',p.id,
+                                                                   'versionId',p.workflow_run_id),
+                                                jsonb_build_object('resourceType','WORKER_DISPATCH_ASSIGNMENT','resourceId',d.id)
+                                            )
+                                        )
+                                  )
+                                  OR (
+                                      audit.handoff_stop_observed(e.event_id,p.id) AND EXISTS (
+                                          SELECT 1 FROM agents.worker_runs source WHERE source.id=d.worker_run_id
+                                            AND (source.organization_id,source.project_id,source.operation_id)=
+                                                (p.organization_id,p.project_id,p.operation_id)
+                                            AND (source.workflow_id,source.workflow_run_id,source.started_with_readiness_evaluation_id)=
+                                                (p.workflow_id,p.workflow_run_id::text,d.evaluation_id)
+                                            AND source.status IN ('FAILED','TIMED_OUT')
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
                 FOR SHARE OF e;
                 result := CASE
                     WHEN credential_expires<=clock_timestamp() THEN 'EXPIRED_OR_REPLAY'
@@ -1004,10 +1090,15 @@ CREATE FUNCTION audit.authorize_assigned_delivery(row_ref uuid, owner_ref text, 
             END IF;
             INSERT INTO platform.platform_auth_events(id,correlation_id,reason,action)
             VALUES (gen_random_uuid(),request_correlation,result,'AUTHORIZE_ASSIGNED_DELIVERY');
-            IF result <> 'AUTHORIZED' THEN leased := NULL; END IF;
+            IF result <> 'AUTHORIZED' THEN
+                leased := NULL;
+            ELSIF leased.handoff_assignment_id IS NOT NULL
+                  AND audit.handoff_stop_observed(leased.event_id,leased.handoff_assignment_id) THEN
+                result := 'CONFIRMED_STOP';
+            END IF;
             RETURN QUERY SELECT result,leased.id,leased.event_id,leased.destination,leased.aggregate_type,leased.aggregate_id,
                 leased.aggregate_sequence,leased.event_type,leased.schema_version,leased.envelope,leased.attempt_count,
-                leased.replay_count,leased.dispatch_namespace,leased.lease_until;
+                leased.replay_count,coalesce(leased.dispatch_namespace,leased.handoff_namespace),leased.lease_until;
         END $$;
 
 ALTER FUNCTION audit.authorize_assigned_delivery(row_ref uuid, owner_ref text, attempt integer, generation integer, namespace_ref text, request_nonce uuid, credential_expires timestamp with time zone, request_correlation uuid) OWNER TO ai_res_owner;
@@ -1027,6 +1118,23 @@ CREATE FUNCTION audit.guard_assigned_start_quarantine() RETURNS trigger
         END $$;
 
 ALTER FUNCTION audit.guard_assigned_start_quarantine() OWNER TO ai_res_owner;
+
+CREATE FUNCTION audit.handoff_stop_observed(cancellation_ref uuid, assignment_ref uuid) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog'
+    AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM platform.operation_execution_assignments p
+                JOIN platform.task_issuance_receipts observed
+                  ON (observed.operation_id,observed.workflow_run_id,observed.namespace)=
+                     (p.operation_id,p.workflow_run_id,p.namespace)
+                WHERE p.id=assignment_ref
+                  AND (observed.principal,observed.queue,observed.task_kind)=('MANAGER_RUNTIME','ai-res-manager','WORKFLOW')
+                  AND observed.token_digest=sha256(convert_to('ai-res/handoff-source-stopped/v1:'||cancellation_ref::text,'UTF8'))
+            )
+        $$;
+
+ALTER FUNCTION audit.handoff_stop_observed(cancellation_ref uuid, assignment_ref uuid) OWNER TO ai_res_owner;
 
 CREATE FUNCTION audit.inspect_assigned_start_replay(operation_ref uuid) RETURNS TABLE(event_id uuid, replay_count integer)
     LANGUAGE sql SECURITY DEFINER
@@ -1049,6 +1157,65 @@ CREATE FUNCTION audit.inspect_assigned_start_replay(operation_ref uuid) RETURNS 
         $$;
 
 ALTER FUNCTION audit.inspect_assigned_start_replay(operation_ref uuid) OWNER TO ai_res_owner;
+
+CREATE FUNCTION audit.requeue_handoff_with_stop_proof() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        DECLARE
+            route_id uuid;
+        BEGIN
+            IF TG_TABLE_SCHEMA='platform' THEN
+                -- Take the same row lock as quarantine, including for IN_FLIGHT rows.
+                -- One trigger then sees both committed facts regardless of arrival order.
+                SELECT e.id INTO route_id
+                FROM platform.operation_execution_assignments p
+                JOIN audit.outbox_events e ON e.handoff_assignment_id=p.id
+                WHERE (p.operation_id,p.workflow_run_id,p.namespace)=(NEW.operation_id,NEW.workflow_run_id,NEW.namespace)
+                  AND e.handoff_namespace IS NOT NULL AND NOT e.handoff_proof_requeued
+                  AND e.status IN ('PENDING','IN_FLIGHT','QUARANTINED')
+                  AND NEW.token_digest=sha256(convert_to('ai-res/handoff-source-stopped/v1:'||e.event_id::text,'UTF8'))
+                FOR UPDATE OF e;
+            ELSIF audit.handoff_stop_observed(NEW.event_id,NEW.handoff_assignment_id) THEN
+                route_id := NEW.id;
+            END IF;
+            UPDATE audit.outbox_events
+            SET status='PENDING',attempt_count=0,available_at=clock_timestamp(),
+                replay_count=replay_count+1,handoff_proof_requeued=true
+            WHERE id=route_id AND status='QUARANTINED' AND NOT handoff_proof_requeued;
+            RETURN NULL;
+        END $$;
+
+ALTER FUNCTION audit.requeue_handoff_with_stop_proof() OWNER TO ai_res_owner;
+
+CREATE FUNCTION audit.set_handoff_outbox_route() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        BEGIN
+            SELECT p.operation_id,p.id,p.namespace
+            INTO NEW.handoff_operation_id,NEW.handoff_assignment_id,NEW.handoff_namespace
+            FROM platform.operation_execution_assignments p
+            JOIN platform.worker_dispatch_assignments d ON d.operation_assignment_id=p.id
+            WHERE (p.organization_id,p.project_id,d.worker_run_id)=(NEW.organization_id,NEW.project_id,NEW.aggregate_id)
+              AND p.workflow_type='PlanExecutionWorkflow' AND p.workflow_contract_version=2
+              AND p.start_admitted AND p.revoked_at IS NULL AND p.workflow_run_id IS NOT NULL
+              AND (NEW.envelope#>>'{data,operationId}',NEW.envelope#>'{data,refs}')=(
+                  p.operation_id::text,jsonb_build_array(
+                      jsonb_build_object('resourceType','OPERATION_EXECUTION_ASSIGNMENT','resourceId',p.id,'versionId',p.workflow_run_id),
+                      jsonb_build_object('resourceType','WORKER_DISPATCH_ASSIGNMENT','resourceId',d.id)
+                  )
+              );
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'invalid HANDOFF cancellation Outbox route' USING ERRCODE='23514';
+            END IF;
+            NEW.handoff_proof_requeued := false;
+            RETURN NEW;
+        END $$;
+
+ALTER FUNCTION audit.set_handoff_outbox_route() OWNER TO ai_res_owner;
 
 CREATE FUNCTION audit.worker_coordination_completed_outbox() RETURNS trigger
     LANGUAGE plpgsql
@@ -1803,6 +1970,51 @@ CREATE FUNCTION execution.guard_readiness_error_outcome() RETURNS trigger
 
 ALTER FUNCTION execution.guard_readiness_error_outcome() OWNER TO ai_res_owner;
 
+CREATE FUNCTION execution.lock_coordination_input_source(assignment_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid) RETURNS boolean
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        DECLARE
+            source record;
+        BEGIN
+            SELECT source_run.id AS run_id,source_run.operation_id,source_run.task_id,
+                   source_run.worker_definition_version_id,r.source_grant_id,m.manager_id
+            INTO source
+            FROM platform.worker_dispatch_assignments a
+            JOIN agents.worker_coordination_executions b ON (b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)=
+                (a.worker_run_id,a.evaluation_id,a.grant_id)
+            JOIN agents.worker_coordination_requests r
+              ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=
+                 (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+            JOIN agents.worker_coordination_manager_decisions m ON m.id=b.manager_decision_id
+            JOIN agents.worker_runs source_run ON source_run.id=b.parent_worker_run_id
+            WHERE (a.id,a.worker_run_id,a.evaluation_id,a.grant_id)=(assignment_ref,worker_run_ref,evaluation_ref,grant_ref)
+              AND b.run_purpose IN ('CONSULTATION','DELEGATED_SUBTASK');
+            IF NOT FOUND THEN RETURN true; END IF;
+
+            -- Some budget/read callers already hold child locks. Refuse
+            -- contention without waiting in the inverse cross-Operation order.
+            PERFORM 1 FROM platform.operation_execution_assignments p WHERE p.id=source.manager_id FOR SHARE NOWAIT;
+            IF NOT FOUND THEN RETURN false; END IF;
+            PERFORM 1 FROM operations.operations o WHERE o.id=source.operation_id FOR SHARE NOWAIT;
+            IF NOT FOUND THEN RETURN false; END IF;
+            IF NOT pg_try_advisory_xact_lock_shared(
+                hashtextextended('ai_res.worker_definition_lifecycle:'||source.worker_definition_version_id::text,0)
+            ) THEN RETURN false; END IF;
+            PERFORM 1 FROM agents.worker_runs w
+            JOIN work.tasks t ON (t.id,t.organization_id,t.project_id,t.operation_id)=(w.task_id,w.organization_id,w.project_id,w.operation_id)
+            JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
+                (w.organization_id,w.project_id,w.id,source.source_grant_id)
+            WHERE (w.id,w.operation_id,w.task_id,w.worker_definition_version_id)=
+                (source.run_id,source.operation_id,source.task_id,source.worker_definition_version_id)
+            FOR SHARE OF w,t,g NOWAIT;
+            RETURN FOUND;
+        EXCEPTION WHEN lock_not_available THEN
+            RETURN false;
+        END $$;
+
+ALTER FUNCTION execution.lock_coordination_input_source(assignment_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid) OWNER TO ai_res_owner;
+
 CREATE FUNCTION execution.lock_run_for_evaluation() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -1887,6 +2099,12 @@ CREATE FUNCTION execution.matches_assigned_worker_model_dispatch_scope(assignmen
             SELECT locked.* INTO binding FROM platform.lock_worker_input_resume(
                 assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
             ) locked;
+            IF quote ? 'command' THEN
+                SELECT locked.* INTO binding FROM platform.lock_worker_input_resume(
+                    assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,
+                    quote->>'command'
+                ) locked WHERE quote->>'command'='worker_run.call_model';
+            END IF;
             IF NOT FOUND OR binding.result_id IS NOT NULL
               OR current_setting('app.organization_id',true) IS DISTINCT FROM binding.organization_id::text
               OR current_setting('app.project_id',true) IS DISTINCT FROM binding.project_id::text
@@ -1947,6 +2165,137 @@ CREATE FUNCTION execution.matches_assigned_worker_model_dispatch_scope(assignmen
 
 ALTER FUNCTION execution.matches_assigned_worker_model_dispatch_scope(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, quote jsonb, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) OWNER TO ai_res_owner;
 
+CREATE FUNCTION execution.matches_coordination_dispatch_scope(org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, lease_ref uuid, grant_ref uuid, scope_hash_ref bytea, namespace_ref text) RETURNS boolean
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog'
+    AS $_$
+            SELECT NOT EXISTS (
+                SELECT 1 FROM agents.worker_coordination_manager_decisions m
+                WHERE (m.organization_id,m.project_id,m.approved_child_run_id)=(org_ref,project_ref,child_ref)
+            ) OR EXISTS (
+                SELECT 1
+                FROM agents.worker_coordination_executions b
+                JOIN agents.worker_coordination_requests request
+                  ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=
+                     (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+                JOIN agents.worker_coordination_manager_decisions m
+                  ON (m.organization_id,m.project_id,m.source_worker_run_id,m.request_id,m.id)=
+                     (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id,b.manager_decision_id)
+                JOIN execution.readiness_evaluations child_gate ON (child_gate.worker_run_id,child_gate.id)=
+                    (b.child_worker_run_id,b.child_evaluation_id)
+                JOIN agents.worker_runs child ON (child.organization_id,child.project_id,child.id)=
+                    (b.organization_id,b.project_id,b.child_worker_run_id)
+                JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.id)=
+                    (b.organization_id,b.project_id,b.parent_worker_run_id)
+                JOIN operations.operations o ON (o.organization_id,o.project_id,o.id)=
+                    (source.organization_id,source.project_id,source.operation_id)
+                JOIN work.tasks task ON (task.organization_id,task.project_id,task.operation_id,task.id)=
+                    (source.organization_id,source.project_id,source.operation_id,source.task_id)
+                JOIN agents.worker_definition_versions def ON def.id=source.worker_definition_version_id
+                JOIN execution.readiness_evaluations gate ON (gate.worker_run_id,gate.id)=
+                    (source.id,source.started_with_readiness_evaluation_id)
+                JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
+                    (source.organization_id,source.project_id,source.id,request.source_grant_id)
+                JOIN platform.operation_execution_assignments p ON (p.organization_id,p.project_id,p.operation_id,p.id)=
+                    (source.organization_id,source.project_id,source.operation_id,m.manager_id)
+                JOIN platform.worker_dispatch_assignments d ON (d.operation_assignment_id,d.worker_run_id,d.evaluation_id,d.grant_id)=
+                    (p.id,source.id,gate.id,g.id)
+                WHERE (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_lease_id,
+                       b.child_grant_id,b.child_grant_scope_hash)=(org_ref,project_ref,child_ref,evaluation_ref,lease_ref,grant_ref,scope_hash_ref)
+                  AND (b.run_purpose IN ('CONSULTATION','DELEGATED_SUBTASK') OR (
+                      b.run_purpose='HANDOFF' AND request.request_type='HANDOFF' AND m.outcome='APPROVE'
+                      AND (b.handoff_disposition_ref,m.handoff_disposition_ref)=(m.id,m.id)
+                      AND (child.operation_id,child.task_id)=(source.operation_id,source.task_id)
+                      AND child.attempt_number>source.attempt_number AND child.context_package_version_id<>source.context_package_version_id
+                      AND child_gate.ready_snapshot#>>'{snapshot,handoff_decision_id}'=m.id::text
+                      AND p.allowed_actions @> ARRAY[
+                          'manager.record_coordination_decision','plan.read_worker_readiness_input','plan.record_worker_readiness']
+                      AND NOT EXISTS (
+                          SELECT 1 FROM agents.worker_coordination_manager_decisions later
+                          JOIN agents.worker_coordination_requests other_request
+                            ON (other_request.organization_id,other_request.project_id,other_request.source_worker_run_id,other_request.id)=
+                               (later.organization_id,later.project_id,later.source_worker_run_id,later.request_id)
+                          WHERE (later.organization_id,later.project_id,later.source_worker_run_id)=
+                                (m.organization_id,m.project_id,m.source_worker_run_id)
+                            AND later.id<>m.id AND later.decided_at>=m.decided_at AND later.id=later.handoff_disposition_ref
+                            AND later.outcome='APPROVE' AND other_request.request_type='HANDOFF'
+                      )
+                  ))
+                  AND child_gate.ready_snapshot#>>'{snapshot,coordination_run_purpose}'=b.run_purpose
+                  AND child_gate.ready_snapshot#>>'{snapshot,runtime_readiness_hash}' ~ '^[0-9a-f]{64}$'
+                  AND o.status='RUNNING' AND source.status='RUNNING' AND source.started_at IS NOT NULL
+                  AND g.revoked_at IS NULL AND g.scope_snapshot->'actions' ? 'worker_run.store_notice'
+                  AND least(g.expires_at,source.deadline_at,b.policy_expires_at)>clock_timestamp()
+                  AND task.status IN ('READY','SCHEDULED','IN_PROGRESS') AND gate.task_version=task.row_version
+                  AND def.status='ACTIVE' AND (def.input_contract_version,def.output_contract_version)=
+                      (source.input_contract_version,source.output_contract_version)
+                  AND (gate.id,gate.context_package_version_id,gate.worker_definition_version_id,gate.output_contract_version)=
+                      (source.latest_readiness_evaluation_id,source.context_package_version_id,def.id,source.output_contract_version)
+                  AND (gate.policy_engine_version,gate.grant_snapshot_ref->>'id',gate.grant_snapshot_ref->>'scopeHash')=
+                      (g.policy_version,g.id::text,encode(g.scope_hash,'hex'))
+                  AND gate.evaluation_status='COMPLETED' AND gate.gate_outcome='READY'
+                  AND p.workflow_id='operation-'||o.id::text AND (source.workflow_id,source.workflow_run_id)=
+                      (p.workflow_id,p.workflow_run_id::text)
+                  AND p.namespace=namespace_ref AND p.workflow_type='PlanExecutionWorkflow'
+                  AND p.workflow_contract_version=2 AND p.task_queue='ai-res-manager'
+                  AND p.start_admitted AND p.revoked_at IS NULL AND 'manager.record_coordination_decision'=ANY(p.allowed_actions)
+                  AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations newer
+                                  WHERE newer.worker_run_id=source.id AND newer.evaluation_number>gate.evaluation_number)
+                  AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluation_events stale
+                                  WHERE stale.evaluation_id=gate.id AND stale.event_type='readiness_evaluation.stale')
+            )
+        $_$;
+
+ALTER FUNCTION execution.matches_coordination_dispatch_scope(org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, lease_ref uuid, grant_ref uuid, scope_hash_ref bytea, namespace_ref text) OWNER TO ai_res_owner;
+
+CREATE FUNCTION execution.matches_handoff_transfer(assignment_ref uuid, org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, grant_ref uuid) RETURNS boolean
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog'
+    AS $$
+            SELECT EXISTS (
+                SELECT 1 FROM agents.worker_coordination_executions b
+                JOIN agents.worker_coordination_requests request
+                  ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=
+                     (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+                JOIN agents.worker_coordination_manager_decisions decision
+                  ON (decision.organization_id,decision.project_id,decision.source_worker_run_id,decision.request_id,decision.id)=
+                     (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id,b.manager_decision_id)
+                JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.id)=
+                    (b.organization_id,b.project_id,b.parent_worker_run_id)
+                JOIN agents.worker_runs child ON (child.organization_id,child.project_id,child.id)=
+                    (b.organization_id,b.project_id,b.child_worker_run_id)
+                JOIN execution.worker_run_grants source_grant ON
+                    (source_grant.organization_id,source_grant.project_id,source_grant.worker_run_id,source_grant.id)=
+                    (source.organization_id,source.project_id,source.id,request.source_grant_id)
+                JOIN platform.worker_dispatch_assignments dispatch ON
+                    (dispatch.worker_run_id,dispatch.evaluation_id,dispatch.grant_id)=
+                    (child.id,b.child_evaluation_id,b.child_grant_id)
+                JOIN platform.operation_execution_assignments parent
+                  ON (parent.organization_id,parent.project_id,parent.operation_id,parent.id)=
+                     (child.organization_id,child.project_id,child.operation_id,dispatch.operation_assignment_id)
+                JOIN agents.worker_run_events cancelled ON cancelled.worker_run_id=source.id
+                    AND cancelled.event_type='worker_run.cancel_requested' AND cancelled.reason_code='HANDOFF_SUCCESSOR_STARTED'
+                    AND (cancelled.from_status,cancelled.to_status)=('RUNNING','CANCEL_REQUESTED')
+                    AND cancelled.data->>'requestedBy'=parent.id::text
+                    AND cancelled.data->>'cancelReasonCode'='HANDOFF_SUCCESSOR_STARTED'
+                JOIN agents.worker_run_events started ON (started.event_id,started.worker_run_id)=(cancelled.causation_id,child.id)
+                    AND started.event_type='worker_run.started' AND (started.from_status,started.to_status)=('WAITING_FOR_GATE','RUNNING')
+                    AND started.correlation_id=cancelled.correlation_id
+                    AND (started.data->>'workflowId',started.data->>'workflowRunId')=(parent.workflow_id,parent.workflow_run_id::text)
+                    AND started.data->>'startedWithReadinessEvaluationId'=b.child_evaluation_id::text
+                WHERE (dispatch.id,b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)=
+                      (assignment_ref,org_ref,project_ref,child_ref,evaluation_ref,grant_ref)
+                  AND (b.run_purpose,request.request_type,decision.outcome)=('HANDOFF','HANDOFF','APPROVE')
+                  AND (b.handoff_disposition_ref,decision.handoff_disposition_ref,decision.manager_id)=(decision.id,decision.id,parent.id)
+                  AND (source.operation_id,source.task_id)=(child.operation_id,child.task_id)
+                  AND (child.workflow_id,child.workflow_run_id)=(parent.workflow_id,parent.workflow_run_id::text)
+                  AND child.status IN ('RUNNING','RESULT_SUBMITTED') AND child.started_with_readiness_evaluation_id=evaluation_ref
+                  AND source_grant.revoked_at IS NOT NULL
+            )
+        $$;
+
+ALTER FUNCTION execution.matches_handoff_transfer(assignment_ref uuid, org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, grant_ref uuid) OWNER TO ai_res_owner;
+
 CREATE FUNCTION execution.matches_primary_worker_lineage(org_ref uuid, project_ref uuid, child_ref uuid, parent_ref uuid) RETURNS boolean
     LANGUAGE sql STABLE
     SET search_path TO 'pg_catalog'
@@ -1996,13 +2345,13 @@ CREATE FUNCTION execution.read_assigned_worker_budget_input(purpose text, assign
                 FROM platform.read_worker_qa_delivery(
                     assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
                 ) input;
-            ELSIF purpose='PRIMARY' THEN
+            ELSIF purpose IN ('PRIMARY','CONSULTATION','DELEGATED_SUBTASK','HANDOFF') THEN
                 RETURN QUERY SELECT input.envelope,input.valid_until,input.grant_scope_hash,
                     input.model_profile_ref,input.classification,input.egress_policy,input.budget_profile_version
                 FROM platform.read_worker_primary_delivery(
                     assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,NULL,NULL,NULL,NULL
                 ) input
-                WHERE input.envelope->'allowedTools'='[]'::jsonb;
+                WHERE input.envelope->>'runPurpose'=purpose AND input.envelope->'allowedTools'='[]'::jsonb;
             END IF;
         END $$;
 
@@ -2063,6 +2412,70 @@ CREATE FUNCTION execution.require_current_dispatch_lease() RETURNS trigger
         END $$;
 
 ALTER FUNCTION execution.require_current_dispatch_lease() OWNER TO ai_res_owner;
+
+CREATE FUNCTION execution.require_handoff_transfer_on_start() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        BEGIN
+            IF TG_OP='UPDATE' AND OLD.started_with_readiness_evaluation_id IS NOT NULL THEN RETURN NULL; END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM agents.worker_coordination_manager_decisions m
+                JOIN agents.worker_coordination_requests r
+                  ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=
+                     (m.organization_id,m.project_id,m.source_worker_run_id,m.request_id)
+                WHERE (m.organization_id,m.project_id,m.approved_child_run_id)=(NEW.organization_id,NEW.project_id,NEW.id)
+                  AND r.request_type='HANDOFF'
+                  AND m.outcome='APPROVE' AND m.handoff_disposition_ref=m.id
+            ) THEN RETURN NULL; END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM agents.worker_coordination_executions b
+                JOIN platform.worker_dispatch_assignments dispatch
+                  ON (dispatch.worker_run_id,dispatch.evaluation_id,dispatch.grant_id)=
+                     (b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)
+                JOIN platform.operation_execution_assignments parent ON parent.id=dispatch.operation_assignment_id
+                JOIN agents.worker_coordination_requests request
+                  ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=
+                     (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+                JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.id)=
+                    (b.organization_id,b.project_id,b.parent_worker_run_id)
+                JOIN platform.worker_dispatch_assignments origin
+                  ON (origin.operation_assignment_id,origin.worker_run_id,origin.evaluation_id,origin.grant_id)=
+                     (parent.id,source.id,source.started_with_readiness_evaluation_id,request.source_grant_id)
+                JOIN agents.worker_run_events started ON started.worker_run_id=b.child_worker_run_id
+                    AND started.event_type='worker_run.started'
+                    AND started.data->>'startedWithReadinessEvaluationId'=b.child_evaluation_id::text
+                JOIN agents.worker_run_events cancelled ON cancelled.worker_run_id=b.parent_worker_run_id
+                    AND cancelled.causation_id=started.event_id AND cancelled.event_type='worker_run.cancel_requested'
+                    AND cancelled.reason_code='HANDOFF_SUCCESSOR_STARTED'
+                JOIN audit.outbox_events delivery ON (delivery.organization_id,delivery.project_id,delivery.event_id,
+                    delivery.aggregate_type,delivery.aggregate_id,delivery.destination)=
+                    (b.organization_id,b.project_id,cancelled.event_id,'WORKER_RUN',b.parent_worker_run_id,'orchestration.worker-handoff-cancel')
+                WHERE (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id)=
+                      (NEW.organization_id,NEW.project_id,NEW.id,NEW.started_with_readiness_evaluation_id)
+                  AND delivery.envelope#>>'{data,operationId}'=NEW.operation_id::text
+                  AND delivery.status='PENDING'
+                  AND (delivery.envelope#>>'{data,causationId}',delivery.envelope#>>'{data,reasonCode}',
+                       delivery.envelope#>>'{data,details,cancelReasonCode}')=
+                      (started.event_id::text,cancelled.reason_code,cancelled.reason_code)
+                  AND delivery.envelope#>'{data,transition}'=jsonb_build_object('from',cancelled.from_status,'to',cancelled.to_status)
+                  AND delivery.envelope#>'{data,refs}'=jsonb_build_array(
+                      jsonb_build_object('resourceType','OPERATION_EXECUTION_ASSIGNMENT','resourceId',parent.id,
+                                         'versionId',parent.workflow_run_id),
+                      jsonb_build_object('resourceType','WORKER_DISPATCH_ASSIGNMENT','resourceId',origin.id)
+                  )
+                  AND execution.matches_handoff_transfer(dispatch.id,b.organization_id,b.project_id,b.child_worker_run_id,
+                                                        b.child_evaluation_id,b.child_grant_id)
+            ) THEN
+                RAISE EXCEPTION 'HANDOFF first start requires its committed transfer and source cancellation command'
+                    USING ERRCODE='check_violation', CONSTRAINT='worker_handoff_atomic_transfer';
+            END IF;
+            RETURN NULL;
+        END $$;
+
+ALTER FUNCTION execution.require_handoff_transfer_on_start() OWNER TO ai_res_owner;
 
 CREATE FUNCTION execution.require_worker_qa_input_start() RETURNS trigger
     LANGUAGE plpgsql
@@ -2212,6 +2625,12 @@ CREATE FUNCTION execution.reserve_assigned_worker_model_budget_scope(assignment_
             SELECT locked.* INTO binding FROM platform.lock_worker_input_resume(
                 assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
             ) locked;
+            IF quote ? 'command' THEN
+                SELECT locked.* INTO binding FROM platform.lock_worker_input_resume(
+                    assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,
+                    quote->>'command'
+                ) locked WHERE quote->>'command'='worker_run.call_model';
+            END IF;
             IF NOT FOUND OR binding.result_id IS NOT NULL
               OR current_setting('app.organization_id',true) IS DISTINCT FROM binding.organization_id::text
               OR current_setting('app.project_id',true) IS DISTINCT FROM binding.project_id::text
@@ -2247,6 +2666,15 @@ CREATE FUNCTION execution.reserve_assigned_worker_model_budget_scope(assignment_
                                    + output_tokens*p.cost_output_per_million)/1000000;
             IF NOT FOUND OR clock_timestamp()+make_interval(secs=>call_timeout)>valid_until THEN RETURN 'DENIED'; END IF;
 
+            -- The locked Run serializes signed callers. A provider attempt that
+            -- could have dispatched retains its budget record across restarts.
+            IF quote->>'command'='worker_run.call_model' AND EXISTS (
+                SELECT 1 FROM execution.product_model_budget_reservations hold
+                LEFT JOIN execution.product_model_budget_settlements done ON done.reservation_id=hold.id
+                WHERE (hold.organization_id,hold.project_id,hold.operation_id,hold.worker_run_id)=
+                      (binding.organization_id,binding.project_id,operation_ref,worker_run_ref)
+                  AND done.released IS DISTINCT FROM true
+            ) THEN RETURN 'DENIED'; END IF;
             outcome := execution.reserve_product_model_budget(
                 operation_ref,NULL,NULL,worker_run_ref,grant_ref,reservation_ref,requested_tokens,requested_cost
             );
@@ -2392,6 +2820,28 @@ CREATE FUNCTION execution.reserve_product_model_budget(operation_ref uuid, assig
 
 ALTER FUNCTION execution.reserve_product_model_budget(operation_ref uuid, assignment_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, grant_ref uuid, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) OWNER TO ai_res_owner;
 
+CREATE FUNCTION execution.resolve_active_handoff_dispatch(assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid, wake_ref uuid, source_ref uuid) RETURNS TABLE(dispatch_id uuid, worker_run_id uuid, evaluation_id uuid, grant_id uuid)
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog'
+    AS $$
+            SELECT dispatch.id, dispatch.worker_run_id, dispatch.evaluation_id, dispatch.grant_id
+            FROM platform.plan_dispatch_wakes wake
+            JOIN platform.worker_dispatch_assignments dispatch ON dispatch.id=wake.dispatch_id
+            JOIN platform.operation_execution_assignments parent ON parent.id=dispatch.operation_assignment_id
+            JOIN agents.worker_coordination_executions binding
+              ON (binding.organization_id,binding.project_id,binding.child_worker_run_id,binding.child_evaluation_id,binding.child_grant_id)=
+                 (parent.organization_id,parent.project_id,dispatch.worker_run_id,dispatch.evaluation_id,dispatch.grant_id)
+            WHERE (parent.id,parent.operation_id,parent.workflow_id,parent.workflow_run_id)=
+                  (assignment_ref,operation_ref,workflow_ref,workflow_run_ref)
+              AND wake.id=wake_ref AND NOT wake.invalidate
+              AND binding.run_purpose='HANDOFF' AND binding.parent_worker_run_id=source_ref
+              -- Reuse the same current native admission and unissued checks as
+              -- wake delivery. The first signal may be handled before its acknowledgement.
+              AND platform.plan_dispatch_wake_eligible(dispatch.id,parent.operation_id,parent.workflow_run_id,parent.namespace,false)
+        $$;
+
+ALTER FUNCTION execution.resolve_active_handoff_dispatch(assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid, wake_ref uuid, source_ref uuid) OWNER TO ai_res_owner;
+
 CREATE FUNCTION governance.assert_baseline_approved() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -2433,6 +2883,37 @@ CREATE FUNCTION governance.audit_worker_manager_rework_review() RETURNS trigger
         END $$;
 
 ALTER FUNCTION governance.audit_worker_manager_rework_review() OWNER TO ai_res_owner;
+
+CREATE FUNCTION governance.check_manager_qa_result_decision() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            PERFORM 1 FROM platform.operation_execution_assignments p
+            JOIN agents.worker_runs run ON (run.organization_id,run.project_id,run.operation_id,run.id)=
+                (p.organization_id,p.project_id,p.operation_id,NEW.worker_run_id)
+            JOIN platform.worker_dispatch_assignments dispatch ON (dispatch.operation_assignment_id,dispatch.worker_run_id,dispatch.evaluation_id)=
+                (p.id,run.id,NEW.readiness_evaluation_id)
+            JOIN governance.worker_review_findings finding ON (finding.organization_id,finding.project_id,finding.review_id,
+                finding.reviewer_worker_run_id,finding.reviewer_result_id,finding.readiness_evaluation_id)=
+                (p.organization_id,p.project_id,NEW.review_id,run.id,NEW.worker_result_id,NEW.readiness_evaluation_id)
+            WHERE (p.organization_id,p.project_id,p.operation_id,p.id,p.workflow_run_id)=
+                (NEW.organization_id,NEW.project_id,NEW.operation_id,NEW.assignment_id,NEW.workflow_run_id)
+              AND p.workflow_type='PlanExecutionWorkflow' AND p.workflow_contract_version=2
+              AND p.start_admitted AND p.revoked_at IS NULL AND 'manager.record_qa_result_review'=ANY(p.allowed_actions)
+              AND run.status='REVIEW_PENDING' AND run.derivation_reason='INDEPENDENT_REVIEW'
+              AND (run.started_with_readiness_evaluation_id,run.context_package_version_id,run.row_version)=
+                    (NEW.readiness_evaluation_id,NEW.context_package_version_id,NEW.expected_worker_run_version)
+              AND run.result_ref->>'id'=NEW.worker_result_id::text
+            FOR SHARE OF p,run;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'QA result decision must match its exact assignment and finding'
+                    USING ERRCODE='integrity_constraint_violation';
+            END IF;
+            RETURN NEW;
+        END $$;
+
+ALTER FUNCTION governance.check_manager_qa_result_decision() OWNER TO ai_res_owner;
 
 CREATE FUNCTION governance.check_manager_worker_result_decision() RETURNS trigger
     LANGUAGE plpgsql
@@ -3837,6 +4318,83 @@ CREATE FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operat
 
 ALTER FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) OWNER TO ai_res_owner;
 
+CREATE FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) RETURNS TABLE(task_id uuid, definition_version_id uuid, context_version_id uuid, grant_scope_hash text, policy_version text)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        DECLARE
+            binding record;
+            package record;
+            allowed_resources jsonb;
+            expected_items integer;
+            count_locked integer;
+            total_locked integer;
+        BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Worker input locking requires read committed isolation' USING ERRCODE='feature_not_supported';
+            END IF;
+            SELECT candidate.* INTO binding FROM platform.resolve_worker_input_policy_facts(
+                assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,first_input,action_ref
+            ) candidate;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- Context facts are sealed. The owning resource lifecycle can change.
+            SELECT v.organization_id,v.project_id,v.item_count,g.scope_snapshot->'resources' AS resources INTO package
+            FROM agents.worker_runs w
+            JOIN context.context_package_versions v ON (v.id,v.organization_id,v.project_id)=
+                (w.context_package_version_id,w.organization_id,w.project_id)
+            JOIN execution.worker_run_grants g ON (g.id,g.worker_run_id,g.organization_id,g.project_id)=
+                (grant_ref,w.id,w.organization_id,w.project_id)
+            WHERE w.id=worker_run_ref AND v.id=binding.context_version_id AND v.builder_manifest IS NOT NULL;
+            IF NOT FOUND THEN RETURN; END IF;
+            allowed_resources := package.resources;
+            expected_items := package.item_count;
+            IF expected_items<1 OR jsonb_array_length(allowed_resources)<>expected_items+1
+                OR NOT (allowed_resources ? ('v1:CONTEXT_PACKAGE_VERSION:' || binding.context_version_id::text))
+            THEN RETURN; END IF;
+
+            -- Stable table and row order for concurrent admissions with intersecting contexts.
+            PERFORM 1 FROM context.context_package_items i
+            JOIN artifacts.artifact_versions v ON (v.id,v.organization_id,v.project_id)=
+                (i.artifact_version_id,i.organization_id,i.project_id)
+            JOIN artifacts.artifacts a ON (a.id,a.organization_id,a.project_id)=(v.artifact_id,v.organization_id,v.project_id)
+            WHERE (i.context_package_version_id,i.organization_id,i.project_id)=
+                (binding.context_version_id,package.organization_id,package.project_id)
+              AND i.item_kind='ARTIFACT_VERSION' AND a.status='ACTIVE' AND allowed_resources ? ('v1:ARTIFACT_VERSION:' || v.id::text)
+            ORDER BY a.id FOR SHARE OF a;
+            GET DIAGNOSTICS total_locked = ROW_COUNT;
+
+            PERFORM 1 FROM context.context_package_items i
+            JOIN requirements.requirement_versions v ON (v.id,v.organization_id,v.project_id)=
+                (i.requirement_version_id,i.organization_id,i.project_id)
+            JOIN requirements.requirements r ON (r.id,r.organization_id,r.project_id)=(v.requirement_id,v.organization_id,v.project_id)
+            WHERE (i.context_package_version_id,i.organization_id,i.project_id)=
+                (binding.context_version_id,package.organization_id,package.project_id)
+              AND i.item_kind='REQUIREMENT_VERSION' AND r.status='ACTIVE' AND allowed_resources ? ('v1:REQUIREMENT_VERSION:' || v.id::text)
+            ORDER BY r.id FOR SHARE OF r;
+            GET DIAGNOSTICS count_locked = ROW_COUNT;
+            total_locked := total_locked + count_locked;
+
+            PERFORM 1 FROM context.context_package_items i
+            JOIN sources.source_versions v ON (v.id,v.organization_id,v.project_id)=
+                (i.source_version_id,i.organization_id,i.project_id)
+            JOIN sources.sources s ON (s.id,s.organization_id,s.project_id)=(v.source_id,v.organization_id,v.project_id)
+            WHERE (i.context_package_version_id,i.organization_id,i.project_id)=
+                (binding.context_version_id,package.organization_id,package.project_id)
+              AND i.item_kind='SOURCE_VERSION' AND s.status='ACTIVE' AND allowed_resources ? ('v1:SOURCE_VERSION:' || v.id::text)
+            ORDER BY s.id FOR SHARE OF s;
+            GET DIAGNOSTICS count_locked = ROW_COUNT;
+            IF total_locked+count_locked<>expected_items THEN RETURN; END IF;
+
+            RETURN QUERY SELECT refreshed.* FROM platform.resolve_worker_input_policy_facts(
+                assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,first_input,action_ref
+            ) refreshed;
+        END
+        $$;
+
+ALTER FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) RETURNS TABLE(organization_id uuid, project_id uuid, correlation_id uuid, result_id uuid)
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog'
@@ -3901,6 +4459,197 @@ CREATE FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation
 
 ALTER FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) OWNER TO ai_res_owner;
 
+CREATE FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) RETURNS TABLE(organization_id uuid, project_id uuid, correlation_id uuid, result_id uuid)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        DECLARE
+            scope record;
+            definition_ref uuid;
+            native_receipt text;
+        BEGIN
+            IF action_ref='worker_run.call_model' THEN
+                PERFORM set_config('app.worker_model_native_receipt','',true);
+            END IF;
+            -- A transaction-wide snapshot could miss a Result committed while waiting for the Run lock.
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Worker input locking requires read committed isolation' USING ERRCODE='feature_not_supported';
+            END IF;
+            SELECT current_scope.organization_id,current_scope.project_id INTO scope
+            FROM platform.resolve_worker_input_resume(
+                assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
+            ) current_scope;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- Match cancellation's parent-before-Operation lock order.
+            PERFORM 1 FROM platform.worker_dispatch_assignments a
+            JOIN platform.operation_execution_assignments parent ON parent.id=a.operation_assignment_id
+            WHERE a.id=assignment_ref AND (parent.operation_id,parent.organization_id,parent.project_id)=
+                (operation_ref,scope.organization_id,scope.project_id)
+            FOR SHARE OF parent;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            PERFORM 1 FROM operations.operations o
+            WHERE (o.id,o.organization_id,o.project_id)=(operation_ref,scope.organization_id,scope.project_id)
+              AND o.status='RUNNING'
+            FOR SHARE OF o;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            SELECT w.worker_definition_version_id INTO definition_ref FROM agents.worker_runs w
+            WHERE (w.id,w.operation_id,w.organization_id,w.project_id)=
+                (worker_run_ref,operation_ref,scope.organization_id,scope.project_id);
+            IF NOT FOUND THEN RETURN; END IF;
+            PERFORM pg_advisory_xact_lock_shared(hashtextextended('ai_res.worker_definition_lifecycle:' || definition_ref::text, 0));
+
+            -- Result and evaluation inserts both take this Run lock before inserting.
+            PERFORM 1 FROM agents.worker_runs w
+            JOIN work.tasks t ON (t.id,t.operation_id,t.organization_id,t.project_id)=
+                (w.task_id,w.operation_id,w.organization_id,w.project_id)
+            WHERE (w.id,w.operation_id,w.organization_id,w.project_id)=
+                (worker_run_ref,operation_ref,scope.organization_id,scope.project_id)
+            FOR NO KEY UPDATE OF w FOR SHARE OF t;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            PERFORM 1 FROM platform.worker_dispatch_assignments a
+            JOIN execution.worker_run_grants g ON g.id=a.grant_id AND g.worker_run_id=a.worker_run_id
+            WHERE a.id=assignment_ref AND a.worker_run_id=worker_run_ref AND a.evaluation_id=evaluation_ref AND g.id=grant_ref
+              AND (g.organization_id,g.project_id)=(scope.organization_id,scope.project_id)
+            FOR SHARE OF a,g;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- A fresh statement sees newer attempts, revocation and any Result committed before the locks.
+            RETURN QUERY SELECT refreshed.* FROM platform.resolve_worker_input_resume(
+                assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
+            ) refreshed;
+            IF FOUND AND action_ref='worker_run.call_model' THEN
+                SELECT jsonb_build_object(
+                    'namespace',receipt.namespace,'workflow_run_id',receipt.workflow_run_id,
+                    'scheduled_event_id',receipt.scheduled_event_id,'attempt',receipt.attempt,
+                    'start_request_id',receipt.native_start_request_id,'stamp',receipt.native_start_stamp
+                )::text INTO native_receipt
+                FROM platform.worker_activity_receipts receipt
+                WHERE receipt.assignment_id=assignment_ref AND receipt.token_digest=digest;
+                IF native_receipt IS NOT NULL THEN
+                    PERFORM set_config('app.worker_model_native_receipt',native_receipt,true);
+                END IF;
+            END IF;
+        END
+        $$;
+
+ALTER FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) OWNER TO ai_res_owner;
+
+CREATE FUNCTION platform.lock_worker_terminal_facts(org_ref uuid, project_ref uuid, operation_ref uuid, parent_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, dispatch_ref uuid) RETURNS TABLE(namespace text, scheduled_event_id bigint, attempt integer, start_request_id uuid, evaluation_id uuid, grant_id uuid, correlation_id uuid, row_version bigint, deadline_at timestamp with time zone, effects_settled boolean)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+        DECLARE
+            bound record;
+            model_profile uuid;
+        BEGIN
+            IF session_user<>'ai_res_api' OR current_setting('transaction_isolation')<>'read committed'
+                OR org_ref IS NULL OR project_ref IS NULL
+                OR current_setting('app.organization_id',true) IS DISTINCT FROM org_ref::text
+                OR current_setting('app.project_id',true) IS DISTINCT FROM project_ref::text THEN
+                RETURN;
+            END IF;
+
+            SELECT (g.scope_snapshot->>'modelProfileId')::uuid INTO model_profile
+            FROM platform.worker_dispatch_assignments a
+            JOIN execution.worker_run_grants g ON (g.worker_run_id,g.id)=(a.worker_run_id,a.grant_id)
+            WHERE (g.organization_id,g.project_id,a.worker_run_id,a.id,a.operation_assignment_id)=
+                  (org_ref,project_ref,worker_run_ref,dispatch_ref,parent_ref);
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- Observed model admission and the final model dispatch fence use this lock first.
+            PERFORM pg_advisory_xact_lock_shared(hashtextextended('ai_res.model_profile_lifecycle:' || model_profile::text,0));
+
+            PERFORM 1 FROM platform.operation_execution_assignments p
+            WHERE (p.organization_id,p.project_id,p.operation_id,p.id,p.workflow_run_id)=
+                  (org_ref,project_ref,operation_ref,parent_ref,workflow_run_ref)
+              AND p.workflow_id='operation-'||operation_ref::text
+              AND (p.workflow_type,p.workflow_contract_version,p.task_queue)=('PlanExecutionWorkflow',2,'ai-res-manager')
+              AND p.start_admitted AND p.revoked_at IS NULL
+            FOR SHARE OF p;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            PERFORM 1 FROM operations.operations o
+            WHERE (o.organization_id,o.project_id,o.id)=(org_ref,project_ref,operation_ref)
+              AND o.operation_type='PLAN_EXECUTION' AND o.status IN ('RUNNING','WAITING_FOR_DEPENDENCY')
+              AND o.cancel_requested_at IS NULL
+            FOR SHARE OF o;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- Worker Result submission, model budget reserves and new dispatches take this Run lock.
+            PERFORM 1 FROM agents.worker_runs w
+            WHERE (w.organization_id,w.project_id,w.operation_id,w.id)=(org_ref,project_ref,operation_ref,worker_run_ref)
+              AND w.status='RUNNING' AND w.result_ref IS NULL AND w.finished_at IS NULL
+              AND (w.workflow_id,w.workflow_run_id)=('operation-'||operation_ref::text,workflow_run_ref::text)
+            FOR NO KEY UPDATE OF w;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            -- Native issuance takes an exclusive lock on the dispatch.
+            SELECT d.created_at,p.namespace,p.correlation_id,w.row_version,w.deadline_at,d.evaluation_id,d.grant_id,
+                   g.scope_snapshot
+            INTO bound
+            FROM platform.worker_dispatch_assignments d
+            JOIN platform.operation_execution_assignments p ON p.id=d.operation_assignment_id
+            JOIN agents.worker_runs w ON w.id=d.worker_run_id
+            JOIN execution.worker_run_grants g ON (g.worker_run_id,g.id)=(w.id,d.grant_id)
+            JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,d.evaluation_id)
+            WHERE (d.id,d.worker_run_id,d.operation_assignment_id,d.evaluation_id)=
+                  (dispatch_ref,worker_run_ref,parent_ref,w.started_with_readiness_evaluation_id)
+              AND (e.evaluation_status,e.gate_outcome)=('COMPLETED','READY')
+              AND e.context_package_version_id=w.context_package_version_id
+              AND e.grant_snapshot_ref->>'id'=g.id::text AND e.grant_snapshot_ref->>'scopeHash'=encode(g.scope_hash,'hex')
+              AND (g.organization_id,g.project_id)=(org_ref,project_ref)
+              AND g.revoked_at IS NULL AND g.scope_snapshot->>'modelProfileId'=model_profile::text
+            FOR SHARE OF d,g;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            IF EXISTS (SELECT 1 FROM agents.worker_results r WHERE r.worker_run_id=worker_run_ref)
+                OR EXISTS (
+                    SELECT 1 FROM platform.worker_dispatch_assignments newer
+                    WHERE newer.worker_run_id=worker_run_ref AND newer.id<>dispatch_ref AND newer.created_at>=bound.created_at
+                ) THEN RETURN; END IF;
+
+            RETURN QUERY SELECT bound.namespace,r.scheduled_event_id,r.attempt,r.native_start_request_id,
+                bound.evaluation_id,bound.grant_id,bound.correlation_id,bound.row_version,bound.deadline_at,
+                bound.scope_snapshot->'tools'='[]'::jsonb
+                AND NOT EXISTS (
+                    SELECT 1 FROM execution.worker_budget_reservations hold
+                    LEFT JOIN execution.worker_budget_settlements done ON done.reservation_id=hold.id
+                    WHERE hold.worker_run_id=worker_run_ref AND done.reservation_id IS NULL
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM execution.product_model_budget_reservations hold
+                    LEFT JOIN execution.product_model_budget_settlements done ON done.reservation_id=hold.id
+                    WHERE hold.worker_run_id=worker_run_ref AND done.reservation_id IS NULL
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM platform.model_admission_calls call
+                    JOIN platform.worker_dispatch_assignments a ON call.request_ref=a.id::text
+                    WHERE a.worker_run_id=worker_run_ref AND call.profile_id=model_profile AND call.status='IN_FLIGHT'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM agents.worker_coordination_requests request
+                    WHERE request.source_worker_run_id=worker_run_ref
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM agents.worker_coordination_executions link
+                    WHERE link.child_worker_run_id=worker_run_ref
+                )
+            FROM (
+                SELECT receipt.* FROM platform.worker_activity_receipts receipt
+                WHERE receipt.assignment_id=dispatch_ref ORDER BY receipt.attempt DESC LIMIT 1
+            ) r
+            WHERE (r.namespace,r.workflow_run_id,r.activity_id)=(bound.namespace,workflow_run_ref,'worker-run-'||worker_run_ref::text)
+              AND r.native_start_request_id IS NOT NULL AND r.native_start_stamp IS NOT NULL;
+        END $$;
+
+ALTER FUNCTION platform.lock_worker_terminal_facts(org_ref uuid, project_ref uuid, operation_ref uuid, parent_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, dispatch_ref uuid) OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.manager_epic_context_matches_draft(oid uuid, cid uuid) RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog'
@@ -3962,6 +4711,127 @@ CREATE FUNCTION platform.matches_bound_manager_task(oid uuid, rid uuid, ns text,
         $$;
 
 ALTER FUNCTION platform.matches_bound_manager_task(oid uuid, rid uuid, ns text, queue text) OWNER TO ai_res_owner;
+
+CREATE FUNCTION platform.matches_handoff_source_stop(operation_ref uuid, workflow_run_ref uuid, namespace_ref text, cancellation_ref uuid, source_ref uuid, dispatch_ref uuid, scheduled_ref bigint, attempt_ref integer, digest_ref bytea) RETURNS boolean
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+            WITH proof AS MATERIALIZED (SELECT EXISTS (
+                SELECT 1
+                FROM platform.operation_execution_assignments parent
+                JOIN platform.worker_dispatch_assignments origin ON origin.operation_assignment_id=parent.id
+                JOIN agents.worker_runs source
+                  ON (source.organization_id,source.project_id,source.operation_id,source.id)=
+                     (parent.organization_id,parent.project_id,parent.operation_id,origin.worker_run_id)
+                JOIN agents.worker_coordination_executions binding
+                  ON (binding.organization_id,binding.project_id,binding.parent_worker_run_id)=
+                     (source.organization_id,source.project_id,source.id)
+                JOIN agents.worker_coordination_requests request
+                  ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id,request.source_grant_id)=
+                     (source.organization_id,source.project_id,source.id,binding.coordination_request_id,origin.grant_id)
+                JOIN agents.worker_coordination_manager_decisions decision
+                  ON (decision.organization_id,decision.project_id,decision.source_worker_run_id,decision.request_id,decision.id)=
+                     (source.organization_id,source.project_id,source.id,request.id,binding.manager_decision_id)
+                JOIN agents.worker_runs child
+                  ON (child.organization_id,child.project_id,child.operation_id,child.task_id,child.id)=
+                     (source.organization_id,source.project_id,source.operation_id,source.task_id,binding.child_worker_run_id)
+                JOIN execution.worker_run_grants source_grant
+                  ON (source_grant.organization_id,source_grant.project_id,source_grant.worker_run_id,source_grant.id)=
+                     (source.organization_id,source.project_id,source.id,origin.grant_id)
+                JOIN agents.worker_run_events cancelled ON cancelled.worker_run_id=source.id
+                  AND cancelled.event_type='worker_run.cancel_requested' AND cancelled.schema_version=1
+                  AND cancelled.actor_type='SYSTEM' AND cancelled.reason_code='HANDOFF_SUCCESSOR_STARTED'
+                  AND (cancelled.from_status,cancelled.to_status)=('RUNNING','CANCEL_REQUESTED')
+                JOIN agents.worker_run_events started
+                  ON (started.worker_run_id,started.event_id,started.correlation_id)=(child.id,cancelled.causation_id,cancelled.correlation_id)
+                  AND (started.event_type,started.from_status,started.to_status)=('worker_run.started','WAITING_FOR_GATE','RUNNING')
+                JOIN audit.outbox_events delivery
+                  ON (delivery.organization_id,delivery.project_id,delivery.event_id,delivery.aggregate_type,
+                      delivery.aggregate_id,delivery.aggregate_sequence,delivery.destination)=
+                     (source.organization_id,source.project_id,cancelled.event_id,'WORKER_RUN',
+                      source.id,cancelled.aggregate_sequence,'orchestration.worker-handoff-cancel')
+                JOIN LATERAL (
+                    SELECT r.workflow_run_id,r.namespace,r.activity_id,r.scheduled_event_id,r.attempt,r.token_digest,r.native_start_request_id,r.native_start_stamp
+                    FROM platform.worker_activity_receipts r WHERE r.assignment_id=origin.id
+                    ORDER BY r.attempt DESC LIMIT 1
+                ) issued ON (issued.workflow_run_id,issued.namespace,issued.activity_id)=
+                    (parent.workflow_run_id,parent.namespace,'worker-run-'||source.id::text)
+                WHERE (parent.operation_id,parent.workflow_run_id,parent.namespace)=(operation_ref,workflow_run_ref,namespace_ref)
+                  AND parent.workflow_id='operation-'||parent.operation_id::text
+                  AND parent.workflow_type='PlanExecutionWorkflow' AND parent.workflow_contract_version=2
+                  AND parent.task_queue='ai-res-manager' AND parent.start_admitted AND parent.revoked_at IS NULL
+                  AND (source.workflow_id,source.workflow_run_id,source.started_with_readiness_evaluation_id)=
+                      (parent.workflow_id,parent.workflow_run_id::text,origin.evaluation_id)
+                  AND (child.workflow_id,child.workflow_run_id,child.started_with_readiness_evaluation_id)=
+                      (parent.workflow_id,parent.workflow_run_id::text,binding.child_evaluation_id)
+                  AND (binding.run_purpose,request.request_type,decision.outcome)=('HANDOFF','HANDOFF','APPROVE')
+                  AND (binding.handoff_disposition_ref,decision.handoff_disposition_ref,decision.manager_id,decision.approved_child_run_id)=
+                      (decision.id,decision.id,parent.id,child.id)
+                  AND source_grant.revoked_at IS NOT NULL
+                  AND (
+                    (NULLIF(current_setting('app.handoff_timeout_attempt',true),'') IS NULL
+                     AND NULLIF(current_setting('app.handoff_timeout_start_request_id',true),'') IS NULL)
+                    OR (
+                      (issued.attempt::text,issued.native_start_request_id::text)=
+                          (NULLIF(current_setting('app.handoff_timeout_attempt',true),''),
+                           NULLIF(current_setting('app.handoff_timeout_start_request_id',true),''))
+                      AND issued.native_start_stamp IS NOT NULL
+                      AND (scheduled_ref,cancellation_ref,source_ref,dispatch_ref)=
+                          (issued.scheduled_event_id,cancelled.event_id,source.id,origin.id)
+                      AND attempt_ref IS NULL AND digest_ref IS NULL
+                      AND source.status='CANCEL_REQUESTED' AND source.result_ref IS NULL
+                      AND source_grant.scope_snapshot->'tools'='[]'::jsonb
+                      AND NOT EXISTS (SELECT 1 FROM agents.worker_results result WHERE result.worker_run_id=source.id)
+                      AND NOT EXISTS (SELECT 1 FROM execution.worker_run_grants grant_row
+                          WHERE grant_row.worker_run_id=source.id AND grant_row.revoked_at IS NULL)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM execution.worker_budget_reservations hold
+                          LEFT JOIN execution.worker_budget_settlements done ON done.reservation_id=hold.id
+                          WHERE hold.worker_run_id=source.id AND done.reservation_id IS NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM execution.product_model_budget_reservations hold
+                          LEFT JOIN execution.product_model_budget_settlements done ON done.reservation_id=hold.id
+                          WHERE hold.worker_run_id=source.id AND done.reservation_id IS NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM platform.model_admission_calls call
+                          WHERE call.request_ref=origin.id::text AND call.status='IN_FLIGHT'
+                      )
+                    )
+                  )
+                  AND (cancelled.data->>'requestedBy',cancelled.data->>'cancelReasonCode')=(parent.id::text,cancelled.reason_code)
+                  AND (started.data->>'workflowId',started.data->>'workflowRunId',started.data->>'startedWithReadinessEvaluationId')=
+                      (parent.workflow_id,parent.workflow_run_id::text,binding.child_evaluation_id::text)
+                  AND (delivery.event_type,delivery.schema_version)=(cancelled.event_type,cancelled.schema_version)
+                  AND CASE WHEN scheduled_ref IS NOT NULL AND attempt_ref IS NULL AND digest_ref IS NULL
+                      THEN source.status IN ('CANCEL_REQUESTED','CANCELLED','FAILED','TIMED_OUT')
+                      ELSE source.status='CANCEL_REQUESTED' AND delivery.status IN ('PENDING','IN_FLIGHT','PUBLISHED')
+                  END
+                  AND (delivery.envelope#>>'{data,operationId}',delivery.envelope#>>'{data,causationId}',
+                       delivery.envelope#>>'{data,reasonCode}',delivery.envelope#>>'{data,details,cancelReasonCode}')=
+                      (parent.operation_id::text,started.event_id::text,cancelled.reason_code,cancelled.reason_code)
+                  AND delivery.envelope#>'{data,transition}'=jsonb_build_object('from',cancelled.from_status,'to',cancelled.to_status)
+                  AND delivery.envelope#>'{data,refs}'=jsonb_build_array(
+                      jsonb_build_object('resourceType','OPERATION_EXECUTION_ASSIGNMENT','resourceId',parent.id,
+                                         'versionId',parent.workflow_run_id),
+                      jsonb_build_object('resourceType','WORKER_DISPATCH_ASSIGNMENT','resourceId',origin.id)
+                  )
+                  AND (
+                    (attempt_ref IS NULL AND digest_ref IS NULL AND
+                     (cancelled.event_id,source.id,origin.id)=(cancellation_ref,source_ref,dispatch_ref)
+                     AND (scheduled_ref IS NULL OR issued.scheduled_event_id=scheduled_ref))
+                    OR (cancellation_ref IS NULL AND dispatch_ref IS NULL AND source.id=source_ref
+                        AND (issued.scheduled_event_id,issued.attempt,issued.token_digest)=(scheduled_ref,attempt_ref,digest_ref))
+                  )
+            ) AS allowed)
+            SELECT CASE WHEN allowed AND NULLIF(current_setting('app.handoff_timeout_attempt',true),'') IS NOT NULL
+                   THEN set_config('app.handoff_timeout_verified','true',true)='true'
+                   ELSE allowed END FROM proof;
+        $$;
+
+ALTER FUNCTION platform.matches_handoff_source_stop(operation_ref uuid, workflow_run_ref uuid, namespace_ref text, cancellation_ref uuid, source_ref uuid, dispatch_ref uuid, scheduled_ref bigint, attempt_ref integer, digest_ref bytea) OWNER TO ai_res_owner;
 
 CREATE FUNCTION platform.matches_operation_dispatch(aid uuid, wid text, wtype text, ns text, queue text, major integer, digest bytea) RETURNS boolean
     LANGUAGE sql SECURITY DEFINER
@@ -4030,12 +4900,27 @@ CREATE FUNCTION platform.matches_plan_dispatch_wake(event_ref uuid, operation_re
     SET search_path TO 'pg_catalog'
     SET "app.migration_mode" TO 'on'
     AS $$
-            SELECT EXISTS (
+            WITH handoff AS (
+                SELECT nullif(current_setting('app.plan_wake_expected_dispatch_id',true),'')::uuid AS dispatch_id,
+                       nullif(current_setting('app.plan_wake_source_run_id',true),'')::uuid AS source_id
+            )
+            SELECT CASE WHEN EXISTS (
                 SELECT 1 FROM platform.plan_dispatch_wakes wake
+                JOIN platform.worker_dispatch_assignments dispatch ON dispatch.id=wake.dispatch_id
+                JOIN platform.operation_execution_assignments parent ON parent.id=dispatch.operation_assignment_id
                 WHERE wake.id=event_ref
                   AND invalidated_ref IS NOT DISTINCT FROM (CASE WHEN wake.invalidate THEN wake.dispatch_id ELSE NULL END)
                   AND platform.plan_dispatch_wake_eligible(wake.dispatch_id,operation_ref,workflow_run_ref,namespace_ref,wake.invalidate)
-            )
+                  AND ((handoff.dispatch_id IS NULL AND handoff.source_id IS NULL) OR (
+                    NOT wake.invalidate AND handoff.dispatch_id=wake.dispatch_id AND EXISTS (
+                      SELECT 1 FROM execution.resolve_active_handoff_dispatch(
+                        parent.id,operation_ref,parent.workflow_id,workflow_run_ref,event_ref,handoff.source_id
+                      ) exact WHERE exact.dispatch_id=handoff.dispatch_id
+                    )
+                  ))
+            ) THEN CASE WHEN handoff.dispatch_id IS NULL THEN true
+                   ELSE set_config('app.plan_wake_verified_dispatch_id',handoff.dispatch_id::text,true)=handoff.dispatch_id::text END
+            ELSE false END FROM handoff
         $$;
 
 ALTER FUNCTION platform.matches_plan_dispatch_wake(event_ref uuid, operation_ref uuid, workflow_run_ref uuid, namespace_ref text, invalidated_ref uuid) OWNER TO ai_res_owner;
@@ -4062,16 +4947,9 @@ CREATE FUNCTION platform.matches_worker_checkpoint_action(assignment_ref uuid, o
     SET "app.migration_mode" TO 'on'
     AS $$
             SELECT EXISTS (
-                SELECT 1
-                FROM platform.resolve_worker_input_resume(
-                    assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
-                ) binding
-                JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
-                    (binding.organization_id,binding.project_id,worker_run_ref,grant_ref)
-                WHERE action_ref IN (
-                    'worker_run.checkpoint_read','worker_run.checkpoint_list',
-                    'worker_run.checkpoint_write','worker_run.checkpoint_pending_writes'
-                ) AND g.scope_snapshot->'actions' ? action_ref
+                SELECT 1 FROM platform.resolve_worker_input_resume(
+                    assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref
+                )
             )
         $$;
 
@@ -4112,8 +4990,11 @@ CREATE FUNCTION platform.matches_worker_dispatch(assignment_ref uuid, operation_
                   AND e.grant_snapshot_ref->>'scopeHash'=encode(g.scope_hash,'hex')
                   AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
                   AND l.snapshot_hash=e.snapshot_hash AND l.expires_at>clock_timestamp()
+                  AND execution.matches_coordination_dispatch_scope(w.organization_id,w.project_id,w.id,e.id,l.id,g.id,g.scope_hash,namespace_ref)
                   AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations newer
                                   WHERE newer.worker_run_id=w.id AND newer.evaluation_number>e.evaluation_number)
+                  AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluation_events stale
+                                  WHERE stale.evaluation_id=e.id AND stale.event_type='readiness_evaluation.stale')
             )
         $$;
 
@@ -4283,6 +5164,8 @@ CREATE FUNCTION platform.read_admitted_worker_input(assignment_ref uuid, operati
                 assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
             ) current_scope;
             IF NOT FOUND THEN RETURN; END IF;
+            IF NOT execution.lock_coordination_input_source(assignment_ref,worker_run_ref,evaluation_ref,grant_ref)
+            THEN RETURN; END IF;
 
             SELECT facts.context_version_id INTO context_ref FROM platform.lock_worker_input_resources(
                 assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,false
@@ -4295,9 +5178,29 @@ CREATE FUNCTION platform.read_admitted_worker_input(assignment_ref uuid, operati
                    admitted.assignment_id,admitted.context_version_id)=
                   (binding.organization_id,binding.project_id,worker_run_ref,evaluation_ref,assignment_ref,context_ref)
               AND admitted.worker_envelope IS NOT NULL AND admitted.qa_review_id IS NULL
-              AND (admitted.worker_envelope->>'runPurpose'<>'PRIMARY' OR execution.matches_primary_worker_lineage(
+              AND (
+                (admitted.worker_envelope->>'runPurpose'='PRIMARY' AND execution.matches_primary_worker_lineage(
                     admitted.organization_id,admitted.project_id,admitted.worker_run_id,
-                    (admitted.worker_envelope->>'parentWorkerRunId')::uuid));
+                    (admitted.worker_envelope->>'parentWorkerRunId')::uuid)
+                )
+                OR EXISTS (
+                    SELECT 1 FROM agents.worker_coordination_executions b
+                    JOIN platform.worker_dispatch_assignments a ON (a.id,a.worker_run_id,a.evaluation_id,a.grant_id)=
+                        (assignment_ref,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)
+                    JOIN platform.operation_execution_assignments p ON p.id=a.operation_assignment_id
+                    WHERE (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id)=
+                          (admitted.organization_id,admitted.project_id,worker_run_ref,evaluation_ref,grant_ref)
+                      AND (b.run_purpose,b.parent_worker_run_id::text,b.coordination_request_id::text)=
+                          (admitted.worker_envelope->>'runPurpose',admitted.worker_envelope->>'parentWorkerRunId',
+                           admitted.worker_envelope->>'coordinationRequestId')
+                      AND CASE WHEN b.run_purpose='HANDOFF' THEN execution.matches_handoff_transfer(
+                          a.id,b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id
+                      ) ELSE execution.matches_coordination_dispatch_scope(
+                          b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_lease_id,
+                          b.child_grant_id,b.child_grant_scope_hash,p.namespace
+                      ) END
+                )
+              );
         END $$;
 
 ALTER FUNCTION platform.read_admitted_worker_input(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) OWNER TO ai_res_owner;
@@ -4336,21 +5239,33 @@ CREATE FUNCTION platform.read_assigned_plan_worker_dispatch(plan_assignment_ref 
     SET search_path TO 'pg_catalog'
     SET "app.migration_mode" TO 'on'
     AS $$
+            WITH selector AS (
+                SELECT nullif(current_setting('app.plan_dispatch_wake_id',true),'')::uuid AS wake_id,
+                       nullif(current_setting('app.plan_dispatch_source_run_id',true),'')::uuid AS source_id
+            )
             SELECT selected.id,selected.worker_run_id,selected.evaluation_id,selected.grant_id
             FROM platform.operation_execution_assignments parent
             JOIN operations.operations o ON (o.id,o.organization_id,o.project_id) =
                 (parent.operation_id,parent.organization_id,parent.project_id)
+            CROSS JOIN selector
             LEFT JOIN LATERAL (
-                SELECT a.id,a.worker_run_id,a.evaluation_id,a.grant_id
+                (SELECT a.id,a.worker_run_id,a.evaluation_id,a.grant_id
                 FROM platform.worker_dispatch_assignments a
-                WHERE a.operation_assignment_id=parent.id
+                WHERE selector.wake_id IS NULL AND selector.source_id IS NULL
+                  AND a.operation_assignment_id=parent.id
                   AND NOT EXISTS (
                       SELECT 1 FROM platform.worker_activity_receipts issued WHERE issued.assignment_id=a.id
                   )
                   AND platform.matches_worker_dispatch(a.id,o.id,parent.workflow_run_id,a.worker_run_id,
                       a.evaluation_id,a.grant_id,parent.namespace,'worker-run-'||a.worker_run_id::text)
                 ORDER BY a.worker_run_id,a.id
-                LIMIT 1
+                LIMIT 1)
+                UNION ALL
+                SELECT exact.dispatch_id,exact.worker_run_id,exact.evaluation_id,exact.grant_id
+                FROM execution.resolve_active_handoff_dispatch(
+                    parent.id,o.id,parent.workflow_id,parent.workflow_run_id,selector.wake_id,selector.source_id
+                ) exact
+                WHERE selector.wake_id IS NOT NULL AND selector.source_id IS NOT NULL
             ) selected ON true
             WHERE parent.id=plan_assignment_ref AND parent.operation_id=operation_ref AND parent.workflow_id=workflow_ref
               AND parent.workflow_run_id=workflow_run_ref AND parent.workflow_type='PlanExecutionWorkflow'
@@ -4360,6 +5275,133 @@ CREATE FUNCTION platform.read_assigned_plan_worker_dispatch(plan_assignment_ref 
         $$;
 
 ALTER FUNCTION platform.read_assigned_plan_worker_dispatch(plan_assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid) OWNER TO ai_res_owner;
+
+CREATE FUNCTION platform.read_worker_consultation_projection(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, request_ref uuid) RETURNS TABLE(decision_id uuid, projection_sha256 text, projection jsonb, valid_until timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $_$
+        DECLARE
+            scope record;
+            accepted record;
+            selection jsonb;
+            native_receipt text; acl record;
+        BEGIN
+            PERFORM set_config('app.worker_consultation_native_receipt','',true);
+            PERFORM set_config('app.worker_consultation_disclosure_id','',true);
+            SELECT * INTO scope FROM platform.lock_worker_input_resume(
+                assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
+            );
+            IF NOT FOUND OR scope.result_id IS NOT NULL THEN RETURN; END IF;
+
+            SELECT review.id, review.decision->'consultationDisclosure' AS disclosure, result.id AS result_id, result.payload,
+                   least(source.deadline_at,grant_scope.expires_at,credential_expires) AS source_valid_until
+            INTO accepted
+            FROM agents.worker_coordination_requests request
+            JOIN agents.worker_runs source
+              ON (source.organization_id,source.project_id,source.id)=(request.organization_id,request.project_id,request.source_worker_run_id)
+            JOIN execution.worker_run_grants grant_scope
+              ON (grant_scope.organization_id,grant_scope.project_id,grant_scope.worker_run_id,grant_scope.id)=
+                 (source.organization_id,source.project_id,source.id,grant_ref)
+            JOIN agents.worker_coordination_executions binding
+              ON (binding.organization_id,binding.project_id,binding.parent_worker_run_id,binding.coordination_request_id)=
+                 (request.organization_id,request.project_id,request.source_worker_run_id,request.id)
+            JOIN agents.worker_runs child
+              ON (child.organization_id,child.project_id,child.id,child.started_with_readiness_evaluation_id)=
+                 (binding.organization_id,binding.project_id,binding.child_worker_run_id,binding.child_evaluation_id)
+            JOIN agents.worker_run_events terminal
+              ON (terminal.worker_run_id,terminal.aggregate_sequence,terminal.aggregate_version)=
+                 (child.id,child.last_event_sequence,child.row_version)
+            JOIN governance.manager_worker_result_decisions review
+              ON (review.organization_id,review.project_id,review.operation_id,review.worker_run_id,review.id)=
+                 (child.organization_id,child.project_id,child.operation_id,child.id,terminal.causation_id)
+            JOIN agents.worker_results result
+              ON (result.organization_id,result.project_id,result.worker_run_id,result.id)=
+                 (review.organization_id,review.project_id,review.worker_run_id,review.worker_result_id)
+            WHERE (request.organization_id,request.project_id,request.source_worker_run_id,request.id,request.source_grant_id)=
+                  (scope.organization_id,scope.project_id,worker_run_ref,request_ref,grant_ref)
+              AND request.request_type='CONSULTATION' AND binding.run_purpose='CONSULTATION'
+              AND source.status='RUNNING' AND (source.deadline_at IS NULL OR source.deadline_at>clock_timestamp())
+              AND grant_scope.revoked_at IS NULL AND grant_scope.expires_at>clock_timestamp()
+              AND jsonb_exists(grant_scope.scope_snapshot->'actions','worker_run.read_consultation_result')
+              AND child.status='COMPLETED'
+              AND (terminal.event_type,terminal.schema_version,terminal.to_status,terminal.actor_type,terminal.actor_id)=
+                  ('worker_run.completed',1,'COMPLETED','MANAGER',review.assignment_id)
+              AND terminal.data->>'resultRef'=result.id::text AND child.result_ref->>'id'=result.id::text
+              AND result.contract_version=child.output_contract_version
+              AND result.payload->>'resultStatus'='COMPLETED'
+              AND review.decision->>'outcome'='ACCEPT_FOR_ORCHESTRATION'
+              AND review.verification_status IN ('VERIFIED','VERIFIED_WITH_LIMITATIONS')
+              AND NOT review.human_approval_required AND NOT review.escalation_required
+              AND review.decision#>>'{consultationDisclosure,coordinationRequestId}'=request_ref::text
+              AND review.decision#>>'{consultationDisclosure,projectionSha256}' ~ '^[0-9a-f]{64}$';
+            IF NOT FOUND THEN RETURN; END IF;
+
+            selection := accepted.disclosure;
+            IF jsonb_typeof(selection->'findingIds') IS DISTINCT FROM 'array'
+               OR jsonb_typeof(selection->'limitationIndexes') IS DISTINCT FROM 'array' THEN RETURN; END IF;
+
+            SELECT a.id,a.evidence_refs,a.expires_at INTO acl
+            FROM execution.consultation_disclosure_grants a
+            WHERE (a.organization_id,a.project_id,a.source_worker_run_id,a.source_grant_id,a.coordination_request_id,
+                   a.review_decision_id,a.projection_sha256)=
+                  (scope.organization_id,scope.project_id,worker_run_ref,grant_ref,request_ref,
+                   accepted.id,selection->>'projectionSha256')
+              AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+            FOR SHARE OF a;
+            IF NOT FOUND THEN RETURN; END IF;
+
+            RETURN QUERY
+            WITH selected_findings AS (
+                SELECT item, ordinal
+                FROM jsonb_array_elements(accepted.payload->'findings') WITH ORDINALITY AS f(item, ordinal)
+                WHERE jsonb_exists(selection->'findingIds',item->>'findingId')
+            ), selected_limitations AS (
+                SELECT item, 0::bigint AS finding_ordinal, ordinal
+                FROM jsonb_array_elements(accepted.payload->'limitations') WITH ORDINALITY AS l(item, ordinal)
+                WHERE (selection->'limitationIndexes') @> jsonb_build_array(ordinal-1)
+                UNION ALL
+                SELECT l.item, f.ordinal, l.ordinal FROM selected_findings f,
+                LATERAL jsonb_array_elements(coalesce(f.item->'limitations','[]'::jsonb)) WITH ORDINALITY AS l(item, ordinal)
+            )
+            SELECT accepted.id, selection->>'projectionSha256',
+                   jsonb_build_object('coordinationRequestId',request_ref,'workerResultId',accepted.result_id,
+                     'findings',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                          'findingId',item->'findingId','classification',item->'classification','statement',item->'statement',
+                          'evidenceRefs',item->'evidenceRefs') ORDER BY ordinal) FROM selected_findings),'[]'::jsonb),
+                     'limitations',coalesce((SELECT jsonb_agg(item ORDER BY finding_ordinal,ordinal)
+                          FROM selected_limitations),'[]'::jsonb)),
+                   least(accepted.source_valid_until,acl.expires_at)
+            WHERE least(accepted.source_valid_until,acl.expires_at)>clock_timestamp()
+              AND (SELECT count(*) FROM selected_findings)=jsonb_array_length(selection->'findingIds')
+              AND (SELECT count(*) FROM selected_limitations WHERE finding_ordinal=0)=jsonb_array_length(selection->'limitationIndexes')
+              AND NOT EXISTS (
+                  SELECT 1 FROM selected_findings f
+                  CROSS JOIN LATERAL jsonb_array_elements(f.item->'evidenceRefs') AS proof(ref)
+                  WHERE jsonb_typeof(proof.ref) IS DISTINCT FROM 'object'
+                     OR NOT (proof.ref ?& ARRAY['objectType','objectId','versionId'])
+                     OR (proof.ref-ARRAY['objectType','objectId','versionId','checksum']) <> '{}'::jsonb
+                     OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(acl.evidence_refs) allowed(ref) WHERE allowed.ref=proof.ref)
+              );
+
+            IF FOUND THEN
+                SELECT jsonb_build_object(
+                    'namespace',receipt.namespace,'workflow_run_id',receipt.workflow_run_id,
+                    'scheduled_event_id',receipt.scheduled_event_id,'attempt',receipt.attempt,
+                    'start_request_id',receipt.native_start_request_id,'stamp',receipt.native_start_stamp
+                )::text INTO native_receipt
+                FROM platform.worker_activity_receipts receipt
+                WHERE receipt.assignment_id=assignment_ref AND receipt.token_digest=digest
+                  AND receipt.native_start_request_id IS NOT NULL AND receipt.native_start_stamp IS NOT NULL;
+                IF native_receipt IS NOT NULL THEN
+                    PERFORM set_config('app.worker_consultation_native_receipt',native_receipt,true);
+                    PERFORM set_config('app.worker_consultation_disclosure_id',acl.id::text,true);
+                END IF;
+            END IF;
+        END
+        $_$;
+
+ALTER FUNCTION platform.read_worker_consultation_projection(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, request_ref uuid) OWNER TO ai_res_owner;
 
 CREATE FUNCTION platform.read_worker_primary_delivery(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, profile_ref uuid, profile_version_ref integer, output_limit integer, call_timeout double precision) RETURNS TABLE(envelope jsonb, result_id uuid, model_profile_ref text, classification text, egress_policy text, budget_profile_version text, grant_scope_hash text, valid_until timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
@@ -4373,18 +5415,42 @@ CREATE FUNCTION platform.read_worker_primary_delivery(assignment_ref uuid, opera
             SELECT input.* INTO admitted FROM platform.read_admitted_worker_input(
                 assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires
             ) input;
-            IF NOT FOUND OR admitted.envelope->>'runPurpose' IS DISTINCT FROM 'PRIMARY' THEN RETURN; END IF;
+            IF NOT FOUND OR NOT (admitted.envelope->>'runPurpose' IN ('PRIMARY','CONSULTATION','DELEGATED_SUBTASK','HANDOFF')) IS TRUE
+            THEN RETURN; END IF;
 
             RETURN QUERY SELECT admitted.envelope,admitted.result_id,g.scope_snapshot->>'modelProfileId',
                 g.scope_snapshot->>'classification',g.scope_snapshot->>'egressPolicy',g.scope_snapshot->>'budgetProfileVersion',
-                encode(g.scope_hash,'hex'),least(g.expires_at,w.deadline_at,p.deprecated_at)
+                encode(g.scope_hash,'hex'),least(g.expires_at,w.deadline_at,p.deprecated_at,coordination.valid_until)
             FROM agents.worker_runs w
             JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
                 (w.organization_id,w.project_id,w.id,grant_ref)
             -- The second pass reads the live profile without locking it, as in the QA reader.
             LEFT JOIN platform.model_profiles p ON (p.id,p.profile_version)=(profile_ref,profile_version_ref)
               AND p.id::text=g.scope_snapshot->>'modelProfileId'
+            LEFT JOIN agents.worker_coordination_executions b
+              ON (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id,b.child_grant_scope_hash)=
+                 (w.organization_id,w.project_id,w.id,evaluation_ref,g.id,g.scope_hash)
+            LEFT JOIN agents.worker_coordination_requests request
+              ON (request.organization_id,request.project_id,request.source_worker_run_id,request.id)=
+                 (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+            LEFT JOIN agents.worker_runs source ON source.id=b.parent_worker_run_id
+            LEFT JOIN execution.worker_run_grants source_grant ON source_grant.id=request.source_grant_id
+            CROSS JOIN LATERAL (SELECT CASE WHEN b.run_purpose IN ('CONSULTATION','DELEGATED_SUBTASK')
+                THEN least(b.policy_expires_at,source.deadline_at,source_grant.expires_at) END AS valid_until) coordination
             WHERE (w.id,w.operation_id,w.started_with_readiness_evaluation_id)=(worker_run_ref,operation_ref,evaluation_ref)
+              AND (admitted.envelope->>'runPurpose' IN ('PRIMARY','HANDOFF') OR (
+                  b.child_worker_run_id IS NOT NULL
+                  AND coordination.valid_until>clock_timestamp()
+                  AND execution.matches_coordination_dispatch_scope(
+                      b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_lease_id,
+                      b.child_grant_id,b.child_grant_scope_hash,(
+                          SELECT parent.namespace FROM platform.worker_dispatch_assignments dispatch
+                          JOIN platform.operation_execution_assignments parent ON parent.id=dispatch.operation_assignment_id
+                          WHERE dispatch.id=assignment_ref
+                      )
+                  )
+              ))
+
               AND g.revoked_at IS NULL AND least(g.expires_at,w.deadline_at)>clock_timestamp()
               AND credential_expires>clock_timestamp()
               AND (
@@ -4394,7 +5460,8 @@ CREATE FUNCTION platform.read_worker_primary_delivery(assignment_ref uuid, opera
                     AND p.egress=g.scope_snapshot->>'egressPolicy' AND (g.scope_snapshot->>'classification')=ANY(p.data_classifications)
                     AND 'CHAT'=ANY(p.capabilities) AND output_limit BETWEEN 1 AND p.max_output_tokens
                     AND call_timeout>0 AND call_timeout<'Infinity'::double precision AND call_timeout<=p.timeout_seconds
-                    AND call_timeout<=extract(epoch FROM (least(g.expires_at,w.deadline_at,credential_expires,p.deprecated_at)-clock_timestamp()))
+                    AND call_timeout<=extract(epoch FROM (least(g.expires_at,w.deadline_at,credential_expires,p.deprecated_at,
+                                                 coordination.valid_until)-clock_timestamp()))
                 )
               );
         END $$;
@@ -4480,7 +5547,12 @@ CREATE FUNCTION platform.register_worker_activity(assignment_ref uuid, operation
     AS $$
         DECLARE
             last_issued platform.worker_activity_receipts%ROWTYPE;
+            start_request uuid := NULLIF(current_setting('app.worker_native_start_request_id',true),'')::uuid;
+            start_stamp integer := NULLIF(current_setting('app.worker_native_start_stamp',true),'')::integer;
         BEGIN
+            IF (start_request IS NULL)<>(start_stamp IS NULL) OR start_stamp<0 THEN
+                RETURN false;
+            END IF;
             IF octet_length(digest) IS DISTINCT FROM 32 OR event_ref IS NULL OR event_ref<=0
                OR attempt_ref IS NULL OR attempt_ref<=0 THEN
                 RETURN false;
@@ -4518,13 +5590,30 @@ CREATE FUNCTION platform.register_worker_activity(assignment_ref uuid, operation
                 RETURN false;
             END IF;
             IF last_issued.attempt=attempt_ref THEN
-                RETURN last_issued.token_digest=digest;
+                IF last_issued.token_digest IS DISTINCT FROM digest THEN
+                    RETURN false;
+                END IF;
+                IF start_request IS NOT NULL THEN
+                    IF (last_issued.native_start_request_id,last_issued.native_start_stamp)
+                       IS DISTINCT FROM (start_request,start_stamp) THEN
+                        RETURN false;
+                    END IF;
+                    PERFORM set_config('app.worker_native_start_verified','true',true);
+                END IF;
+                RETURN true;
             END IF;
             INSERT INTO platform.worker_activity_receipts(
-                token_digest,assignment_id,workflow_run_id,namespace,activity_id,scheduled_event_id,attempt
-            ) VALUES (digest,assignment_ref,workflow_run_ref,namespace_ref,activity_ref,event_ref,attempt_ref)
+                token_digest,assignment_id,workflow_run_id,namespace,activity_id,scheduled_event_id,attempt,
+                native_start_request_id,native_start_stamp
+            ) VALUES (digest,assignment_ref,workflow_run_ref,namespace_ref,activity_ref,event_ref,attempt_ref,start_request,start_stamp)
             ON CONFLICT DO NOTHING;
-            RETURN FOUND;
+            IF NOT FOUND THEN
+                RETURN false;
+            END IF;
+            IF start_request IS NOT NULL THEN
+                PERFORM set_config('app.worker_native_start_verified','true',true);
+            END IF;
+            RETURN true;
         END
         $$;
 
@@ -4635,6 +5724,27 @@ CREATE FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, 
 
 ALTER FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) OWNER TO ai_res_owner;
 
+CREATE FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) RETURNS TABLE(task_id uuid, definition_version_id uuid, context_version_id uuid, grant_scope_hash text, policy_version text)
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+            SELECT w.task_id,w.worker_definition_version_id,w.context_package_version_id,encode(g.scope_hash,'hex'),g.policy_version
+            FROM agents.worker_runs w
+            JOIN execution.worker_run_grants g ON (g.worker_run_id,g.organization_id,g.project_id)=(w.id,w.organization_id,w.project_id)
+            WHERE w.id=worker_run_ref AND w.operation_id=operation_ref AND g.id=grant_ref
+              AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
+              AND CASE first_input
+                  WHEN true THEN action_ref IS NULL AND EXISTS (SELECT 1 FROM platform.resolve_worker_input_attempt(
+                      assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires))
+                  WHEN false THEN EXISTS (SELECT 1 FROM platform.resolve_worker_input_resume(
+                      assignment_ref,operation_ref,worker_run_ref,evaluation_ref,grant_ref,digest,credential_expires,action_ref))
+                  ELSE false
+              END
+        $$;
+
+ALTER FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) RETURNS TABLE(organization_id uuid, project_id uuid, correlation_id uuid, result_id uuid)
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog'
@@ -4696,6 +5806,83 @@ CREATE FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operat
 
 ALTER FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) OWNER TO ai_res_owner;
 
+CREATE FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) RETURNS TABLE(organization_id uuid, project_id uuid, correlation_id uuid, result_id uuid)
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $$
+            SELECT w.organization_id,w.project_id,parent.correlation_id,result.id
+            FROM platform.worker_activity_receipts r
+            JOIN platform.worker_dispatch_assignments a ON a.id=r.assignment_id
+            JOIN platform.operation_execution_assignments parent ON parent.id=a.operation_assignment_id
+            JOIN agents.worker_runs w ON w.id=a.worker_run_id AND (w.operation_id,w.organization_id,w.project_id)=
+                (parent.operation_id,parent.organization_id,parent.project_id)
+            JOIN operations.operations o ON (o.id,o.organization_id,o.project_id)=(w.operation_id,w.organization_id,w.project_id)
+            JOIN work.tasks t ON (t.id,t.operation_id,t.organization_id,t.project_id)=(w.task_id,o.id,w.organization_id,w.project_id)
+            JOIN agents.worker_definition_versions d ON d.id=w.worker_definition_version_id
+            JOIN execution.readiness_evaluations e ON e.worker_run_id=w.id AND e.id=a.evaluation_id
+            JOIN execution.readiness_dispatch_leases l ON l.worker_run_id=w.id AND l.evaluation_id=e.id
+            JOIN execution.worker_run_grants g ON g.id=a.grant_id AND g.worker_run_id=w.id
+                AND (g.organization_id,g.project_id)=(w.organization_id,w.project_id)
+            LEFT JOIN agents.worker_results result ON (result.worker_run_id,result.organization_id,result.project_id)=
+                (w.id,w.organization_id,w.project_id)
+            WHERE octet_length(digest)=32 AND credential_expires>clock_timestamp()
+              AND r.token_digest=digest AND a.id=assignment_ref AND o.id=operation_ref
+              AND w.id=worker_run_ref AND e.id=evaluation_ref AND g.id=grant_ref
+              AND parent.workflow_id='operation-'||o.id::text AND parent.workflow_run_id=r.workflow_run_id
+              AND parent.namespace=r.namespace AND parent.workflow_type='PlanExecutionWorkflow'
+              AND parent.workflow_contract_version=2 AND parent.task_queue='ai-res-manager'
+              AND parent.start_admitted AND parent.revoked_at IS NULL
+              AND r.activity_id='worker-run-'||w.id::text AND o.operation_type='PLAN_EXECUTION' AND o.status='RUNNING'
+              AND (
+                  w.status IN ('STARTING','RUNNING','RESULT_SUBMITTED')
+                  OR (w.status IN ('VALIDATING','REVIEW_PENDING')
+                      AND action_ref IN ('worker_run.checkpoint_write','worker_run.checkpoint_pending_writes'))
+              )
+              AND (w.status IN ('STARTING','RUNNING')
+                   OR action_ref IN ('worker_run.checkpoint_read','worker_run.checkpoint_list')
+                   OR (result.id IS NOT NULL AND w.result_ref->>'id'=result.id::text))
+              AND (
+                  action_ref IN ('worker_run.checkpoint_read','worker_run.checkpoint_list',
+                                 'worker_run.checkpoint_write','worker_run.checkpoint_pending_writes')
+                  OR (action_ref='worker_run.call_model' AND w.status='RUNNING' AND result.id IS NULL
+                      AND w.result_ref IS NULL AND o.cancel_requested_at IS NULL
+                      AND g.scope_snapshot->'tools'='[]'::jsonb
+                      AND r.native_start_request_id IS NOT NULL AND r.native_start_stamp IS NOT NULL)
+              )
+              AND g.scope_snapshot->'actions' ? action_ref AND w.started_at IS NOT NULL
+              AND w.started_with_readiness_evaluation_id=e.id AND w.latest_readiness_evaluation_id=e.id
+              AND (w.deadline_at IS NULL OR w.deadline_at>clock_timestamp())
+              AND t.row_version=e.task_version AND t.status IN ('READY','SCHEDULED','IN_PROGRESS')
+              AND d.status='ACTIVE' AND d.input_contract_version=w.input_contract_version
+              AND d.output_contract_version=w.output_contract_version AND e.output_contract_version=w.output_contract_version
+              AND e.context_package_version_id=w.context_package_version_id AND e.worker_definition_version_id=d.id
+              AND e.evaluation_status='COMPLETED' AND e.gate_outcome='READY' AND e.output_contract_hash IS NOT NULL
+              AND e.policy_engine_version=g.policy_version AND e.grant_snapshot_ref->>'id'=g.id::text
+              AND e.grant_snapshot_ref->>'scopeHash'=encode(g.scope_hash,'hex')
+              AND g.scope_snapshot->'actions' ? 'worker_run.read_input'
+              AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
+              -- The lease binds the committed admission. Retries cannot use it to start again.
+              AND l.snapshot_hash=e.snapshot_hash
+              AND (result.id IS NOT NULL OR w.status<>'RESULT_SUBMITTED')
+              AND (w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW' OR EXISTS (
+                  SELECT 1 FROM execution.worker_result_input_scopes admitted
+                  WHERE (admitted.organization_id,admitted.project_id,admitted.worker_run_id,admitted.evaluation_id,
+                         admitted.context_version_id,admitted.assignment_id)=
+                        (w.organization_id,w.project_id,w.id,e.id,w.context_package_version_id,a.id)
+                    AND admitted.qa_review_id IS NOT NULL
+              ))
+              AND (result.id IS NULL OR result.contract_version=w.output_contract_version)
+              AND NOT EXISTS (SELECT 1 FROM platform.worker_activity_receipts newer
+                              WHERE newer.assignment_id=a.id AND newer.attempt>r.attempt)
+              AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations newer
+                              WHERE newer.worker_run_id=w.id AND newer.evaluation_number>e.evaluation_number)
+              AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluation_events invalidated
+                              WHERE invalidated.evaluation_id=e.id AND invalidated.event_type='readiness_evaluation.stale')
+        $$;
+
+ALTER FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.resolve_worker_result_submission(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) RETURNS TABLE(task_id uuid, worker_role text, definition_version_id uuid, output_contract_version text, output_schema_id text, output_schema_version text, output_contract_hash bytea, evidence jsonb)
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog'
@@ -4721,6 +5908,118 @@ CREATE FUNCTION platform.resolve_worker_result_submission(assignment_ref uuid, o
         $$;
 
 ALTER FUNCTION platform.resolve_worker_result_submission(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) OWNER TO ai_res_owner;
+
+CREATE FUNCTION platform.set_consultation_disclosure(org_ref uuid, project_ref uuid, user_ref uuid, bearer_digest bytea, session_proof text, source_ref uuid, grant_ref uuid, request_ref uuid, review_ref uuid, projection_hash text, expiry timestamp with time zone, allowed_refs jsonb, acl_ref uuid) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    SET "app.migration_mode" TO 'on'
+    AS $_$
+        DECLARE
+            prior execution.consultation_disclosure_grants%ROWTYPE;
+            action_name text;
+            verified_session uuid;
+        BEGIN
+            IF current_setting('transaction_isolation')<>'read committed' OR request_ref IS NULL OR acl_ref IS NULL
+               OR projection_hash IS NULL OR projection_hash !~ '^[0-9a-f]{64}$'
+               OR octet_length(bearer_digest) IS DISTINCT FROM 32
+               OR session_proof IS NULL OR session_proof !~ '^[A-Za-z0-9_-]{43}$' THEN
+                RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege';
+            END IF;
+
+            PERFORM 1 FROM platform.consultation_disclosure_operators operator
+                WHERE (operator.database_login,operator.organization_id,operator.project_id,operator.user_id)=
+                      (session_user,org_ref,project_ref,user_ref) FOR SHARE;
+            IF NOT FOUND THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+            PERFORM 1 FROM iam.users u JOIN organization.memberships m
+                ON (m.organization_id,m.user_id)=(u.organization_id,u.id)
+                WHERE (u.organization_id,u.id)=(org_ref,user_ref) AND u.status='ACTIVE' AND m.status='ACTIVE' FOR SHARE OF u,m;
+            IF NOT FOUND THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+            PERFORM 1 FROM iam.mfa_factors f WHERE (f.organization_id,f.user_id,f.status)=(org_ref,user_ref,'ACTIVE')
+                ORDER BY f.id FOR SHARE;
+            IF NOT FOUND THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+            SELECT s.id INTO verified_session FROM iam.sessions s
+                WHERE (s.organization_id,s.user_id,s.csrf_digest)=(org_ref,user_ref,sha256(convert_to(session_proof,'UTF8')))
+                  AND s.session_digest=bearer_digest AND s.revoked_at IS NULL AND s.mfa_verified_at IS NOT NULL
+                  AND least(s.idle_expires_at,s.absolute_expires_at)>clock_timestamp() ORDER BY s.id LIMIT 1 FOR SHARE;
+            IF NOT FOUND THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+
+            PERFORM pg_advisory_xact_lock(hashtextextended('ai_res.consultation_disclosure:'||acl_ref::text,0));
+            PERFORM pg_advisory_xact_lock(hashtextextended(
+                'ai_res.consultation_disclosure_scope:'||org_ref::text||project_ref::text||source_ref::text||grant_ref::text
+                ||request_ref::text||review_ref::text||projection_hash,0));
+            SELECT * INTO prior FROM execution.consultation_disclosure_grants a WHERE a.id=acl_ref FOR UPDATE;
+            IF NOT EXISTS (
+                SELECT 1 FROM iam.sessions s WHERE s.id=verified_session AND least(s.idle_expires_at,s.absolute_expires_at)>clock_timestamp()
+            ) THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+
+            IF prior.id IS NOT NULL AND
+                (prior.organization_id,prior.project_id,prior.source_worker_run_id,prior.source_grant_id,
+                 prior.coordination_request_id,prior.review_decision_id,prior.projection_sha256) IS DISTINCT FROM
+                (org_ref,project_ref,source_ref,grant_ref,request_ref,review_ref,projection_hash) THEN
+                RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege';
+            END IF;
+            IF expiry IS NULL AND allowed_refs IS NULL THEN
+                IF prior.id IS NULL THEN
+                    RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege';
+                END IF;
+                IF prior.revoked_at IS NOT NULL THEN RETURN acl_ref; END IF;
+                UPDATE execution.consultation_disclosure_grants SET revoked_at=clock_timestamp() WHERE id=acl_ref;
+                action_name := 'CONSULTATION_DISCLOSURE_REVOKED';
+            ELSE
+                IF expiry IS NULL OR jsonb_typeof(allowed_refs) IS DISTINCT FROM 'array' OR octet_length(allowed_refs::text)>65536 THEN
+                    RAISE EXCEPTION 'invalid consultation scope' USING ERRCODE='check_violation';
+                END IF;
+                IF EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(allowed_refs) evidence(ref)
+                    WHERE jsonb_typeof(ref) IS DISTINCT FROM 'object'
+                       OR ((ref ?& ARRAY['objectType','objectId','versionId'])
+                           AND (ref-ARRAY['objectType','objectId','versionId','checksum'])='{}'::jsonb
+                           AND ref->>'objectType' IN ('SourceVersion','RequirementVersion','ArtifactVersion')
+                           AND ref->>'objectId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                           AND ref->>'versionId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                           AND (NOT ref ? 'checksum' OR (
+                               jsonb_typeof(ref->'checksum')='string' AND ref->>'checksum' ~ '^[0-9a-f]{64}$'
+                           ))) IS NOT TRUE
+                ) OR jsonb_array_length(allowed_refs) <> (SELECT count(DISTINCT ref) FROM jsonb_array_elements(allowed_refs) evidence(ref)) THEN
+                    RAISE EXCEPTION 'invalid consultation evidence scope' USING ERRCODE='check_violation';
+                END IF;
+                IF prior.id IS NOT NULL THEN
+                    IF prior.revoked_at IS NULL AND (prior.approved_by,prior.expires_at,prior.evidence_refs)=(user_ref,expiry,allowed_refs)
+                        THEN RETURN acl_ref; END IF;
+                    RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege';
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM agents.worker_coordination_requests r
+                    JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
+                        (r.organization_id,r.project_id,r.source_worker_run_id,r.source_grant_id)
+                    JOIN agents.worker_coordination_executions b
+                      ON (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)=
+                         (r.organization_id,r.project_id,r.source_worker_run_id,r.id)
+                    JOIN governance.manager_worker_result_decisions d ON (d.organization_id,d.project_id,d.worker_run_id)=
+                        (b.organization_id,b.project_id,b.child_worker_run_id)
+                    WHERE (r.organization_id,r.project_id,r.source_worker_run_id,r.source_grant_id,r.id,d.id)=
+                        (org_ref,project_ref,source_ref,grant_ref,request_ref,review_ref)
+                      AND r.request_type='CONSULTATION' AND b.run_purpose='CONSULTATION'
+                      AND d.decision->>'outcome'='ACCEPT_FOR_ORCHESTRATION'
+                      AND d.decision#>>'{consultationDisclosure,coordinationRequestId}'=request_ref::text
+                      AND d.decision#>>'{consultationDisclosure,projectionSha256}'=projection_hash
+                      AND g.revoked_at IS NULL AND expiry<=g.expires_at AND expiry>clock_timestamp()
+                ) THEN RAISE EXCEPTION 'consultation authority unavailable' USING ERRCODE='insufficient_privilege'; END IF;
+                INSERT INTO execution.consultation_disclosure_grants (
+                    id,organization_id,project_id,source_worker_run_id,source_grant_id,coordination_request_id,review_decision_id,
+                    projection_sha256,evidence_refs,expires_at,approved_by
+                ) VALUES (acl_ref,org_ref,project_ref,source_ref,grant_ref,request_ref,review_ref,projection_hash,allowed_refs,expiry,user_ref);
+                action_name := 'CONSULTATION_DISCLOSURE_GRANTED';
+            END IF;
+            INSERT INTO audit.audit_events (
+                id,organization_id,project_id,occurred_at,actor_type,actor_id,action,object_type,object_id,result,correlation_id
+            ) VALUES (gen_random_uuid(),org_ref,project_ref,clock_timestamp(),'USER',user_ref,action_name,
+                      'CONSULTATION_DISCLOSURE',acl_ref,'SUCCEEDED',acl_ref);
+            RETURN acl_ref;
+        END
+        $_$;
+
+ALTER FUNCTION platform.set_consultation_disclosure(org_ref uuid, project_ref uuid, user_ref uuid, bearer_digest bytea, session_proof text, source_ref uuid, grant_ref uuid, request_ref uuid, review_ref uuid, projection_hash text, expiry timestamp with time zone, allowed_refs jsonb, acl_ref uuid) OWNER TO ai_res_owner;
 
 CREATE FUNCTION platform.stage_plan_dispatch_wake(dispatch_ref uuid, invalidated boolean) RETURNS TABLE(event_id uuid, operation_id uuid, workflow_run_id uuid, namespace text, delivered boolean)
     LANGUAGE plpgsql SECURITY DEFINER
@@ -5393,9 +6692,9 @@ CREATE TABLE agents.worker_coordination_executions (
     CONSTRAINT worker_coordination_executions_check1 CHECK (((policy_authority_id <> manager_decision_id) AND (policy_authority_id <> policy_decision_id))),
     CONSTRAINT worker_coordination_executions_check2 CHECK ((policy_expires_at > recorded_at)),
     CONSTRAINT worker_coordination_executions_child_grant_scope_hash_check CHECK ((octet_length(child_grant_scope_hash) = 32)),
-    CONSTRAINT worker_coordination_executions_handoff_disposition_ref_check CHECK ((handoff_disposition_ref IS NULL)),
+    CONSTRAINT worker_coordination_executions_handoff_disposition_ref_check CHECK ((((run_purpose = 'HANDOFF'::text) AND (handoff_disposition_ref IS NOT NULL) AND (handoff_disposition_ref = manager_decision_id)) OR ((run_purpose <> 'HANDOFF'::text) AND (handoff_disposition_ref IS NULL)))),
     CONSTRAINT worker_coordination_executions_policy_effect_check CHECK ((policy_effect = 'ALLOW'::text)),
-    CONSTRAINT worker_coordination_executions_run_purpose_check CHECK ((run_purpose = ANY (ARRAY['CONSULTATION'::text, 'DELEGATED_SUBTASK'::text])))
+    CONSTRAINT worker_coordination_executions_run_purpose_check CHECK ((run_purpose = ANY (ARRAY['CONSULTATION'::text, 'DELEGATED_SUBTASK'::text, 'HANDOFF'::text])))
 );
 
 ALTER TABLE ONLY agents.worker_coordination_executions FORCE ROW LEVEL SECURITY;
@@ -5899,6 +7198,10 @@ CREATE TABLE audit.outbox_events (
     replay_count integer DEFAULT 0 NOT NULL,
     dispatch_assignment_id uuid,
     dispatch_namespace text,
+    handoff_operation_id uuid,
+    handoff_assignment_id uuid,
+    handoff_namespace text,
+    handoff_proof_requeued boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_outbox_assigned_route_resolved CHECK (((dispatch_namespace IS NOT NULL) OR (status = ANY (ARRAY['QUARANTINED'::text, 'PUBLISHED'::text])) OR (destination <> ALL (ARRAY['orchestration.operation-start'::text, 'orchestration.operation-cancel'::text])) OR (NOT COALESCE(((envelope #> '{data,refs}'::text[]) @> '[{"resourceType": "OPERATION_EXECUTION_ASSIGNMENT"}]'::jsonb), false)))),
     CONSTRAINT ck_outbox_dispatch_route CHECK ((((dispatch_assignment_id IS NULL) AND (dispatch_namespace IS NULL)) OR ((dispatch_assignment_id IS NOT NULL) AND (dispatch_namespace IS NOT NULL) AND (dispatch_namespace ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text) AND (aggregate_type = 'OPERATION'::text) AND (((destination = 'orchestration.operation-start'::text) AND (event_type = 'operation.accepted'::text) AND (aggregate_sequence = 1)) OR ((destination = 'orchestration.operation-cancel'::text) AND (event_type = 'operation.cancel_requested'::text))) AND (jsonb_array_length(jsonb_path_query_array(envelope, '$."data"."refs"[*]?(@."resourceType" == "OPERATION_EXECUTION_ASSIGNMENT")'::jsonpath)) = 1) AND COALESCE(((envelope #> '{data,refs}'::text[]) @> jsonb_build_array(jsonb_build_object('resourceType', 'OPERATION_EXECUTION_ASSIGNMENT', 'resourceId', (dispatch_assignment_id)::text))), false)))),
     CONSTRAINT ck_outbox_events_aggregate_sequence CHECK ((aggregate_sequence > 0)),
@@ -5909,7 +7212,9 @@ CREATE TABLE audit.outbox_events (
     CONSTRAINT ck_outbox_events_published_iff_published CHECK (((status = 'PUBLISHED'::text) = (published_at IS NOT NULL))),
     CONSTRAINT ck_outbox_events_replay_count CHECK ((replay_count >= 0)),
     CONSTRAINT ck_outbox_events_schema_version CHECK ((schema_version > 0)),
-    CONSTRAINT ck_outbox_events_status CHECK ((status = ANY (ARRAY['PENDING'::text, 'IN_FLIGHT'::text, 'PUBLISHED'::text, 'QUARANTINED'::text])))
+    CONSTRAINT ck_outbox_events_status CHECK ((status = ANY (ARRAY['PENDING'::text, 'IN_FLIGHT'::text, 'PUBLISHED'::text, 'QUARANTINED'::text]))),
+    CONSTRAINT ck_outbox_handoff_proof_requeued CHECK (((NOT handoff_proof_requeued) OR (handoff_namespace IS NOT NULL))),
+    CONSTRAINT ck_outbox_handoff_route CHECK ((((handoff_operation_id IS NULL) AND (handoff_assignment_id IS NULL) AND (handoff_namespace IS NULL)) OR ((handoff_operation_id IS NOT NULL) AND (handoff_assignment_id IS NOT NULL) AND (handoff_namespace IS NOT NULL) AND (dispatch_assignment_id IS NULL) AND (dispatch_namespace IS NULL) AND ((destination = 'orchestration.worker-handoff-cancel'::text) AND (aggregate_type = 'WORKER_RUN'::text) AND (event_type = 'worker_run.cancel_requested'::text) AND (schema_version = 1)) AND COALESCE(((envelope #>> '{data,operationId}'::text[]) = (handoff_operation_id)::text), false) AND COALESCE(((envelope #> '{data,refs}'::text[]) @> jsonb_build_array(jsonb_build_object('resourceType', 'OPERATION_EXECUTION_ASSIGNMENT', 'resourceId', (handoff_assignment_id)::text))), false))))
 );
 
 ALTER TABLE ONLY audit.outbox_events FORCE ROW LEVEL SECURITY;
@@ -6232,6 +7537,29 @@ CREATE TABLE execution.assigned_worker_model_hold_bindings (
 ALTER TABLE ONLY execution.assigned_worker_model_hold_bindings FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE execution.assigned_worker_model_hold_bindings OWNER TO ai_res_owner;
+
+CREATE TABLE execution.consultation_disclosure_grants (
+    id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    source_worker_run_id uuid NOT NULL,
+    source_grant_id uuid NOT NULL,
+    coordination_request_id uuid NOT NULL,
+    review_decision_id uuid NOT NULL,
+    projection_sha256 text NOT NULL,
+    evidence_refs jsonb NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    approved_by uuid NOT NULL,
+    issued_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    revoked_at timestamp with time zone,
+    CONSTRAINT consultation_disclosure_grants_check CHECK (((expires_at > issued_at) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)))),
+    CONSTRAINT consultation_disclosure_grants_evidence_refs_check CHECK ((jsonb_typeof(evidence_refs) = 'array'::text)),
+    CONSTRAINT consultation_disclosure_grants_projection_sha256_check CHECK ((projection_sha256 ~ '^[0-9a-f]{64}$'::text))
+);
+
+ALTER TABLE ONLY execution.consultation_disclosure_grants FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE execution.consultation_disclosure_grants OWNER TO ai_res_owner;
 
 CREATE TABLE execution.legacy_worker_run_starts (
     worker_run_id uuid NOT NULL,
@@ -6691,6 +8019,30 @@ CREATE TABLE governance.manager_proposal_decisions (
 ALTER TABLE ONLY governance.manager_proposal_decisions FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE governance.manager_proposal_decisions OWNER TO ai_res_owner;
+
+CREATE TABLE governance.manager_qa_result_decisions (
+    id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    operation_id uuid NOT NULL,
+    assignment_id uuid NOT NULL,
+    workflow_run_id uuid NOT NULL,
+    worker_run_id uuid NOT NULL,
+    worker_result_id uuid NOT NULL,
+    review_id uuid NOT NULL,
+    readiness_evaluation_id uuid NOT NULL,
+    context_package_version_id uuid NOT NULL,
+    expected_worker_run_version bigint NOT NULL,
+    command_hash bytea NOT NULL,
+    decision jsonb NOT NULL,
+    CONSTRAINT manager_qa_result_decisions_check CHECK ((((jsonb_typeof(decision) = 'object'::text) AND ((decision ->> 'decisionId'::text) = (id)::text) AND ((decision ->> 'outcome'::text) = ANY (ARRAY['ACCEPT_FOR_ORCHESTRATION'::text, 'REQUIRE_REWORK'::text, 'ESCALATE'::text]))) IS TRUE)),
+    CONSTRAINT manager_qa_result_decisions_command_hash_check CHECK ((octet_length(command_hash) = 32)),
+    CONSTRAINT manager_qa_result_decisions_expected_worker_run_version_check CHECK ((expected_worker_run_version > 0))
+);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE governance.manager_qa_result_decisions OWNER TO ai_res_owner;
 
 CREATE TABLE governance.manager_worker_result_decisions (
     id uuid NOT NULL,
@@ -7407,6 +8759,17 @@ ALTER TABLE ONLY platform.bootstrap_state FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE platform.bootstrap_state OWNER TO ai_res_owner;
 
+CREATE TABLE platform.consultation_disclosure_operators (
+    database_login name NOT NULL,
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    user_id uuid NOT NULL
+);
+
+ALTER TABLE ONLY platform.consultation_disclosure_operators FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE platform.consultation_disclosure_operators OWNER TO ai_res_owner;
+
 CREATE TABLE platform.display_number_counters (
     organization_id uuid NOT NULL,
     project_id uuid NOT NULL,
@@ -7782,7 +9145,7 @@ CREATE TABLE platform.operation_execution_assignments (
     CONSTRAINT ck_operation_assignment_actions CHECK (((cardinality(allowed_actions) > 0) AND (array_position(allowed_actions, NULL::text) IS NULL) AND
 CASE workflow_type
     WHEN 'ManagerIntakeWorkflow'::text THEN (allowed_actions <@ ARRAY['operation.acknowledge_start'::text, 'operation.record_failure'::text, 'operation.confirm_cancellation'::text, 'manager.read_input'::text, 'manager.record_draft'::text])
-    WHEN 'PlanExecutionWorkflow'::text THEN ((allowed_actions <@ ARRAY['operation.acknowledge_start'::text, 'operation.record_failure'::text, 'operation.confirm_cancellation'::text, 'plan.materialize_tasks'::text, 'plan.read_worker_dispatch'::text, 'manager.read_coordination_request'::text, 'manager.record_coordination_decision'::text, 'plan.record_worker_readiness'::text, 'manager.read_worker_result_review'::text, 'manager.record_worker_result_review'::text, 'manager.read_worker_result_receipt'::text]) AND ((workflow_contract_version = 2) OR (NOT (allowed_actions && ARRAY['plan.read_worker_dispatch'::text, 'manager.read_coordination_request'::text, 'manager.record_coordination_decision'::text, 'plan.record_worker_readiness'::text, 'manager.read_worker_result_review'::text, 'manager.record_worker_result_review'::text, 'manager.read_worker_result_receipt'::text]))))
+    WHEN 'PlanExecutionWorkflow'::text THEN ((allowed_actions <@ ARRAY['operation.acknowledge_start'::text, 'operation.record_failure'::text, 'operation.confirm_cancellation'::text, 'plan.materialize_tasks'::text]) OR ((workflow_contract_version = 2) AND (allowed_actions <@ ARRAY['operation.acknowledge_start'::text, 'operation.record_failure'::text, 'operation.confirm_cancellation'::text, 'plan.materialize_tasks'::text, 'plan.read_worker_dispatch'::text, 'plan.record_worker_readiness'::text, 'plan.read_worker_readiness_input'::text, 'manager.read_coordination_request'::text, 'manager.record_coordination_decision'::text, 'manager.read_coordination_event'::text, 'manager.read_worker_result_review'::text, 'manager.record_worker_result_review'::text, 'manager.read_worker_result_receipt'::text, 'manager.record_qa_result_review'::text])))
     ELSE (allowed_actions <@ ARRAY['operation.acknowledge_start'::text, 'operation.record_failure'::text, 'operation.confirm_cancellation'::text])
 END)),
     CONSTRAINT ck_operation_assignment_digest CHECK ((octet_length(input_digest) = 32)),
@@ -7825,7 +9188,7 @@ CREATE TABLE platform.platform_auth_events (
     reason text NOT NULL,
     occurred_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
     action text,
-    CONSTRAINT ck_platform_auth_reason CHECK (((((reason = ANY (ARRAY['INVALID_CREDENTIAL'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text, 'INVALID_REQUEST'::text])) AND (action IS NULL)) OR ((reason = 'AUTHORIZED'::text) AND (action = ANY (ARRAY['AUTHORIZE_START'::text, 'REGISTER_TASK'::text, 'CHECK_TASK'::text, 'AUTHORIZE_RECONCILIATION_DESCRIBE'::text, 'AUTHORIZE_BOUND_STATUS'::text, 'AUTHORIZE_BOUND_CANCEL'::text, 'AUTHORIZE_WORKER_SCHEDULE'::text, 'REGISTER_WORKER_ACTIVITY'::text, 'CHECK_WORKER_ACTIVITY_REPLY'::text, 'AUTHORIZE_PLAN_DISPATCH_WAKE'::text, 'AUTHORIZE_PLAN_COORDINATION_NOTICE'::text]))) OR ((action = 'AUTHORIZE_ASSIGNED_DELIVERY'::text) AND (reason = ANY (ARRAY['AUTHORIZED'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text])))) IS TRUE))
+    CONSTRAINT ck_platform_auth_reason CHECK (((((reason = ANY (ARRAY['INVALID_CREDENTIAL'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text, 'INVALID_REQUEST'::text])) AND (action IS NULL)) OR ((reason = 'AUTHORIZED'::text) AND (action = ANY (ARRAY['AUTHORIZE_START'::text, 'REGISTER_TASK'::text, 'CHECK_TASK'::text, 'AUTHORIZE_RECONCILIATION_DESCRIBE'::text, 'AUTHORIZE_BOUND_STATUS'::text, 'AUTHORIZE_BOUND_CANCEL'::text, 'AUTHORIZE_WORKER_SCHEDULE'::text, 'REGISTER_WORKER_ACTIVITY'::text, 'CHECK_WORKER_ACTIVITY_REPLY'::text, 'AUTHORIZE_PLAN_DISPATCH_WAKE'::text, 'AUTHORIZE_PLAN_COORDINATION_NOTICE'::text, 'AUTHORIZE_HANDOFF_SOURCE_STOP'::text]))) OR ((action = 'AUTHORIZE_ASSIGNED_DELIVERY'::text) AND (reason = ANY (ARRAY['AUTHORIZED'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text])))) IS TRUE))
 );
 
 ALTER TABLE ONLY platform.platform_auth_events FORCE ROW LEVEL SECURITY;
@@ -7871,6 +9234,9 @@ CREATE TABLE platform.worker_activity_receipts (
     scheduled_event_id bigint NOT NULL,
     attempt integer NOT NULL,
     issued_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    native_start_request_id uuid,
+    native_start_stamp integer,
+    CONSTRAINT ck_worker_native_start_pair CHECK ((((native_start_request_id IS NULL) AND (native_start_stamp IS NULL)) OR ((native_start_request_id IS NOT NULL) AND (native_start_stamp IS NOT NULL) AND (native_start_stamp >= 0)))),
     CONSTRAINT worker_activity_receipts_attempt_check CHECK ((attempt > 0)),
     CONSTRAINT worker_activity_receipts_scheduled_event_id_check CHECK ((scheduled_event_id > 0)),
     CONSTRAINT worker_activity_receipts_token_digest_check CHECK ((octet_length(token_digest) = 32))
@@ -8588,7 +9954,7 @@ CREATE TABLE work.task_events (
     CONSTRAINT task_events_actor_type_check CHECK ((actor_type = ANY (ARRAY['USER'::text, 'MANAGER'::text, 'SERVICE'::text, 'SYSTEM'::text]))),
     CONSTRAINT task_events_aggregate_sequence_check CHECK ((aggregate_sequence > 0)),
     CONSTRAINT task_events_aggregate_version_check CHECK ((aggregate_version > 0)),
-    CONSTRAINT task_events_event_type_check CHECK ((event_type = ANY (ARRAY['task.created'::text, 'task.state.changed'::text, 'task.ready'::text]))),
+    CONSTRAINT task_events_event_type_check CHECK ((event_type = ANY (ARRAY['task.created'::text, 'task.state.changed'::text, 'task.ready'::text, 'task.started'::text, 'task.completed'::text]))),
     CONSTRAINT task_events_schema_version_check CHECK ((schema_version = 1))
 );
 
@@ -8874,6 +10240,9 @@ ALTER TABLE ONLY decisions.unknowns
 ALTER TABLE ONLY execution.assigned_worker_model_hold_bindings
     ADD CONSTRAINT assigned_worker_model_hold_bindings_pkey PRIMARY KEY (reservation_id);
 
+ALTER TABLE ONLY execution.consultation_disclosure_grants
+    ADD CONSTRAINT consultation_disclosure_grants_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY execution.legacy_worker_run_starts
     ADD CONSTRAINT legacy_worker_run_starts_pkey PRIMARY KEY (worker_run_id);
 
@@ -8954,6 +10323,12 @@ ALTER TABLE ONLY execution.worker_run_grants
 
 ALTER TABLE ONLY governance.manager_proposal_decisions
     ADD CONSTRAINT manager_proposal_decisions_proposal_version_id_key UNIQUE (proposal_version_id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_organization_id_project_id_work_key UNIQUE (organization_id, project_id, worker_run_id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_pkey PRIMARY KEY (organization_id, project_id, id);
 
 ALTER TABLE ONLY governance.approvals
     ADD CONSTRAINT pk_approvals PRIMARY KEY (id);
@@ -9170,6 +10545,9 @@ ALTER TABLE ONLY organization.memberships
 
 ALTER TABLE ONLY platform.alembic_version
     ADD CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num);
+
+ALTER TABLE ONLY platform.consultation_disclosure_operators
+    ADD CONSTRAINT consultation_disclosure_operators_pkey PRIMARY KEY (database_login, organization_id, project_id, user_id);
 
 ALTER TABLE ONLY platform.manager_epic_context_versions
     ADD CONSTRAINT manager_epic_context_versions_operation_id_key UNIQUE (operation_id);
@@ -9565,6 +10943,10 @@ CREATE INDEX ix_outbox_events_pending ON audit.outbox_events USING btree (availa
 
 CREATE INDEX ix_outbox_events_quarantined ON audit.outbox_events USING btree (created_at) WHERE (status = 'QUARANTINED'::text);
 
+CREATE INDEX ix_outbox_handoff_proof_scope ON audit.outbox_events USING btree (handoff_assignment_id, event_id) WHERE ((handoff_namespace IS NOT NULL) AND (NOT handoff_proof_requeued) AND (status = ANY (ARRAY['PENDING'::text, 'IN_FLIGHT'::text, 'QUARANTINED'::text])));
+
+CREATE INDEX ix_outbox_handoff_route ON audit.outbox_events USING btree (handoff_namespace, created_at, aggregate_sequence) WHERE ((destination = 'orchestration.worker-handoff-cancel'::text) AND (handoff_namespace IS NOT NULL) AND (status = ANY (ARRAY['PENDING'::text, 'IN_FLIGHT'::text])));
+
 CREATE INDEX ix_outbox_protected_route ON audit.outbox_events USING btree (dispatch_namespace, created_at, aggregate_sequence) WHERE ((dispatch_namespace IS NOT NULL) AND (status = ANY (ARRAY['PENDING'::text, 'IN_FLIGHT'::text])));
 
 CREATE INDEX ix_context_package_items_artifact_version_id ON context.context_package_items USING btree (artifact_version_id) WHERE (artifact_version_id IS NOT NULL);
@@ -9628,6 +11010,8 @@ CREATE INDEX ix_product_budget_legacy_worker ON execution.product_model_budget_r
 CREATE INDEX ix_readiness_evaluations_worker_definition_version_id ON execution.readiness_evaluations USING btree (worker_definition_version_id);
 
 CREATE INDEX ix_readiness_evaluations_worker_run_id_created_at ON execution.readiness_evaluations USING btree (worker_run_id, created_at DESC);
+
+CREATE UNIQUE INDEX uq_live_consultation_disclosure ON execution.consultation_disclosure_grants USING btree (organization_id, project_id, source_worker_run_id, source_grant_id, coordination_request_id, review_decision_id, projection_sha256) WHERE (revoked_at IS NULL);
 
 CREATE INDEX ix_approvals_approver_user_id ON governance.approvals USING btree (approver_user_id);
 
@@ -9851,6 +11235,8 @@ CREATE TRIGGER trg_worker_definitions_guard BEFORE DELETE OR UPDATE ON agents.wo
 
 CREATE TRIGGER trg_worker_definitions_no_truncate BEFORE TRUNCATE ON agents.worker_definitions FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
 
+CREATE CONSTRAINT TRIGGER trg_worker_handoff_atomic_transfer AFTER INSERT OR UPDATE OF started_with_readiness_evaluation_id ON agents.worker_runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((new.started_with_readiness_evaluation_id IS NOT NULL)) EXECUTE FUNCTION execution.require_handoff_transfer_on_start();
+
 CREATE TRIGGER trg_worker_notices_immutable BEFORE DELETE OR UPDATE ON agents.worker_notices FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
 
 CREATE TRIGGER trg_worker_notices_no_truncate BEFORE TRUNCATE ON agents.worker_notices FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
@@ -9947,6 +11333,8 @@ CREATE TRIGGER trg_audit_events_append_only BEFORE DELETE OR UPDATE ON audit.aud
 
 CREATE TRIGGER trg_audit_events_no_truncate BEFORE TRUNCATE ON audit.audit_events FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
 
+CREATE TRIGGER trg_handoff_stop_quarantine AFTER UPDATE OF status ON audit.outbox_events FOR EACH ROW WHEN (((old.status <> 'QUARANTINED'::text) AND (new.status = 'QUARANTINED'::text) AND (new.handoff_namespace IS NOT NULL) AND (NOT new.handoff_proof_requeued))) EXECUTE FUNCTION audit.requeue_handoff_with_stop_proof();
+
 CREATE TRIGGER trg_inbox_checkpoints_advance BEFORE UPDATE ON audit.inbox_checkpoints FOR EACH ROW EXECUTE FUNCTION audit.assert_checkpoint_advances();
 
 CREATE TRIGGER trg_inbox_checkpoints_immutable_columns BEFORE UPDATE ON audit.inbox_checkpoints FOR EACH ROW EXECUTE FUNCTION platform.keep_columns_immutable('consumer_name', 'aggregate_type', 'aggregate_id');
@@ -9966,6 +11354,10 @@ CREATE TRIGGER trg_outbox_events_immutable_columns BEFORE UPDATE ON audit.outbox
 CREATE CONSTRAINT TRIGGER trg_outbox_events_matches_event AFTER INSERT ON audit.outbox_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((new.aggregate_type <> 'WORKER_COORDINATION_REQUEST'::text)) EXECUTE FUNCTION audit.assert_outbox_matches_event();
 
 CREATE TRIGGER trg_outbox_events_replay_count_step BEFORE UPDATE ON audit.outbox_events FOR EACH ROW EXECUTE FUNCTION audit.assert_replay_count_step();
+
+CREATE TRIGGER trg_outbox_handoff_route BEFORE INSERT ON audit.outbox_events FOR EACH ROW WHEN ((new.destination = 'orchestration.worker-handoff-cancel'::text)) EXECUTE FUNCTION audit.set_handoff_outbox_route();
+
+CREATE TRIGGER trg_outbox_handoff_route_immutable BEFORE UPDATE ON audit.outbox_events FOR EACH ROW EXECUTE FUNCTION platform.keep_columns_immutable('handoff_operation_id', 'handoff_assignment_id', 'handoff_namespace');
 
 CREATE TRIGGER trg_context_package_items_append_only BEFORE DELETE OR UPDATE ON context.context_package_items FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
 
@@ -10126,6 +11518,12 @@ CREATE CONSTRAINT TRIGGER trg_change_requests_sequence AFTER INSERT OR UPDATE OF
 CREATE TRIGGER trg_change_requests_touch BEFORE UPDATE ON governance.change_requests FOR EACH ROW EXECUTE FUNCTION platform.touch_row();
 
 CREATE TRIGGER trg_manager_proposal_decisions_immutable BEFORE DELETE OR UPDATE ON governance.manager_proposal_decisions FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_manager_qa_result_decisions_binding BEFORE INSERT ON governance.manager_qa_result_decisions FOR EACH ROW EXECUTE FUNCTION governance.check_manager_qa_result_decision();
+
+CREATE TRIGGER trg_manager_qa_result_decisions_immutable BEFORE DELETE OR UPDATE ON governance.manager_qa_result_decisions FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_manager_qa_result_decisions_no_truncate BEFORE TRUNCATE ON governance.manager_qa_result_decisions FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
 
 CREATE TRIGGER trg_manager_worker_result_decisions_binding BEFORE INSERT ON governance.manager_worker_result_decisions FOR EACH ROW EXECUTE FUNCTION governance.check_manager_worker_result_decision();
 
@@ -10290,6 +11688,8 @@ CREATE TRIGGER trg_bootstrap_state_no_truncate BEFORE TRUNCATE ON platform.boots
 CREATE TRIGGER trg_display_number_counters_advance BEFORE UPDATE ON platform.display_number_counters FOR EACH ROW EXECUTE FUNCTION platform.advance_by_one('last_number');
 
 CREATE TRIGGER trg_display_number_counters_immutable_columns BEFORE UPDATE ON platform.display_number_counters FOR EACH ROW EXECUTE FUNCTION platform.keep_columns_immutable('organization_id', 'project_id', 'counter_kind');
+
+CREATE TRIGGER trg_handoff_stop_receipt AFTER INSERT ON platform.task_issuance_receipts FOR EACH ROW WHEN (((new.principal = 'MANAGER_RUNTIME'::text) AND (new.queue = 'ai-res-manager'::text) AND (new.task_kind = 'WORKFLOW'::text))) EXECUTE FUNCTION audit.requeue_handoff_with_stop_proof();
 
 CREATE TRIGGER trg_idempotency_records_freeze_finished BEFORE UPDATE ON platform.idempotency_records FOR EACH ROW EXECUTE FUNCTION platform.freeze_when_status_in('status', 'COMPLETED', 'REJECTED');
 
@@ -10668,6 +12068,9 @@ ALTER TABLE ONLY audit.outbox_events
 ALTER TABLE ONLY audit.outbox_events
     ADD CONSTRAINT fk_outbox_events_organization_id_project_id_projects FOREIGN KEY (organization_id, project_id) REFERENCES project.projects(organization_id, id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY audit.outbox_events
+    ADD CONSTRAINT fk_outbox_handoff_route FOREIGN KEY (organization_id, project_id, handoff_operation_id, handoff_assignment_id, handoff_namespace) REFERENCES platform.operation_execution_assignments(organization_id, project_id, operation_id, id, namespace) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;
+
 ALTER TABLE ONLY context.context_package_items
     ADD CONSTRAINT fk_context_package_items_artifact_version_id_artifact_versions FOREIGN KEY (organization_id, project_id, artifact_version_id) REFERENCES artifacts.artifact_versions(organization_id, project_id, id) ON DELETE RESTRICT;
 
@@ -10787,6 +12190,18 @@ ALTER TABLE ONLY decisions.unknowns
 
 ALTER TABLE ONLY execution.assigned_worker_model_hold_bindings
     ADD CONSTRAINT assigned_worker_model_hold_bindings_reservation_id_fkey FOREIGN KEY (reservation_id) REFERENCES execution.product_model_budget_reservations(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY execution.consultation_disclosure_grants
+    ADD CONSTRAINT consultation_disclosure_grant_organization_id_project_id_r_fkey FOREIGN KEY (organization_id, project_id, review_decision_id) REFERENCES governance.manager_worker_result_decisions(organization_id, project_id, id);
+
+ALTER TABLE ONLY execution.consultation_disclosure_grants
+    ADD CONSTRAINT consultation_disclosure_grant_organization_id_project_id_s_fkey FOREIGN KEY (organization_id, project_id, source_worker_run_id, coordination_request_id) REFERENCES agents.worker_coordination_requests(organization_id, project_id, source_worker_run_id, id);
+
+ALTER TABLE ONLY execution.consultation_disclosure_grants
+    ADD CONSTRAINT consultation_disclosure_grant_source_worker_run_id_source__fkey FOREIGN KEY (source_worker_run_id, source_grant_id) REFERENCES execution.worker_run_grants(worker_run_id, id);
+
+ALTER TABLE ONLY execution.consultation_disclosure_grants
+    ADD CONSTRAINT consultation_disclosure_grants_organization_id_approved_by_fkey FOREIGN KEY (organization_id, approved_by) REFERENCES iam.users(organization_id, id);
 
 ALTER TABLE ONLY execution.product_model_budget_reservations
     ADD CONSTRAINT fk_product_worker_reservation FOREIGN KEY (organization_id, project_id, worker_run_id, worker_budget_reservation_id) REFERENCES execution.worker_budget_reservations(organization_id, project_id, worker_run_id, id) ON DELETE RESTRICT;
@@ -10989,6 +12404,27 @@ ALTER TABLE ONLY governance.manager_proposal_decisions
 ALTER TABLE ONLY governance.manager_proposal_decisions
     ADD CONSTRAINT manager_proposal_decisions_organization_id_project_id_prop_fkey FOREIGN KEY (organization_id, project_id, proposal_version_id, content_hash) REFERENCES work.manager_proposal_versions(organization_id, project_id, id, content_hash) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_assignment_id_fkey FOREIGN KEY (assignment_id) REFERENCES platform.operation_execution_assignments(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_organization_id_project_id_con_fkey FOREIGN KEY (organization_id, project_id, context_package_version_id) REFERENCES context.context_package_versions(organization_id, project_id, id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_organization_id_project_id_ope_fkey FOREIGN KEY (organization_id, project_id, operation_id) REFERENCES operations.operations(organization_id, project_id, id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_organization_id_project_id_wor_fkey FOREIGN KEY (organization_id, project_id, worker_run_id) REFERENCES agents.worker_runs(organization_id, project_id, id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_review_id_fkey FOREIGN KEY (review_id) REFERENCES governance.worker_result_reviews(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_worker_run_id_readiness_evalua_fkey FOREIGN KEY (worker_run_id, readiness_evaluation_id) REFERENCES execution.readiness_evaluations(worker_run_id, id);
+
+ALTER TABLE ONLY governance.manager_qa_result_decisions
+    ADD CONSTRAINT manager_qa_result_decisions_worker_run_id_worker_result_id_fkey FOREIGN KEY (worker_run_id, worker_result_id) REFERENCES agents.worker_results(worker_run_id, id);
+
 ALTER TABLE ONLY governance.manager_worker_result_decisions
     ADD CONSTRAINT manager_worker_result_decisio_organization_id_project_id_c_fkey FOREIGN KEY (organization_id, project_id, context_package_version_id) REFERENCES context.context_package_versions(organization_id, project_id, id) ON DELETE RESTRICT;
 
@@ -11120,6 +12556,12 @@ ALTER TABLE ONLY organization.memberships
 
 ALTER TABLE ONLY organization.memberships
     ADD CONSTRAINT fk_memberships_role_code_org_level_roles FOREIGN KEY (role_code, org_level) REFERENCES iam.roles(code, org_level) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY platform.consultation_disclosure_operators
+    ADD CONSTRAINT consultation_disclosure_operato_organization_id_project_id_fkey FOREIGN KEY (organization_id, project_id) REFERENCES project.projects(organization_id, id);
+
+ALTER TABLE ONLY platform.consultation_disclosure_operators
+    ADD CONSTRAINT consultation_disclosure_operators_organization_id_user_id_fkey FOREIGN KEY (organization_id, user_id) REFERENCES iam.users(organization_id, id);
 
 ALTER TABLE ONLY platform.bootstrap_state
     ADD CONSTRAINT fk_bootstrap_state_organization_id_organizations FOREIGN KEY (organization_id) REFERENCES organization.organizations(id) ON DELETE RESTRICT;
@@ -11592,6 +13034,8 @@ ALTER TABLE decisions.unknowns ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE execution.assigned_worker_model_hold_bindings ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE execution.consultation_disclosure_grants ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE execution.legacy_worker_run_starts ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY p_assigned_worker_model_hold_bindings_owner ON execution.assigned_worker_model_hold_bindings TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
@@ -11601,6 +13045,8 @@ CREATE POLICY p_legacy_worker_run_starts_migration ON execution.legacy_worker_ru
 CREATE POLICY p_legacy_worker_run_starts_tenant ON execution.legacy_worker_run_starts FOR SELECT TO ai_res_api_group USING ((EXISTS ( SELECT 1
    FROM execution.readiness_evaluations e
   WHERE ((e.worker_run_id = legacy_worker_run_starts.worker_run_id) AND (e.id = legacy_worker_run_starts.evaluation_id)))));
+
+CREATE POLICY p_owner ON execution.consultation_disclosure_grants TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
 CREATE POLICY p_product_model_budget_reservations_owner ON execution.product_model_budget_reservations TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
@@ -11720,6 +13166,8 @@ ALTER TABLE governance.change_requests ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE governance.manager_proposal_decisions ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE governance.manager_qa_result_decisions ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE governance.manager_worker_result_decisions ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY p_approvals_owner_migration ON governance.approvals TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
@@ -11757,6 +13205,10 @@ CREATE POLICY p_change_requests_tenant_scope ON governance.change_requests TO ai
 CREATE POLICY p_manager_proposal_decisions_migration ON governance.manager_proposal_decisions TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
 CREATE POLICY p_manager_proposal_decisions_tenant ON governance.manager_proposal_decisions TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
+CREATE POLICY p_manager_qa_result_decisions_api ON governance.manager_qa_result_decisions TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
+CREATE POLICY p_manager_qa_result_decisions_owner ON governance.manager_qa_result_decisions TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
 CREATE POLICY p_manager_worker_result_decisions_api ON governance.manager_worker_result_decisions TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
 
@@ -11960,6 +13412,8 @@ CREATE POLICY p_organizations_tenant_scope ON organization.organizations TO ai_r
 
 ALTER TABLE platform.bootstrap_state ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE platform.consultation_disclosure_operators ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE platform.display_number_counters ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE platform.idempotency_records ENABLE ROW LEVEL SECURITY;
@@ -12060,6 +13514,8 @@ CREATE POLICY p_operation_assignments_api_tenant ON platform.operation_execution
 
 CREATE POLICY p_operation_assignments_owner_migration ON platform.operation_execution_assignments TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
+CREATE POLICY p_owner ON platform.consultation_disclosure_operators TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
 CREATE POLICY p_plan_coordination_delivery_api ON platform.plan_coordination_deliveries TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
 
 CREATE POLICY p_plan_coordination_delivery_owner ON platform.plan_coordination_deliveries TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
@@ -12068,7 +13524,7 @@ CREATE POLICY p_plan_dispatch_wakes_owner ON platform.plan_dispatch_wakes TO ai_
 
 CREATE POLICY p_platform_auth_events_admin ON platform.platform_auth_events TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
-CREATE POLICY p_platform_auth_events_insert ON platform.platform_auth_events FOR INSERT TO ai_res_platform_api_group WITH CHECK (((((reason = ANY (ARRAY['INVALID_CREDENTIAL'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text, 'INVALID_REQUEST'::text])) AND (action IS NULL)) OR ((reason = 'AUTHORIZED'::text) AND (action = ANY (ARRAY['AUTHORIZE_START'::text, 'REGISTER_TASK'::text, 'CHECK_TASK'::text, 'AUTHORIZE_RECONCILIATION_DESCRIBE'::text, 'AUTHORIZE_BOUND_STATUS'::text, 'AUTHORIZE_BOUND_CANCEL'::text, 'AUTHORIZE_WORKER_SCHEDULE'::text, 'REGISTER_WORKER_ACTIVITY'::text, 'CHECK_WORKER_ACTIVITY_REPLY'::text, 'AUTHORIZE_PLAN_DISPATCH_WAKE'::text, 'AUTHORIZE_PLAN_COORDINATION_NOTICE'::text])))) IS TRUE));
+CREATE POLICY p_platform_auth_events_insert ON platform.platform_auth_events FOR INSERT TO ai_res_platform_api_group WITH CHECK (((((reason = ANY (ARRAY['INVALID_CREDENTIAL'::text, 'EXPIRED_OR_REPLAY'::text, 'ASSIGNMENT_DENIED'::text, 'INVALID_REQUEST'::text])) AND (action IS NULL)) OR ((reason = 'AUTHORIZED'::text) AND (action = ANY (ARRAY['AUTHORIZE_START'::text, 'REGISTER_TASK'::text, 'CHECK_TASK'::text, 'AUTHORIZE_RECONCILIATION_DESCRIBE'::text, 'AUTHORIZE_BOUND_STATUS'::text, 'AUTHORIZE_BOUND_CANCEL'::text, 'AUTHORIZE_WORKER_SCHEDULE'::text, 'REGISTER_WORKER_ACTIVITY'::text, 'CHECK_WORKER_ACTIVITY_REPLY'::text, 'AUTHORIZE_PLAN_DISPATCH_WAKE'::text, 'AUTHORIZE_PLAN_COORDINATION_NOTICE'::text, 'AUTHORIZE_HANDOFF_SOURCE_STOP'::text])))) IS TRUE));
 
 CREATE POLICY p_platform_nonces_migration ON platform.platform_request_nonces TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
@@ -12390,6 +13846,7 @@ GRANT USAGE ON SCHEMA platform TO ai_res_api_group;
 GRANT USAGE ON SCHEMA platform TO ai_res_model_admission_operator;
 GRANT USAGE ON SCHEMA platform TO ai_res_platform_api_group;
 GRANT USAGE ON SCHEMA platform TO ai_res_worker_platform_api_group;
+GRANT USAGE ON SCHEMA platform TO ai_res_consultation_operator;
 
 GRANT USAGE ON SCHEMA project TO ai_res_api_group;
 
@@ -12458,8 +13915,14 @@ GRANT ALL ON FUNCTION audit.authorize_assigned_delivery(row_ref uuid, owner_ref 
 
 REVOKE ALL ON FUNCTION audit.guard_assigned_start_quarantine() FROM PUBLIC;
 
+REVOKE ALL ON FUNCTION audit.handoff_stop_observed(cancellation_ref uuid, assignment_ref uuid) FROM PUBLIC;
+
 REVOKE ALL ON FUNCTION audit.inspect_assigned_start_replay(operation_ref uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION audit.inspect_assigned_start_replay(operation_ref uuid) TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION audit.requeue_handoff_with_stop_proof() FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION audit.set_handoff_outbox_route() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION audit.worker_coordination_completed_outbox() FROM PUBLIC;
 
@@ -12492,12 +13955,18 @@ REVOKE ALL ON FUNCTION execution.guard_check_result_insert() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION execution.guard_readiness_error_outcome() FROM PUBLIC;
 
+REVOKE ALL ON FUNCTION execution.lock_coordination_input_source(assignment_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid) FROM PUBLIC;
+
 REVOKE ALL ON FUNCTION execution.lock_run_for_evaluation() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION execution.matches_assigned_worker_model_dispatch(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, quote jsonb, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) FROM PUBLIC;
 GRANT ALL ON FUNCTION execution.matches_assigned_worker_model_dispatch(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, quote jsonb, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) TO ai_res_api_group;
 
 REVOKE ALL ON FUNCTION execution.matches_assigned_worker_model_dispatch_scope(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, quote jsonb, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION execution.matches_coordination_dispatch_scope(org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, lease_ref uuid, grant_ref uuid, scope_hash_ref bytea, namespace_ref text) FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION execution.matches_handoff_transfer(assignment_ref uuid, org_ref uuid, project_ref uuid, child_ref uuid, evaluation_ref uuid, grant_ref uuid) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION execution.matches_primary_worker_lineage(org_ref uuid, project_ref uuid, child_ref uuid, parent_ref uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION execution.matches_primary_worker_lineage(org_ref uuid, project_ref uuid, child_ref uuid, parent_ref uuid) TO ai_res_api_group;
@@ -12507,6 +13976,8 @@ REVOKE ALL ON FUNCTION execution.read_assigned_worker_budget_input(purpose text,
 REVOKE ALL ON FUNCTION execution.require_confirmed_worker_entry() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION execution.require_current_dispatch_lease() FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION execution.require_handoff_transfer_on_start() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION execution.require_worker_qa_input_start() FROM PUBLIC;
 
@@ -12522,11 +13993,15 @@ REVOKE ALL ON FUNCTION execution.reserve_assigned_worker_model_budget_scope(assi
 REVOKE ALL ON FUNCTION execution.reserve_product_model_budget(operation_ref uuid, assignment_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, grant_ref uuid, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) FROM PUBLIC;
 GRANT ALL ON FUNCTION execution.reserve_product_model_budget(operation_ref uuid, assignment_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, grant_ref uuid, reservation_ref uuid, requested_tokens bigint, requested_cost numeric) TO ai_res_api_group;
 
+REVOKE ALL ON FUNCTION execution.resolve_active_handoff_dispatch(assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid, wake_ref uuid, source_ref uuid) FROM PUBLIC;
+
 REVOKE ALL ON FUNCTION governance.assert_baseline_approved() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION governance.assert_baseline_complete() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION governance.audit_worker_manager_rework_review() FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION governance.check_manager_qa_result_decision() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION governance.check_manager_worker_result_decision() FROM PUBLIC;
 
@@ -12642,8 +14117,17 @@ GRANT ALL ON FUNCTION platform.lock_worker_input_first(assignment_ref uuid, oper
 REVOKE ALL ON FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) TO ai_res_worker_platform_api_group;
 
+REVOKE ALL ON FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.lock_worker_input_resources(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) TO ai_res_worker_platform_api_group;
+
 REVOKE ALL ON FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) TO ai_res_worker_platform_api_group;
+
+REVOKE ALL ON FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.lock_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) TO ai_res_worker_platform_api_group;
+
+REVOKE ALL ON FUNCTION platform.lock_worker_terminal_facts(org_ref uuid, project_ref uuid, operation_ref uuid, parent_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, dispatch_ref uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.lock_worker_terminal_facts(org_ref uuid, project_ref uuid, operation_ref uuid, parent_ref uuid, workflow_run_ref uuid, worker_run_ref uuid, dispatch_ref uuid) TO ai_res_api;
 
 REVOKE ALL ON FUNCTION platform.manager_epic_context_matches_draft(oid uuid, cid uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.manager_epic_context_matches_draft(oid uuid, cid uuid) TO ai_res_platform_api_group;
@@ -12653,6 +14137,9 @@ GRANT ALL ON FUNCTION platform.matches_bound_execution_status(oid uuid, rid uuid
 
 REVOKE ALL ON FUNCTION platform.matches_bound_manager_task(oid uuid, rid uuid, ns text, queue text) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.matches_bound_manager_task(oid uuid, rid uuid, ns text, queue text) TO ai_res_platform_api_group;
+
+REVOKE ALL ON FUNCTION platform.matches_handoff_source_stop(operation_ref uuid, workflow_run_ref uuid, namespace_ref text, cancellation_ref uuid, source_ref uuid, dispatch_ref uuid, scheduled_ref bigint, attempt_ref integer, digest_ref bytea) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.matches_handoff_source_stop(operation_ref uuid, workflow_run_ref uuid, namespace_ref text, cancellation_ref uuid, source_ref uuid, dispatch_ref uuid, scheduled_ref bigint, attempt_ref integer, digest_ref bytea) TO ai_res_platform_api_group;
 
 REVOKE ALL ON FUNCTION platform.matches_operation_dispatch(aid uuid, wid text, wtype text, ns text, queue text, major integer, digest bytea) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.matches_operation_dispatch(aid uuid, wid text, wtype text, ns text, queue text, major integer, digest bytea) TO ai_res_platform_api_group;
@@ -12695,6 +14182,9 @@ GRANT ALL ON FUNCTION platform.read_admitted_worker_qa_input(assignment_ref uuid
 REVOKE ALL ON FUNCTION platform.read_assigned_plan_worker_dispatch(plan_assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.read_assigned_plan_worker_dispatch(plan_assignment_ref uuid, operation_ref uuid, workflow_ref text, workflow_run_ref uuid) TO ai_res_platform_api_group;
 
+REVOKE ALL ON FUNCTION platform.read_worker_consultation_projection(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, request_ref uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.read_worker_consultation_projection(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, request_ref uuid) TO ai_res_worker_platform_api_group;
+
 REVOKE ALL ON FUNCTION platform.read_worker_primary_delivery(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, profile_ref uuid, profile_version_ref integer, output_limit integer, call_timeout double precision) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.read_worker_primary_delivery(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, profile_ref uuid, profile_version_ref integer, output_limit integer, call_timeout double precision) TO ai_res_worker_platform_api_group;
 
@@ -12725,11 +14215,20 @@ GRANT ALL ON FUNCTION platform.resolve_worker_input_attempt(assignment_ref uuid,
 REVOKE ALL ON FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean) TO ai_res_worker_platform_api_group;
 
+REVOKE ALL ON FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.resolve_worker_input_policy_facts(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, first_input boolean, action_ref text) TO ai_res_worker_platform_api_group;
+
 REVOKE ALL ON FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) TO ai_res_worker_platform_api_group;
 
+REVOKE ALL ON FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.resolve_worker_input_resume(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone, action_ref text) TO ai_res_worker_platform_api_group;
+
 REVOKE ALL ON FUNCTION platform.resolve_worker_result_submission(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.resolve_worker_result_submission(assignment_ref uuid, operation_ref uuid, worker_run_ref uuid, evaluation_ref uuid, grant_ref uuid, digest bytea, credential_expires timestamp with time zone) TO ai_res_worker_platform_api_group;
+
+REVOKE ALL ON FUNCTION platform.set_consultation_disclosure(org_ref uuid, project_ref uuid, user_ref uuid, bearer_digest bytea, session_proof text, source_ref uuid, grant_ref uuid, request_ref uuid, review_ref uuid, projection_hash text, expiry timestamp with time zone, allowed_refs jsonb, acl_ref uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION platform.set_consultation_disclosure(org_ref uuid, project_ref uuid, user_ref uuid, bearer_digest bytea, session_proof text, source_ref uuid, grant_ref uuid, request_ref uuid, review_ref uuid, projection_hash text, expiry timestamp with time zone, allowed_refs jsonb, acl_ref uuid) TO ai_res_consultation_operator;
 
 REVOKE ALL ON FUNCTION platform.stage_plan_dispatch_wake(dispatch_ref uuid, invalidated boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.stage_plan_dispatch_wake(dispatch_ref uuid, invalidated boolean) TO ai_res_api_group;
@@ -12899,6 +14398,8 @@ GRANT SELECT,INSERT ON TABLE governance.change_request_events TO ai_res_api_grou
 GRANT SELECT,INSERT,UPDATE ON TABLE governance.change_requests TO ai_res_api_group;
 
 GRANT SELECT,INSERT ON TABLE governance.manager_proposal_decisions TO ai_res_api_group;
+
+GRANT SELECT,INSERT ON TABLE governance.manager_qa_result_decisions TO ai_res_api_group;
 
 GRANT SELECT,INSERT ON TABLE governance.manager_worker_result_decisions TO ai_res_api_group;
 

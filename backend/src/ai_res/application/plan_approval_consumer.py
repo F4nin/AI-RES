@@ -12,7 +12,7 @@ from uuid import UUID
 
 from opentelemetry import metrics
 from opentelemetry.trace import StatusCode, Tracer
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -79,6 +79,7 @@ class PlanApprovalSchedule(BaseModel):
     page_size: int = Field(gt=0, lt=2**63)
     workflow_contract_version: int = CONTRACT_VERSION
     primary: PlanPrimarySchedule | None = None
+    require_independent_qa: bool = False
 
     @field_validator("workflow_contract_version")
     @classmethod
@@ -86,6 +87,12 @@ class PlanApprovalSchedule(BaseModel):
         if not supports_assigned_workflow_major(PLAN_EXECUTION_WORKFLOW, version):
             raise ValueError("unsupported Plan workflow contract major")
         return version
+
+    @model_validator(mode="after")
+    def validate_qa_workflow_version(self) -> "PlanApprovalSchedule":
+        if self.require_independent_qa and self.workflow_contract_version != PLAN_WORKFLOW_CONTRACT_VERSION:
+            raise ValueError("independent QA requires Plan workflow v2")
+        return self
 
 
 @asynccontextmanager
@@ -132,7 +139,7 @@ async def _consume(
                     async with asyncio.timeout(schedule.page_timeout_seconds):
                         await prepare_approved_plan_page(
                             factory, scope.organization_id, scope.project_id, dispatch_namespace=namespace, page_size=schedule.page_size,
-                            workflow_contract_version=schedule.workflow_contract_version,
+                            workflow_contract_version=schedule.workflow_contract_version, require_independent_qa=schedule.require_independent_qa,
                         )
                 except (SQLAlchemyError, TimeoutError) as exc:
                     span.set_status(StatusCode.ERROR)

@@ -167,6 +167,7 @@ def check_derivative(
             or run.readiness_evaluation_id == parent.readiness_evaluation_id or run.budget_id == parent.budget_id
             or not run.grant_ids or not run.grant_ids.isdisjoint(parent.grant_ids)
             or child.gate_ready is not True or not _aware(child.gate_expires_at) or child.gate_expires_at <= now
+            or child.purpose is CoordinationType.HANDOFF and run.task_id != parent.task_id
             or child.purpose is CoordinationType.DELEGATED_SUBTASK and run.task_id == parent.task_id):
         return CoordinationDenial.DERIVATIVE
     budget, maximum = child.budget, limits.max_budget

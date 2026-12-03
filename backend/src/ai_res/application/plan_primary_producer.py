@@ -1,4 +1,4 @@
-"""Prepare one root PRIMARY through Policy, grant and durable budget, without faking a Gate."""
+"""Prepare root or same-Task rework PRIMARY through Policy, grant and durable budget."""
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -10,8 +10,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.application.context import worker_context_resources
-from ai_res.application.plan_acceptance_policy import PlanAcceptancePolicy
-from ai_res.application.plan_primary_preparation import begin_plan_primary_preparation, prepare_plan_primary_candidate
+from ai_res.application.plan_acceptance_policy import PlanAcceptanceBinding, PlanAcceptancePolicy
+from ai_res.application.plan_primary_preparation import begin_plan_primary_preparation, begin_plan_rework_preparation, prepare_plan_primary_candidate
 from ai_res.application.plan_verification_plan import PlanVerificationConfig, VerificationPlanMechanism
 from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
 from ai_res.application.worker_budget import PostgresWorkerBudgetLedger, WorkerBudgetScope
@@ -28,6 +28,7 @@ from ai_res.platform.worker_runtime_contract import WORKER_CHECKPOINT_ACTIONS, W
 
 if TYPE_CHECKING:
     from ai_res.application.plan_primary_gate import EvaluatedPrimaryAuthority
+    from ai_res.application.worker_coordination_authority import HandoffGateReservation
 
 _PREPARED = metrics.get_meter(__name__).create_counter("ai_res.plan.primary_authority.prepared")
 _DEFAULT_ACTIONS = (
@@ -86,21 +87,38 @@ class PlanPrimaryProducer:
 
     async def prepare(
         self, *, organization_id: UUID, project_id: UUID, operation_id: UUID, assignment_id: UUID, decision_id: UUID | str,
+        rework_run_id: UUID | None = None, rework_binding: PlanAcceptanceBinding | None = None,
     ) -> PreparedPrimaryAuthority:
         config = self._config
         if config.model_profile_id is None:
             raise ValueError("An exact approved Model profile is required for PRIMARY preparation.")
+        if (rework_run_id is None) != (rework_binding is None):
+            raise ValueError("A rework Run requires an exact Plan acceptance binding.")
         decision_id = UUID(str(decision_id))
+
+        async def begin_bound(session: AsyncSession, run_id: UUID) -> None:
+            if rework_run_id is None:
+                await begin_plan_primary_preparation(
+                    session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
+                    assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version, worker_run_id=run_id,
+                )
+            else:
+                assert rework_binding is not None
+                await begin_plan_rework_preparation(
+                    session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
+                    assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version, worker_run_id=run_id,
+                    binding=rework_binding,
+                )
+
         async with UnitOfWork(self._factory) as uow:
             await uow.with_tenant(organization_id, project_id)
-            run_id = await prepare_plan_primary_candidate(
-                uow.session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
-                assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version,
-            )
-            await begin_plan_primary_preparation(
-                uow.session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
-                assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version, worker_run_id=run_id,
-            )
+            run_id = rework_run_id
+            if run_id is None:
+                run_id = await prepare_plan_primary_candidate(
+                    uow.session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
+                    assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version,
+                )
+            await begin_bound(uow.session, run_id)
             run = await WorkerRunRepository(uow.session).get(run_id)
             if run is None:
                 raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "The PRIMARY candidate is unavailable.")
@@ -109,16 +127,16 @@ class PlanPrimaryProducer:
         expires_at = utc_now() + config.grant_lifetime
         authorized = await authorize_worker_grant(self._policy, run, scope, expires_at=expires_at, timeout_seconds=5)
 
-        async with UnitOfWork(self._factory) as uow:
-            await uow.with_tenant(organization_id, project_id)
-            await begin_plan_primary_preparation(
-                uow.session, organization_id=organization_id, project_id=project_id, operation_id=operation_id,
-                assignment_id=assignment_id, decision_id=decision_id, policy_version=config.policy_version, worker_run_id=run_id,
-            )
+        async def revalidate(session: AsyncSession) -> None:
+            await begin_bound(session, run_id)
             request = worker_grant_policy_request(run, scope, authorized.expires_at)
-            revalidated = await self._policy.revalidate(uow.session, request)
+            revalidated = await self._policy.revalidate(session, request)
             if revalidated.effect is not Effect.ALLOW:
                 raise ProblemError(ErrorCode.ACCESS_DENIED, "The PRIMARY grant was not revalidated.")
+
+        async with UnitOfWork(self._factory) as uow:
+            await uow.with_tenant(organization_id, project_id)
+            await revalidate(uow.session)
             grant = await record_worker_grant(uow.session, authorized, correlation_id=uuid4())
             budget_grant_id = await uow.session.scalar(text("""
                 SELECT grant_id FROM execution.worker_run_budgets WHERE worker_run_id=:run
@@ -128,6 +146,7 @@ class PlanPrimaryProducer:
         budget_scope = WorkerBudgetScope(organization_id, project_id, operation_id, run_id, grant.id, config.budget_profile_version)
         await PostgresWorkerBudgetLedger(self._factory, budget_scope).establish(
             config.budget, waiting_plan_assignment_id=assignment_id,
+            authority_revalidate=revalidate if rework_run_id is not None else None,
         )
         _PREPARED.add(1, {"outcome": "prepared"})
         return PreparedPrimaryAuthority(run_id, grant.id, organization_id, project_id, operation_id, grant.expires_at)
@@ -138,12 +157,14 @@ class PlanPrimaryProducer:
 
     async def evaluate(
         self, authority: PreparedPrimaryAuthority, *, assignment_id: UUID, previous_evaluation_id: UUID | None = None,
+        handoff: "HandoffGateReservation | None" = None,
     ) -> "EvaluatedPrimaryAuthority":
         """Evaluate an already prepared Run; do not repeat grant or budget issuance."""
         from ai_res.application.plan_primary_gate import evaluate_prepared_primary
         return await evaluate_prepared_primary(
             self._factory, self._policy, self._config, authority, assignment_id=assignment_id, previous_evaluation_id=previous_evaluation_id,
             verification_mechanism=self._verification_mechanism, runtime_managed_versions=self._runtime_managed_versions,
+            handoff=handoff,
         )
 
     def _scope(self, context: ContextPackageSnapshot) -> WorkerGrantScope:

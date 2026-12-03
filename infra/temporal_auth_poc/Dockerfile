@@ -22,17 +22,23 @@ RUN test "$(go env GOVERSION)" = go1.27.4 \
 ENV GOFLAGS="-mod=readonly -modfile=/src/security.mod"
 RUN go mod download && go mod verify && sha256sum -c /tmp/expected-locks.sha256
 
-COPY assigned_completion.go assigned_completion_test.go assigned_failure.go assigned_failure_test.go assigned_poll.go assigned_start.go assigned_start_test.go \
-     assigned_worker.go main.go main_test.go probe_main.go receipts.go reconciliation_describe.go /src/cmd/aires-auth-poc/
+COPY assigned_completion.go assigned_completion_test.go assigned_failure.go assigned_failure_test.go assigned_handoff_stop.go assigned_handoff_stop_test.go assigned_poll.go assigned_start.go assigned_start_test.go \
+     assigned_worker.go worker_terminal_observer.go worker_terminal_observer_test.go consultation_frontend.go consultation_frontend_test.go main.go main_test.go probe_main.go receipts.go reconciliation_describe.go /src/cmd/aires-auth-poc/
+COPY activity_issuance/*.go /src/common/activityissuance/
+COPY activity-issuance.patch consultation-history.patch consultation-frontend.patch /tmp/build-inputs/
+RUN git apply /tmp/build-inputs/activity-issuance.patch /tmp/build-inputs/consultation-history.patch
+RUN git apply /tmp/build-inputs/consultation-frontend.patch
+COPY consultation_activity/*.go /src/service/history/api/consultationactivity/
 COPY Dockerfile .dockerignore security-locks.patch /tmp/build-inputs/
 
 RUN --network=none \
     --mount=type=cache,target=/root/.cache/go-build \
-    go test -p 2 -trimpath -count=1 ./cmd/aires-auth-poc \
+    go test -p 2 -trimpath -count=1 ./cmd/aires-auth-poc ./service/history/api/consultationactivity ./common/activityissuance \
+ && go test -p 2 -trimpath -count=1 -run '^TestConsultationSingleHistoryDispatch$' ./client/history \
  && mkdir /out \
  && go build -p 2 -trimpath -buildvcs=false -ldflags='-buildid=' -o /out/temporal-auth-poc ./cmd/aires-auth-poc \
  && go mod verify && sha256sum -c /tmp/expected-locks.sha256 \
- && sha256sum /src/cmd/aires-auth-poc/*.go /tmp/build-inputs/Dockerfile /tmp/build-inputs/.dockerignore /tmp/build-inputs/security-locks.patch > /out/extension.sha256 \
+ && sha256sum /src/cmd/aires-auth-poc/*.go /src/service/history/api/consultationactivity/*.go /src/common/activityissuance/*.go /tmp/build-inputs/activity-issuance.patch /tmp/build-inputs/consultation-history.patch /tmp/build-inputs/consultation-frontend.patch /tmp/build-inputs/Dockerfile /tmp/build-inputs/.dockerignore /tmp/build-inputs/security-locks.patch > /out/extension.sha256 \
  && go version -m /out/temporal-auth-poc > /out/go-build-info.txt \
  && readelf -l /out/temporal-auth-poc > /out/elf-program-headers.txt \
  && if grep -q INTERP /out/elf-program-headers.txt; then exit 1; fi
@@ -62,7 +68,7 @@ COPY postgres_probe_test.go /src/cmd/aires-auth-poc/
 WORKDIR /src
 RUN --network=none \
     --mount=type=cache,target=/root/.cache/go-build \
-    go test -p 2 -trimpath -count=1 -tags temporal_postgres_probe ./cmd/aires-auth-poc \
+    go test -p 2 -trimpath -count=1 -tags temporal_postgres_probe ./cmd/aires-auth-poc ./service/history/api/consultationactivity \
  && go test -p 2 -trimpath -buildvcs=false -ldflags='-buildid=' -tags temporal_postgres_probe -c \
         -o /out/temporal-postgres-test ./cmd/aires-auth-poc \
  && go mod verify && sha256sum -c /tmp/expected-locks.sha256
@@ -84,7 +90,7 @@ RUN --network=none \
  && go build -p 2 -tags temporal_runtime -trimpath -buildvcs=false -ldflags='-buildid=' \
         -o /out/temporal-native ./cmd/aires-auth-poc \
  && go mod verify && sha256sum -c /tmp/expected-locks.sha256 \
- && sha256sum /src/cmd/aires-auth-poc/*.go /tmp/build-inputs/Dockerfile /tmp/build-inputs/.dockerignore /tmp/build-inputs/security-locks.patch > /out/runtime-extension.sha256 \
+ && sha256sum /src/cmd/aires-auth-poc/*.go /src/service/history/api/consultationactivity/*.go /src/common/activityissuance/*.go /tmp/build-inputs/activity-issuance.patch /tmp/build-inputs/consultation-history.patch /tmp/build-inputs/consultation-frontend.patch /tmp/build-inputs/Dockerfile /tmp/build-inputs/.dockerignore /tmp/build-inputs/security-locks.patch > /out/runtime-extension.sha256 \
  && go version -m /out/temporal-native > /out/runtime-go-build-info.txt \
  && readelf -l /out/temporal-native > /out/runtime-elf-program-headers.txt \
  && if grep -q INTERP /out/runtime-elf-program-headers.txt; then exit 1; fi

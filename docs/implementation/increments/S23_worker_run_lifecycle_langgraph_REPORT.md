@@ -1,5 +1,47 @@
 # S23 — WorkerRun lifecycle и LangGraph Runtime
 
+## ADR-340 · синтетический Worker Gateway · 2026-12-03
+
+Отдельный Worker в защищённом Compose получил результат `CALL_MODEL`
+по DOC-088 v0.3. Backend привязал запрос к native Activity и точному
+сохранённому входу, проверил Policy и списал оба бюджета в PostgreSQL.
+Тесты покрывают недействительный grant и конкурирующий повтор.
+[Проверки и ограничения](../reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## NCP-36 · точное наблюдение Worker Activity · 2026-12-03
+
+Native Frontend проверяет одну последнюю указанную Activity в снимке
+History точного Plan v2 и отдаёт Backend итог без содержимого событий.
+Backend повторно сверяет точные факты, атомарно фиксирует исход и
+выдаёт Plan v2 компактную квитанцию. Сценарии с неподтверждёнными
+эффектами остаются на сверке. Этап IN_PROGRESS.
+[Проверки и границы](../reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## Общая приёмка G03 · 2026-12-03
+
+Отказ на первом входе по устаревшему Gate подтверждён PostgreSQL. Штатный endpoint запуска и native сверка окончательной Activity без Result остаются открытыми.
+Статус этапа IN_PROGRESS. [Команды, ревью и ограничения](../reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+## G-160 · запись checkpoint после результата · ADR-332
+
+Две команды записи DOC-088 допускаются в `RESULT_SUBMITTED`,
+`VALIDATING` и `REVIEW_PENDING` при совпадении результата и текущих
+полномочиях своего Run. Backend использует отдельный допуск 0138
+и повторяет его под блокировками. WorkerReasoning фиксирует родительский
+checkpoint синхронно. Аудит хранения поддерживает окно обновления
+между provision и Alembic. Миграция 0138 добавляет внутренние
+сигнатуры для существующей Backend-роли. Схемы HTTP и бизнес-данных
+сохраняют совместимость.
+
+[Команды, результаты и независимое ревью](../reviews/G03_2026_12_01_G160_REVIEWS.md).
+
+## Checkpoint 28 ноября · ADR-289
+
+Plan v2 WorkerRun проходит защищённый вход по новому lease.
+После ошибки старой Activity Manager Workflow допускает действующее новое
+назначение того же незапущенного Run с тем же grant.
+[Общий отчёт и команды](../groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
 ## Checkpoint 2026-11-27 · ADR-277–283
 
 Общая подписанная PRIMARY/QA input authority и lifecycle listener; recovery Result receipt без повторного Worker.

@@ -692,7 +692,16 @@ async def _assert_signed_review_processing(client, issuer, ttl, database, api, a
             SELECT outcome,reviewer_result_id,readiness_evaluation_id FROM governance.worker_review_findings WHERE review_id=%s
         """, [assigned.review.id]).fetchall() == [("FAIL", result_id, dispatch.readiness_evaluation_id)]
         assert connection.execute("SELECT count(*) FROM audit.audit_events WHERE action='WORKER_REVIEW_FINDINGS_RECORDED'").fetchone() == (1,)
-        assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", [run.id]).fetchone() == ("RESULT_SUBMITTED",)
+        assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", [run.id]).fetchone() == ("REVIEW_PENDING",)
+        assert connection.execute("""
+            SELECT event_type,from_status,to_status,causation_id
+            FROM agents.worker_run_events WHERE worker_run_id=%s
+              AND event_type IN ('worker_run.validation_completed','worker_run.review_requested')
+            ORDER BY aggregate_sequence
+        """, [run.id]).fetchall() == [
+            ("worker_run.validation_completed", "RESULT_SUBMITTED", "VALIDATING", event_id),
+            ("worker_run.review_requested", "VALIDATING", "REVIEW_PENDING", event_id),
+        ]
 
 
 async def test_worker_qa_input_http_requires_exact_model_admission(world, engine_for):  # noqa: F811

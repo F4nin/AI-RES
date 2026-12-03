@@ -78,7 +78,7 @@
 | DOC-065 | PostgreSQL design DDL | `AI_RES_PostgreSQL_Physical_Model_v1.0.sql` | WORKING | Design DDL snapshot; convert to Alembic revisions before deployment |
 | DOC-066 | Проверка физической модели PostgreSQL | `AI_RES_PostgreSQL_Physical_Model_Verification_v1.0.md` | WORKING | Статическая проверка; PostgreSQL runtime не запускался |
 | DOC-067 | Пакет PostgreSQL Physical Model | `AI_RES_PostgreSQL_Physical_Model_Package_v1.0.zip` | WORKING | Архив design docs/DDL/verification; не самостоятельный источник требований |
-| DOC-068 | Стратегия миграций и модель доступа PostgreSQL | `AI_RES_PostgreSQL_Migration_and_Access_Strategy_v1.14.md` | BASELINED | Alembic, RLS, isolated Platform API and Worker Backend roles under NCP-22, NCP-23, NCP-24 and NCP-26–31 |
+| DOC-068 | Стратегия миграций и модель доступа PostgreSQL | `AI_RES_PostgreSQL_Migration_and_Access_Strategy_v1.19.md` | BASELINED | Alembic, RLS, isolated Platform API, scoped CONSULTATION read and exact HANDOFF stop |
 | DOC-069 | PostgreSQL Roles/RLS SQL reference | `AI_RES_PostgreSQL_Roles_RLS_v1.0.sql` | WORKING | Шаблон ролей/GRANT/RLS; требует адаптации и runtime security tests |
 | DOC-070 | Проверка PostgreSQL migration/access design | `AI_RES_PostgreSQL_Migration_Access_Verification_v1.0.md` | WORKING | Статическая проверка; PostgreSQL runtime не запускался |
 | DOC-071 | Пакет PostgreSQL Migration & Access | `AI_RES_PostgreSQL_Migration_Access_Package_v1.0.zip` | WORKING | Архив нормативного design, SQL reference и verification |
@@ -90,16 +90,16 @@
 | DOC-077 | Knowledge, Memory и Retrieval Architecture | `AI_RES_Knowledge_Memory_Retrieval_Architecture_v1.0.md` | BASELINED | PostgreSQL FTS + pgvector, MinIO, immutable context, ACL-aware retrieval |
 | DOC-078 | Evaluation Framework и Release Gates | `AI_RES_Evaluation_and_Release_Gates_v1.1.md` | BASELINED | Task-class evaluation sets, deterministic/security gates and release manifest |
 | DOC-079 | Learning & Experience Lifecycle | `AI_RES_Learning_Experience_Lifecycle_v1.0.md` | BASELINED | Non-parametric MVP, governed improvement, A0-A2 only |
-| DOC-082 | Baseline manifest | `AI_RES_Architecture_Baseline_Manifest_v1.18.json` | BASELINED | SHA-256 manifest for Registry v4.1 canonical files |
+| DOC-082 | Baseline manifest | `AI_RES_Architecture_Baseline_Manifest_v1.28.json` | BASELINED | SHA-256 manifest for Registry v4.1 canonical files |
 | DOC-083 | Проверка завершения архитектурных блоков | `AI_RES_Architecture_Completion_Verification_v1.2.md` | WORKING | Static verification report; no runtime certification |
 | DOC-084 | Internal Platform API | `AI_RES_Platform_Internal_API_v0.2.yaml` | BASELINED | Private TLS, bound requests and Manager operation control; activation pending ADR-129 / G-107 |
 | DOC-085 | Internal Platform Manager and Plan API | `AI_RES_Platform_Internal_API_v0.3.yaml` | BASELINED | Read assigned intake, persist draft, materialize human-approved tasks; v0.2 Operation control retained |
 | DOC-086 | Internal Platform Manager Epic Context API | `AI_RES_Platform_Internal_API_v0.5.yaml` | BASELINED | Exact Run snapshot and Proposal provenance, v0.4 history retains separate content eligibility |
 | DOC-087 | Internal assigned Outbox delivery API | `AI_RES_Assigned_Outbox_Delivery_Internal_API_v1.0.yaml` | BASELINED | Lease-bound handoff to Backend |
-| DOC-088 | Internal Worker Runtime API | `AI_RES_Worker_Runtime_Internal_API_v0.1.yaml` | WORKING | Owner-approved exact scope for WorkerRun input, Notice, Result and checkpoint broker. Runtime acceptance pending S23. |
-| DOC-089 | Internal Plan v2 Worker dispatch | `AI_RES_Plan_Worker_Dispatch_Internal_API_v1.1.yaml` | BASELINED | Exact prepared assignment (NCP-23) and bound Manager decision (NCP-27) |
-| DOC-090 | Internal Manager coordination | `AI_RES_Manager_Coordination_Internal_API_v1.0.yaml` | BASELINED | Exact assigned proposal and decision under NCP-24 |
-| DOC-091 | Internal Manager Worker result review | `AI_RES_Manager_Worker_Result_Review_Internal_API_v1.1.yaml` | BASELINED | Exact assigned Worker Result/QA review and immutable orchestration decision and assigned Result receipt recovery under owner-approved NCP-30/31 option A; runtime acceptance pending |
+| DOC-088 | Internal Worker Runtime API | `AI_RES_Worker_Runtime_Internal_API_v0.3.yaml` | WORKING | Adds the owner-approved signed Worker model call for a live Plan v2 Activity in the synthetic G03 profile (NCP-38). Input, Notice, Result, checkpoint and consultation paths from v0.2 are retained. Security and runtime acceptance pending. |
+| DOC-089 | Internal Plan v2 Worker dispatch | `AI_RES_Plan_Worker_Dispatch_Internal_API_v1.3.yaml` | BASELINED | Prepared assignment, bound Manager readiness, and exact active HANDOFF wake read (NCP-23/27/32/34) |
+| DOC-090 | Internal Manager coordination | `AI_RES_Manager_Coordination_Internal_API_v1.2.yaml` | BASELINED | Exact assigned proposal, decision, coordination event refs and explicit HANDOFF disposition (NCP-24/32/34) |
+| DOC-091 | Internal Manager Worker result review | `AI_RES_Manager_Worker_Result_Review_Internal_API_v1.6.yaml` | BASELINED | Exact assigned Result/QA review, receipt recovery and opt-in context for signed consultation disclosure under NCP-30/31/33A/35/37; Worker read acceptance pending |
 
 ## 3. Исходные методические материалы
 
@@ -421,3 +421,27 @@ DOC-082 v1.17 фиксирует редакцию. Дизайн не означ�
 DOC-091v1.1 добавляет отдельное ar2 чтение без payload/model call/newsignal;
 DOC-068v1.14 сохраняет изоляцию DB ролей и повтор current Policy/ACL.
 DOC-082v1.18 фиксирует дизайн; runtime и delivery evidence остаются отдельными.
+
+### NCP-34 · узкий допуск отмены источника · 2026-11-29
+
+Владелец разрешил один дополнительный EXECUTE для Platform API.
+DOC-068 v1.18 фиксирует проверку сохранённого Outbox и точной issued
+Activity для native сигнала, команды и пустого heartbeat остановки.
+Редакция закреплена в manifest v1.25.
+
+### NCP-37 · точная квитанция PRIMARY · 2026-12-03
+
+DOC-091 v1.5 добавляет `receiptDecisionId` к действующему подписанному
+чтению. Нужны оба существующих полномочия read/record и актуальный Policy.
+Ответ ограничен четырьмя уже известными клиенту ссылками точной записи.
+Legacy запросы и DOC-068 сохраняют прежнее поведение. Manifest v1.26.
+
+
+### NCP-36 · терминальная квитанция Worker Activity · 2026-12-03
+
+DOC-068 v1.19 задаёт один одобренный EXECUTE для точной tenant-сверки
+на Backend. DOC-091 v1.6 добавляет опциональное чтение уже записанного
+терминального факта. Native Frontend подтверждает точную последнюю
+попытку без передачи History. Hard deadline берётся из явного срока
+Run либо из подтверждённого native Schedule-to-Close. Manifest v1.27
+закрепляет дизайн.

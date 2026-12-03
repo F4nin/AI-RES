@@ -5,8 +5,11 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import text
 
+from ai_res.application import plan_primary_gate
 from ai_res.application.plan_acceptance_policy import PlanAcceptancePolicy
+from ai_res.application.plan_primary_page import prepare_plan_primary_page
 from ai_res.application.plan_primary_producer import PlanPrimaryProducer
 from ai_res.application.plan_worker_start_facts import PlanWorkerStartFactsSource
 from ai_res.application.readiness_dispatch import DispatchLease, issue_dispatch_lease
@@ -14,6 +17,7 @@ from ai_res.application.worker_input_authority import AuthorizedWorkerFirstInput
 from ai_res.application.worker_input_start import WorkerInputStart
 from ai_res.db.session import create_session_factory
 from ai_res.modules.readiness.gate import CheckCode, Verdict
+from ai_res.modules.tasks.plan_versions import PlanSnapshot, PlanVersionRepository
 from ai_res.platform.clock import utc_now
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.worker_contracts import WorkerContracts
@@ -31,23 +35,39 @@ from .test_worker_runtime_readiness import _definition
 pytestmark = pytest.mark.postgres
 
 
-async def _ready(world, engine_for, *, distinct_qa_model=False):  # noqa: F811
-    definition = _definition(world)
-    engine, run, context, acceptance, qa = await _scenario(
-        world, engine_for, expected_output="A finding backed by exact evidence", definition_version_id=definition,
-    )
+async def _ready(world, engine_for, *, distinct_qa_model=False, lease_lifetime=timedelta(minutes=2), priced_author=False, qa_env=None, **plan_options):  # noqa: F811
+    # qa_env is the actual PlanQAExecution composition from test_plan_qa_execution._setup; it replaces the synthetic mechanism.
+    if qa_env is not None:
+        assert not (distinct_qa_model or priced_author or plan_options), "qa_env fixes the composition"
+        engine, run, context, acceptance, qa = qa_env.engine, qa_env.run, qa_env.context, None, qa_env.qa
+    else:
+        definition = _definition(world)
+        engine, run, context, acceptance, qa = await _scenario(
+            world, engine_for, expected_output="A finding backed by exact evidence", definition_version_id=definition, **plan_options,
+        )
     author_profile = qa.model_profile_id
+    if priced_author:
+        with world.connect() as connection:
+            author_profile = add_profile(
+                connection, key="priced-author-test", cost_currency="USD", cost_input_per_million=1, cost_output_per_million=2,
+            )
+            approve(connection, author_profile)
     if distinct_qa_model:
         with world.connect() as connection:
             model = add_profile(connection, key="separate-qa-test")
             approve(connection, model)
         qa = replace(qa, model_profile_id=model)
-    config = replace(
-        _config().with_model_profile(author_profile), lease_lifetime=timedelta(minutes=2),
-        acceptance_policy=PlanAcceptancePolicy(acceptance.policy_version, (acceptance.binding,)), verification_plan=qa,
-    )
-    factory, mechanism = create_session_factory(engine), SyntheticReviewMechanism()
-    producer = PlanPrimaryProducer(factory, _policy(engine), config, verification_mechanism=mechanism)
+    if qa_env is not None:
+        config, mechanism = qa_env.gate, qa_env.execution
+    else:
+        config = replace(
+            _config().with_model_profile(author_profile), lease_lifetime=lease_lifetime,
+            acceptance_policy=PlanAcceptancePolicy(acceptance.policy_version, (acceptance.binding,)), verification_plan=qa,
+        )
+        mechanism = SyntheticReviewMechanism()
+    factory = create_session_factory(engine)
+    policy = _policy(engine) if qa_env is None else qa_env.policy
+    producer = PlanPrimaryProducer(factory, policy, config, verification_mechanism=mechanism)
     with world.connect() as connection:
         assignment, decision = connection.execute("""
             SELECT assignment_id,id FROM governance.plan_worker_readiness_decisions
@@ -55,7 +75,8 @@ async def _ready(world, engine_for, *, distinct_qa_model=False):  # noqa: F811
         """, (run.operation_id,)).fetchone()
     prepared = await producer.prepare(organization_id=ORG_A, project_id=PRJ_A, operation_id=run.operation_id,
                                       assignment_id=assignment, decision_id=decision)
-    _insert_context_rule(world)
+    if qa_env is None:
+        _insert_context_rule(world)
     evaluated = await producer.evaluate(prepared, assignment_id=assignment)
     assert evaluated.dispatch is not None
     with world.connect() as connection:
@@ -64,7 +85,7 @@ async def _ready(world, engine_for, *, distinct_qa_model=False):  # noqa: F811
     # This local object exercises the Backend source only. It supplies no native
     # Activity token and cannot satisfy WorkerInputStart's issuance confirmation.
     first = SimpleNamespace(organization_id=ORG_A, project_id=PRJ_A, dispatch=evaluated.dispatch, grant_scope_hash=scope_hash)
-    source = PlanWorkerStartFactsSource(factory, _policy(engine), config, verification_mechanism=mechanism)
+    source = PlanWorkerStartFactsSource(factory, policy, config, verification_mechanism=mechanism)
     return engine, run, context, first, source
 
 
@@ -77,6 +98,45 @@ async def test_configured_gate_reaches_ready_and_start_source_refreshes_without_
         assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (run.id,)).fetchone() == ("WAITING_FOR_GATE",)
         assert connection.execute("SELECT count(*) FROM execution.readiness_evaluations WHERE worker_run_id=%s", (run.id,)).fetchone() == (1,)
         assert connection.execute("SELECT count(*) FROM platform.worker_activity_receipts").fetchone() == (0,)
+
+
+async def test_root_expired_lease_evaluator_error_advances_cursor_and_preserves_grant(world, engine_for, monkeypatch):  # noqa: F811
+    engine, run, _, first, source = await _ready(world, engine_for, lease_lifetime=timedelta(seconds=2))
+    factory = create_session_factory(engine)
+    producer = PlanPrimaryProducer(
+        factory, source._policy, replace(source._config, lease_lifetime=timedelta(minutes=2)), verification_mechanism=source._mechanism,
+    )
+    with world.connect() as connection:
+        namespace, = connection.execute("""
+            SELECT namespace FROM platform.operation_execution_assignments WHERE operation_id=%s
+        """, (run.operation_id,)).fetchone()
+        connection.execute("""
+            SELECT pg_sleep(greatest(0,extract(epoch FROM expires_at-clock_timestamp())) + 0.05)
+            FROM execution.readiness_dispatch_leases WHERE evaluation_id=%s
+        """, (first.dispatch.readiness_evaluation_id,))
+
+    def failed_evaluator(*_args, **_kwargs):
+        raise ValueError("test evaluator failure")
+
+    with monkeypatch.context() as faults:
+        faults.setattr(plan_primary_gate, "evaluate_rules", failed_evaluator)
+        cursor = await prepare_plan_primary_page(factory, producer, ORG_A, PRJ_A, namespace=namespace, page_size=1)
+        assert cursor is not None and cursor.operation_id == run.operation_id
+        assert await prepare_plan_primary_page(factory, producer, ORG_A, PRJ_A, namespace=namespace, page_size=1, after=cursor) is None
+    with world.connect() as connection:
+        assert connection.execute("SELECT latest_readiness_evaluation_id FROM agents.worker_runs WHERE id=%s",
+                                  (run.id,)).fetchone() == (first.dispatch.readiness_evaluation_id,)
+        assert connection.execute("""
+            SELECT result,reason_code FROM audit.audit_events WHERE action='READINESS_RETRY_FAILED' AND object_id=%s
+        """, (run.id,)).fetchone() == ("FAILED", "EVALUATOR_ERROR")
+    assert await prepare_plan_primary_page(factory, producer, ORG_A, PRJ_A, namespace=namespace, page_size=1) is not None
+    with world.connect() as connection:
+        assert connection.execute("""
+            SELECT e.evaluation_number,a.grant_id FROM agents.worker_runs w
+            JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,w.latest_readiness_evaluation_id)
+            JOIN platform.worker_dispatch_assignments a ON (a.worker_run_id,a.evaluation_id)=(w.id,e.id)
+            WHERE w.id=%s
+        """, (run.id,)).fetchone() == (2, first.dispatch.run_grant_id)
 
 
 @pytest.mark.parametrize("change", ["retire_definition", "deprecate_model"])
@@ -112,8 +172,8 @@ async def test_current_runtime_change_is_seen_by_source_and_final_lease(world, e
         assert denied.value.code is ErrorCode.VERSION_CONFLICT
 
 
-@pytest.mark.parametrize("change", ["none", "rule", "qa_definition", "qa_model", "missing_transaction_source"])
-async def test_first_start_revalidates_rules_and_qa_in_its_own_transaction(world, engine_for, change):  # noqa: F811
+@pytest.mark.parametrize("change", ["none", "rule", "qa_definition", "qa_model", "plan_version", "missing_transaction_source"])
+async def test_first_start_revalidates_current_facts_in_its_own_transaction(world, engine_for, change):  # noqa: F811
     engine, run, _, local, source = await _ready(world, engine_for, distinct_qa_model=True)
     dispatch = local.dispatch
     with world.connect() as connection:
@@ -136,7 +196,16 @@ async def test_first_start_revalidates_rules_and_qa_in_its_own_transaction(world
 
     async def earlier_facts(value):
         facts = await source(value)
-        if mutate:
+        if mutate and change == "plan_version":
+            async with tenant_uow(engine) as uow:
+                await uow.with_tenant(ORG_A, PRJ_A)
+                epic_id, snapshot = (await uow.session.execute(text("""
+                    SELECT plan.epic_id,version.snapshot
+                    FROM work.plan_executions execution JOIN work.plan_versions version ON version.id=execution.plan_version_id
+                    JOIN work.plans plan ON plan.id=version.plan_id WHERE execution.operation_id=:operation
+                """), {"operation": run.operation_id})).one()
+                await PlanVersionRepository(uow.session).propose(ORG_A, PRJ_A, epic_id, PlanSnapshot.model_validate(snapshot))
+        elif mutate:
             with world.connect() as connection:
                 if change == "rule":
                     connection.execute("UPDATE governance.rule_versions SET status='DEPRECATED' WHERE status='APPROVED'")
@@ -149,8 +218,10 @@ async def test_first_start_revalidates_rules_and_qa_in_its_own_transaction(world
         return facts
 
     contracts = WorkerContracts.from_file(SCHEMA)
+    outputs = WorkerOutputContracts({(row[0], row[1]): row[2]})
+    prior = await source(first) if change == "plan_version" else None
     start = WorkerInputStart(
-        create_session_factory(engine), contracts, WorkerOutputContracts({(row[0], row[1]): row[2]}), earlier_facts,
+        create_session_factory(engine), contracts, outputs, earlier_facts,
         lease_lifetime=timedelta(minutes=2), facts_in_session=None if change == "missing_transaction_source" else source.load_in_session,
     )
     prepared = await start.prepare(first)
@@ -159,8 +230,23 @@ async def test_first_start_revalidates_rules_and_qa_in_its_own_transaction(world
     if change == "none":
         await start.confirm(prepared, model, admission_expires_at=utc_now() + ttl)
     else:
-        with pytest.raises(ProblemError):
+        with pytest.raises(ProblemError) as denied:
             await start.confirm(prepared, model, admission_expires_at=utc_now() + ttl)
+        if change == "plan_version":
+            assert denied.value.code is ErrorCode.VERSION_CONFLICT and prior is not None
+            async with tenant_uow(engine) as uow:
+                await uow.with_tenant(ORG_A, PRJ_A)
+                latest, approved = (await uow.session.execute(text("""
+                    SELECT plan.last_version,version.version_number
+                    FROM work.plan_executions execution JOIN work.plan_versions version ON version.id=execution.plan_version_id
+                    JOIN work.plans plan ON plan.id=version.plan_id WHERE execution.operation_id=:operation
+                """), {"operation": run.operation_id})).one()
+                assert latest == approved + 1
+                with pytest.raises(ProblemError) as stale_gate:
+                    await issue_dispatch_lease(uow.session, dispatch.readiness_evaluation_id, snapshot=prior.snapshot, checks=prior.checks,
+                                               manager=prior.manager, output_contracts=outputs, lifetime=timedelta(minutes=2),
+                                               authority_expires_at=prior.authority_expires_at)
+                assert stale_gate.value.code is ErrorCode.VERSION_CONFLICT
     with world.connect() as connection:
         assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (run.id,)).fetchone() == (
             "RUNNING" if change == "none" else "WAITING_FOR_GATE",

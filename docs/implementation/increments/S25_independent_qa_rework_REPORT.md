@@ -1,5 +1,504 @@
 # S25 — Независимый QA и rework
 
+## ADR-341/342 · завершение после координации · 2026-12-03
+
+Независимый QA дочерней CONSULTATION завершён в native Temporal.
+Свёртка Task и Operation проверяет причинное завершение резерва:
+сохранённый DENY либо точный принятый Result до передачи. Изолированные
+HANDOFF и HANDOFF с тайм-аутом источника прошли с защищённой моделью QA.
+Общая приёмка G03 открыта.
+[Проверки и ограничения](../reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## NCP-37 · восстановление PRIMARY · 2026-12-03
+
+Приватный DOC-091 v1.5 возвращает четыре связанных ID. На PostgreSQL
+подтверждена точная квитанция уже применённого REWORK в активной
+Operation. Temporal проверил потерю ответа, один модельный вызов и
+replay. Включение после обновления Backend требует явной конфигурации
+Manager. Этап IN_PROGRESS. [Проверки](../reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## ADR-337 · отказ Policy по HANDOFF · 2026-12-03
+
+Отказ завершает точный не стартовавший резерв, связывает отмену с
+событием DENY и оставляет исходный Run ответственным за Task. Проверены
+отзыв полномочия преемника в той же транзакции, повтор, откат при сбое
+аудита и свёртка после принятого QA. Статус этапа IN_PROGRESS.
+[Команды, ревью и ограничения](../reviews/G03_2026_12_03_HANDOFF_POLICY_DENIAL.md).
+
+## Общая приёмка G03 · 2026-12-03
+
+Task с принятым QA завершается после отклонённой заявки без дочернего Run. Открытое согласование остаётся блокером. На той проверке восстановление PRIMARY-квитанции в активной Operation было открыто.
+Статус этапа IN_PROGRESS. [Команды, ревью и ограничения](../reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+## G-161 · обязательный независимый QA при создании Plan v2
+
+Доверенная конфигурация связывает обязательный QA с действием рассмотрения
+QA в точном назначении Manager. Непригодное назначение отклоняется при
+проверке запуска, подготовке QA или обработке уже диспетчеризованного
+QA. Native HANDOFF подтверждает завершение с полномочием, выданным при
+создании Operation. [Проверки и независимое ревью](../reviews/G03_2026_12_01_G161_REVIEWS.md)
+
+## Восстановление review при отложенном завершении Operation
+
+**ADR-301 · 2026-11-29 · технический срез IN_PROGRESS.**
+Ветка `feat/g03-worker-execution`, HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`
+с рабочим diff в `AI-RES-G02`. Darwin arm64, Python 3.13.5, uv 0.11.31,
+Docker Desktop 29.2.0 и закреплённый Temporal CLI dev server.
+
+`manager_activities.py` сохраняет точное восстановление QA решения. При
+отсутствии точной квитанции проверяет подписанную Operation текущего
+назначения. Промежуточное состояние возвращает очищенную retryable ошибку.
+Если уже сохранён `CANCEL_REQUESTED`, существующая подписанная команда
+пытается подтвердить отмену. На терминальном состоянии Plan выполняет
+прежнее точное подтверждение. Истечение бюджета относится к текущей
+recovery Activity. Повтор модели и повтор записи решения отсутствуют.
+`manager_workflows.py` делает терминальные состояния общими для Workflow и
+Activity без изменений команд replay, API, схем и миграций.
+
+| Команда из `backend` | Результат |
+|---|---|
+| `uv run --locked pytest -q tests/integration/temporal/test_manager_worker_review_workflow.py -k 'real_plan_reviews_actual_result and primary'` | RED exit 1, 2 failed, 20 deselected. Случай первичного позднего завершения падал. Случай уже завершённой Operation не выполнял ожидаемую проверку в Activity. |
+| `uv run --locked pytest -q tests/unit/test_manager_worker_review_activity.py tests/unit/test_manager_worker_review_workflow.py` | Exit 0, 34 passed, 0 skipped, 0.35 с. Чужая Operation отклоняется, незавершённая и ожидающая отмены дают retryable ошибку, подтверждённая отмена восстанавливается. |
+| `uv run --locked pytest -q tests/unit/test_manager_worker_review_activity.py tests/unit/test_manager_worker_review_workflow.py tests/integration/temporal/test_manager_worker_review_workflow.py -k 'not late_coordination' --tb=short` | Exit 0, 55 passed, 1 deselected, 172 с. Replay и поздний терминальный статус проходят с единственным вызовом тестового Gateway. Отдельный сценарий поздней координации S24 исключён из целевого прогона S25. |
+
+Независимый Python/Temporal review дал APPROVE, 0 открытых HIGH/CRITICAL.
+Исправлены два замечания по промежуточным вариантам о native witness
+и подтверждении отмены. Тесты на dev server проверяют историю и replay.
+Изолированный полный native сценарий данной дельты и Linux CI итогового
+SHA открыты. Нетерминальная потеря ответа для принятого REWORK требует
+отдельной точной квитанции. При недоступности чтения review проверка
+отмены ждёт восстановления чтения либо исчерпания текущего бюджета.
+[Review](../reviews/G03_2026_11_29_REVIEWS.md#adr-301--восстановление-после-потери-ответа-review).
+
+## Завершение Task и Plan после REWORK
+
+**ADR-292 · G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+`feat/g03-worker-execution`, HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`,
+worktree `AI-RES-G02` с рабочим diff. Среда Darwin arm64, Python 3.13.5,
+Docker 29.2.0. Целевые тесты используют PostgreSQL Testcontainers или pinned
+Temporal dev server и синтетические разрешения/модельный Gateway.
+
+- `plan_worker_result_consumer.py` и `plan_completion.py` проверяют цепочку от
+  принятой доработки до исходной попытки в той же Task и Operation. Для каждого
+  предка нужны причинное событие REWORK, точное назначение Manager, решение
+  REQUIRE_REWORK, верификация и отдельно принятый QA FAIL. Для итоговой
+  попытки нужен отдельно принятый QA PASS. Отчёты QA сохраняют свои вердикты.
+  Прежние проверки версии Task, критериев, посторонних Run и открытой
+  координации применяются при Task completion. Plan rollup сверяет
+  approved items/DAG и допускает исторический REWORK_REQUIRED только внутри
+  доказанной цепочки.
+- После SUCCEEDED точные исторические submission и decision повторы проверяют
+  причинный текущий `task.completed`, тот же assignment и действующую Policy.
+  Повтор возвращает прежний результат без новых переходов. Действующие события,
+  аудит и Outbox записываются существующими транзакционными путями.
+- `manager_workflows.py` добавляет replay-safe проверку терминального статуса
+  после потери ответа платной review Activity и точной WAITING-квитанции
+  QA recovery. При продолжающейся Operation исходная ошибка сохраняется.
+  Штатная доставка точной PRIMARY-квитанции до завершения фонового consumer
+  остаётся отдельным незакрытым сценарием.
+- Изменения используют действующие контракты, роли, схему БД и миграции.
+  Покрыто независимым общим/Python, SQL/authorization и Temporal review.
+  Открытых CRITICAL/HIGH в проверенной рекурсии и повторах нет.
+  [Review](../reviews/G03_2026_11_28_REVIEWS.md#adr-292--завершение-после-rework).
+
+| Команда | Результат |
+|---|---|
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_plan_qa_execution.py -k 'rework_completion or live_execution' --tb=short` | Exit 0, 7 passed, 14 deselected. Включает один и два REWORK, guard устаревшей Task, QA отказ, сохранённый FAIL и повторы. |
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_plan_qa_execution.py tests/integration/postgres/test_plan_worker_result_consumer.py --tb=short` | Exit 0, 57 passed. Полные наборы PostgreSQL QA и result consumer. |
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_plan_qa_execution.py -k 'rework_completion and 2-False' --tb=short` | Exit 0, 1 passed, 20 deselected. Повтор двух REWORK после упрощения передачи тестового digest. |
+| `cd backend && .venv/bin/pytest -q tests/integration/temporal/test_manager_worker_review_workflow.py tests/unit/test_manager_worker_review_workflow.py --tb=short` | Exit 0, 22 passed. Реальные истории Temporal и replay, включая потерю QA/PRIMARY-квитанции и активную Operation. |
+| `make pre-push-fast` | Exit 0, 2356 passed, Ruff, mypy, 15 импортных ограничений. |
+| `make contracts-check contracts-test` | Exit 0, 81 passed. Mirror, OpenAPI, AsyncAPI, JSON Schema, lint и совместимость. |
+| `make infra-scan-secrets` | Exit 0, 0 findings. В тестах передаётся вычисляемый digest синтетического назначения. |
+| `git diff --check` | Exit 0. |
+
+Платные или внешние модельные вызовы отсутствовали. Допуск точного профиля,
+classification/egress, бюджет, штатные Manager Activities readiness/coordination
+и полный `make pre-pr` с Linux CI остаются условиями групповой приёмки.
+
+## Назначенный readiness вход независимого QA
+
+**ADR-291 · G03 IN_PROGRESS.** Worktree `AI-RES-G02`, ветка
+`feat/g03-worker-execution`, HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`.
+Срез изменил `manager_readiness_input.py`, `manager_readiness_control.py`,
+`plan_qa_producer.py` и PostgreSQL-тесты `test_plan_qa_execution.py`,
+`test_plan_worker_result_consumer.py`.
+SHA-256 пяти путей и их содержимого на финальном срезе
+`282c1cccf7b3feef0bce1b5f2bd8e6cb743f3ddbd520899ee05a188ac6dce3c6`.
+
+Конфигурируемый NCP-32A выбирает QA после принятого хранилищем результата
+актуальной попытки автора. Проверяются обязательство QA, отдельные
+Definition/Context, текущие evidence, профиль и Policy. Выдаются только
+критерии и разрешённые Requirement refs. Для opt-in назначения producer
+принимает оценку после события результата и проводит независимый Gate.
+Хэш и исходное решение PRIMARY позволяют вернуть существующую квитанцию
+после старта. Новое PRIMARY-решение в этой фазе отклоняется.
+
+DOC-089 v1.2, роли, схема БД и миграции сохранены. Изоляция конкурентного
+повтора WorkerResult обеспечена блокировкой Operation до Task/Run.
+Тесты используют PostgreSQL Testcontainers и тестовые Policy adapters.
+
+| Проверка на Darwin arm64, Python 3.13.5, uv 0.11.31, Docker 29.2.0 | Результат |
+|---|---|
+| `make pre-push-fast` | Exit 0. 2 356 passed, 15 import contracts, 431 mypy scope. |
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_plan_qa_execution.py tests/integration/postgres/test_manager_readiness_control.py tests/integration/postgres/test_plan_worker_result_consumer.py -k 'plan_qa_execution or readiness or configured_rework' --tb=short` | Exit 0. 30 passed, 29 deselected до расширения проверки статусов QA. |
+| `cd backend && .venv/bin/pytest -q tests/integration/postgres/test_plan_qa_execution.py -k assigned_input --tb=short` | Exit 0. 3 passed, 15 deselected. Все три статуса Task, свежесть оценки, блокировки, точный повтор и запуск от штатного сканера. |
+| `make backend-check` и `git diff --check` | Exit 0 на финальном срезе. |
+| `make contracts-check infra-scan-secrets` | Exit 0. Шесть checks, 0 findings. |
+
+[Независимые review и исправления](../reviews/G03_2026_11_28_REVIEWS.md#adr-291--отдельная-фаза-qa).
+Полный Manager workflow, реальный допуск профиля, производное завершение
+Task/Operation, общие pre-pr и Linux CI остаются открыты.
+
+## Checkpoint 28 ноября · ADR-289/290
+
+REWORK получает собственный хэш входа, решение после derivation и отдельный
+повторный Gate при истёкшем lease. Старый ID решения конфликтует с новым
+входом. Completion производных Task и Operation остаётся открытым.
+[Общий отчёт и команды](../groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
+## Отдельный Gate и dispatch повторной попытки
+
+**ADR-288 · 2026-11-27 · IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+Ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+Configured Worker Execution Host сканирует REWORK в своём tenant,
+namespace и точной привязке PlanVersion/hash/PlanItem и критериев.
+Подготовка повторяет проверку перед записью событий, grant и бюджета.
+Отдельный Gate связывает собственные evaluation, lease и dispatch нового
+Run. Backend повторяет авторизацию и оценку в транзакции первого старта.
+Вход использует PRIMARY с `parentWorkerRunId`. Повтор возвращает
+закреплённый envelope под той же защищённой выдачей.
+
+Обновлены `plan_primary_page.py`, `plan_primary_preparation.py`,
+`plan_primary_producer.py`, `plan_worker_grant_policy.py`, `readiness.py`,
+`readiness_dispatch.py`, `worker_dispatch.py`, `worker_execution_host.py`
+и PostgreSQL тесты результата и listener. Используются действующие API,
+контракты, события, миграции и роли. Scope и evidence внесены в ADR,
+handoff, G03_WORK, status, gaps и traceability.
+
+RED воспроизвёл отсутствие dispatch при готовых полномочиях REWORK.
+Проверки включают неверный PlanItem до записи grant, отсутствие lease
+при BLOCKED или ошибке оценки, автоматический технический повтор,
+явную переоценку BLOCKED, смену Manager assessment между подготовкой
+входа и подтверждением старта, точный повтор входа, отдельные grant и
+evaluation дочерней попытки. ASGI-тест поднимает действующий lifecycle
+listener, использует реальный PostgreSQL/роли, подписанный ar2 и
+тестовую регистрацию выдачи Activity. Модель и native Temporal poll
+не входят в этот тест.
+
+Независимые reviewers выявили HIGH при выборе соседнего PlanItem и
+MEDIUM при таймауте кандидата. Внесены точная привязка до выдачи
+полномочий, обязательная привязка для вызовов producer, ограничение по
+времени на кандидата и сохранение cursor. Повторное review новых
+CRITICAL/HIGH не выявило.
+
+Проверки выполнены на Darwin arm64, Python 3.13.5, uv 0.11.31,
+Docker 29.2.0, PostgreSQL 16.15.
+
+| Команда | Результат |
+|---|---|
+| `make pre-push-fast` | exit 0, Ruff, mypy, 15 import contracts, 2356 passed, 3 предупреждения SDK. |
+| `make contracts-check contracts-test infra-scan-secrets` | exit 0, 6 контрактных проверок, 81 passed, 0 findings. |
+| `git diff --check` | exit 0. |
+
+Целевой прогон PostgreSQL из `backend/` завершился с exit 0,
+6 passed, 32 deselected, 0 failed, 0 skipped за 48.49 с после последней правки.
+
+```sh
+.venv/bin/pytest -q tests/integration/postgres/test_plan_worker_result_consumer.py tests/integration/postgres/test_worker_execution_host.py -k 'configured_rework or rework_preparation or owns_rework' --tb=short
+```
+
+Регрессия PostgreSQL по основным путям PRIMARY/QA, Gate, grant и listener
+из `backend/`:
+
+```sh
+.venv/bin/pytest -q tests/integration/postgres/test_plan_primary_producer.py tests/integration/postgres/test_plan_worker_grant_policy.py tests/integration/postgres/test_plan_worker_start_facts.py tests/integration/postgres/test_plan_worker_result_consumer.py tests/integration/postgres/test_plan_qa_execution.py tests/integration/postgres/test_worker_execution_host.py tests/integration/postgres/test_worker_verification.py --tb=short
+```
+
+Расширенный PostgreSQL-прогон: exit 0, 102 passed, 0 failed,
+0 skipped за 242.33 с. Последняя дельта добавила проверку типа привязки и уточнила
+проверку изоляции envelope. Для неё прошли целевой прогон выше,
+Ruff и повторный mypy (429 файлов, exit 0).
+
+Общие `make pre-pr`, Linux CI и доставка остаются частью приёмки G03. Открыты штатная переоценка
+Manager, восстановление ранее READY после смены фактов, completion
+производных Run, governed model authority и NCP-32A.
+
+## Подготовка повторной попытки PRIMARY
+
+**ADR-287 · 2026-11-27 · IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+Проверен рабочий diff на HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`
+в `feat/g03-worker-execution`. Configured Backend scanner выбирает
+последний REWORK активной Plan v2 Operation. Подготовка сверяет
+точные PlanVersion, Task, ContextPackageVersion, WorkerDefinition,
+назначение Manager, исходное решение REQUIRE_REWORK и причинный
+переход `worker_run.derived`. Последняя READY assessment должна быть
+сохранена позже derivation. Эта проверка повторяется в транзакциях
+выпуска grant и записи бюджета. Повтор с обновлённой assessment на
+том же назначении и неизменных входах переиспользует полномочия Run.
+Устаревшая оценка, актуальная NOT_READY и устаревшая версия Plan
+останавливают подготовку. Записаны стандартные event/outbox/audit.
+
+Правки затронули `plan_primary_page.py`, `plan_primary_preparation.py`,
+`plan_primary_producer.py`, `plan_worker_grant_policy.py` и
+`test_plan_worker_result_consumer.py`. Используются действующие схемы и
+runtime роли PostgreSQL. Изменение событий ограничено reason и
+ссылкой на assessment в details существующего preparation event.
+Публичный и внутренние API, контракты, миграции и параметры бюджета
+сохраняются. Scope, статус и traceability отражены в ADR-287, handoff,
+G03_WORK, IMPLEMENTATION_STATUS, KNOWN_GAPS и REQUIREMENTS_TRACEABILITY.
+
+Независимое read-only review выявило два HIGH при работе с latest
+assessment и попытках Gate, а также MEDIUM при смене версии Plan.
+Исправления проверяют исходное неизменяемое событие PREPARING по
+causation, допускают новую актуальную оценку для тех же входов и
+сверяют текущую версию плана. Повторное review подтвердило исправления.
+Тест использует сохранённые fixture
+assessment и реальные роли PostgreSQL. Сквозной путь подписанной
+переоценки из Manager workflow и новый первый Gate здесь не покрыты.
+
+Проверки выполнялись на Darwin arm64, Python 3.13.5, uv 0.11.31,
+Docker 29.2.0, в изолированном PostgreSQL 16.15.
+
+| Команда | Результат |
+|---|---|
+| `make pre-push-fast` | exit 0, Ruff, mypy, 15 import contracts, 2356 passed, 3 предупреждения SDK. |
+| `make contracts-check contracts-test` | exit 0, 6 validators, 81 passed. |
+| `make infra-scan-secrets` | exit 0, 0 findings. |
+| `git diff --check` | exit 0. |
+
+PostgreSQL-прогон из `backend/`:
+
+```sh
+.venv/bin/pytest -q tests/integration/postgres/test_plan_primary_producer.py tests/integration/postgres/test_plan_worker_grant_policy.py tests/integration/postgres/test_plan_worker_result_consumer.py --tb=short
+```
+
+Итог PostgreSQL: exit 0, 52 passed, 0 failed, 0 skipped за 121.76 с.
+
+Gate/dispatch повторной попытки, завершение производных Task, governed model
+authority и NCP-32A остаются следующими зависимостями. Полный
+`make pre-pr` со стеком и Linux CI относятся к общей приёмке G03.
+
+## Завершение Operation по принятым задачам
+
+**ADR-286 · 2026-11-27 · IN_PROGRESS.** На HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с текущим diff Backend
+завершает opt-in Plan v2 по точной `plan-approved-items/1`. Под
+блокировкой Operation он сверяет утверждённую человеком версию,
+набор Task и DAG, последние события `task.completed`, причинные
+результаты и решения Manager. Дополнительные или непринятые Task,
+несовпадающие зависимости, незавершённый Run или дочерняя Operation
+оставляют операцию активной. В положительном случае существующее
+`operation.succeeded`, Outbox и аудит фиксируются в транзакции
+последнего Task. Точный повтор уже принятого Run сохраняет результат.
+
+Изменения в `plan_completion.py`, `plan_worker_result_consumer.py` и
+`manager_workflows.py`, native allowlist маркера Temporal, тестах и
+implementation документации. API, события, роли, схемы и история
+миграций остаются совместимыми. Поле `resultRef` по существующему API
+может оставаться пустым. Решение по требованиям и Baseline не создаётся.
+
+Независимое read-only review проверило Policy scope, порядок DB locks,
+точные подписи доказательств и replay. Найден разрыв позднего наблюдения
+в Temporal. Patch добавляет одной фазе простоя дополнительное окно
+проверки статуса с существующей 30-секундной частотой, без нового
+сигнала, dispatch или модели. При завершении позднее этого окна
+workflow может ждать существующий wake; общая terminal reconciliation
+остаётся открытой. Повторное ревью новых HIGH/CRITICAL не выявило.
+
+Охват ограничен полным успешным результатом opt-in Plan v2. Открыты
+производные ветви, отклонённый QA, partial/failure/cancellation outcome
+и реальный model authority. NCP-32A, full pre-pr, Linux CI и доставка
+группы остаются открытыми.
+
+В среде Darwin arm64, Python 3.13.5, uv 0.11.31, Docker Desktop
+29.2.0 и изолированном PostgreSQL 16.15 выполнены из `backend/`:
+
+```sh
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_plan_qa_execution.py -k live_execution
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_plan_execution.py tests/integration/postgres/test_plan_worker_result_consumer.py
+.venv/bin/python -B -m pytest -q tests/unit/test_manager_worker_review_workflow.py
+.venv/bin/python -B -m pytest -q tests/integration/temporal/test_manager_worker_review_workflow.py
+```
+
+PostgreSQL: 4 passed, 11 deselected, exit 0. Проверены terminal status,
+causation/Outbox, повтор и активная Operation при несопоставленной Task.
+Первый RED дал 1 failed и 13 deselected, поскольку Operation оставалась
+RUNNING. Регрессия materialization/reconciliation/results: 53 passed,
+exit 0. Workflow unit: 15 passed, exit 0. В промежуточном fast-прогоне
+старому unit test требовалась явная имитация отсутствующего Temporal
+patch. Мок совместимости добавлен, финальный fast прошёл.
+Temporal dev server: 5 passed, exit 0. Новый тест фиксирует появление
+idle patch marker, наблюдение позднего Backend статуса без нового
+dispatch и успешный replay. В fixture интервалы сокращены, а Backend
+статус и Worker определяются тестовыми портами.
+
+Из корня:
+
+```sh
+UV_NO_SYNC=1 UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never PYTHONDONTWRITEBYTECODE=1 make -j1 pre-push-fast contracts-check contracts-test infra-scan-secrets
+docker build --target native-runtime -t ai-res/temporal-native:g03-operation-completion infra/temporal_auth_poc
+git diff --check
+```
+
+Fast: 2356 passed, 3 прежних warnings, 15 import contracts, Ruff и mypy
+PASS. Contracts: 81 passed и validators PASS. Secret scan: 0 находок.
+Native build Go 1.27.4 /
+Temporal 1.29.7 завершил обычные и runtime Go tests, build и
+сверку закреплённых lock-файлов, exit 0. Digest локального образа
+`sha256:0bacc08b0e4cbdc521e54c0c2fbb820be0ba03693dc1fba7f19e0da20aa1adb8`.
+
+## Принятие результата QA Run по NCP-33A
+
+**ADR-285 · 2026-11-27 · IN_PROGRESS.** Владелец утвердил вариант A.
+На `96647370e090bf4ffba5319b6c84a844e8b90e9c` с текущим diff QA result
+consumer по подписанному PostgreSQL событию атомарно сохраняет finding
+и проецирует VALIDATING → REVIEW_PENDING. Новый private DOC-091 v1.2
+POST принимает явное решение назначенного Manager по точному QA Run.
+Для разрешённого PASS или FAIL принятый QA отчёт завершает QA Run, а
+REQUIRE_REWORK даёт REJECTED и ESCALATE даёт UNVERIFIED. Приёмка авторского
+результата выполняется отдельно. В тесте PASS штатный scanner затем
+применяет отдельное решение по PRIMARY, и Task достигает COMPLETED.
+
+Миграция 0126 добавляет явное действие в CHECK, tenant RLS, immutable
+decision table и trigger точного binding. Миграция не выдаёт новое действие
+старым назначениям. API получает SELECT/INSERT, Platform и Worker
+не получают доступа. История, Audit и Outbox фиксируются атомарно.
+API и private adapters используют существующий ar2, no-store и
+отдельный action. Документ DOC-068 v1.15, DOC-091 v1.2, Registry,
+mirror map и baseline manifest v1.19 синхронизированы.
+
+Runtime использует отдельный `MANAGER_QA_RESULT_REVIEW` и явно переданный
+trusted builder. Выдача нового действия требует opt-in Backend, режим по
+умолчанию совместим с прежними Plan v2. Новая patch-gated Activity
+восстанавливает точный ID уже записанного решения после неоднозначной
+ошибки. Когда POST ещё завершает commit, read-only recovery повторяется
+в существующем Activity schedule budget. Новый inference по неоднозначному
+результату не создаётся. Native Go проверяет отдельный префикс recovery,
+назначение, точные refs, лимиты и тип ответа.
+
+Независимое read-only review выявило два существенных разрыва: потеря
+квитанции и автоматическая выдача нового действия без QA builder.
+Выдача переведена на opt-in, восстановление ограничено отдельной
+бесплатной Activity. Открыты активация с реально допущенным model builder,
+обработка отклонённого QA без бесконечного ожидания автора, производные
+ветви и DAG/Operation outcome. NCP-32A ожидает решения. Прямые вызовы
+провайдера, production-миграции, полный pre-pr и Linux CI не выполнялись.
+
+Основание проверок — Darwin arm64, Python 3.13.5, uv 0.11.31, Docker
+Desktop 29.2.0, PostgreSQL 16.15 Testcontainers, Temporal 1.29.7 и
+Go 1.27.4 в закреплённой native сборке. Signed QA tests используют
+синтетическую выдачу native receipt и тестовую Policy. Temporal
+integration использует dev server и тестовый gateway.
+
+Проверки из `backend/`:
+
+```sh
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_plan_qa_execution.py -k live_execution -x
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_worker_qa_input.py tests/integration/postgres/test_manager_worker_review_control.py tests/integration/postgres/test_manager_worker_result_receipt.py
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_schema_drift.py tests/integration/postgres/test_migrations.py -k 'migrated_schema_matches or snapshot or drift_is_detected or upgrade_from_empty or task_lifecycle_upgrade'
+.venv/bin/python -B -m pytest -q tests/integration/temporal/test_manager_worker_review_workflow.py
+```
+
+Целевой PostgreSQL: 3 passed, 11 deselected, exit 0. Покрыты
+PASS/FAIL/REJECTED, запрет действия старым назначением, неверный Review,
+exact replay и отдельное завершение PRIMARY/Task. Миграция и drift:
+6 passed, 50 deselected, exit 0. Snapshot сначала сгенерирован отдельным
+запуском; затем обычный drift подтвердил head 0126.
+Регрессия Worker QA input и Manager review/receipt: 46 passed, exit 0.
+Temporal: 4 passed, exit 0. Тест потери ответа моделирует отсутствие
+decision ID при первом чтении, видимость commit при втором, один вызов
+тестового gateway и успешный replay записанной истории.
+
+Из корня:
+
+```sh
+UV_NO_SYNC=1 UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never PYTHONDONTWRITEBYTECODE=1 make -j1 pre-push-fast contracts-check contracts-test infra-scan-secrets
+docker build --target native-runtime -t ai-res/temporal-native:g03-qa-decision infra/temporal_auth_poc
+git diff --check
+```
+
+Fast и contracts exit 0: 2354 быстрых теста, 3 прежних warnings, 81
+контрактный тест, 15 import contracts, 0 находок secret scan.
+Native build exit 0: обычный и `temporal_runtime` Go test пакета
+прошли, зависимости и lock hashes проверены. 99 записей manifest
+сверены по размеру и SHA-256, `git diff --check` exit 0.
+Digest локального образа:
+`sha256:52d471d5acce2b2b3bc95ce50378cca064881445dcbdd3fd0bdc8a1452100bd7`.
+Повторное независимое review закрыло найденные HIGH в данном срезе.
+
+## Доменное завершение Task Plan v2
+
+**ADR-284 · 2026-11-27 · IN_PROGRESS.** На `96647370e090bf4ffba5319b6c84a844e8b90e9c`
+и рабочем diff G03 реализован ограниченный Backend-сценарий завершения Task
+по корневому PRIMARY. Учитываются точная версия Task из Gate, критерии
+утверждённого PlanItem, поддерживаемые методы проверки, неизменяемый Result,
+явный вывод Manager о выполнении критериев, предшественники и состояние
+точного QA Run. Незавершённая QA, другие попытки, coordination и ограниченная
+верификация оставляют Task без терминального перехода.
+
+Task проходит утверждённые состояния READY → SCHEDULED → IN_PROGRESS →
+REVIEW_PENDING → COMPLETED в одной транзакции. Причины связывают события
+Task с сохранёнными событиями WorkerRun, Outbox и аудит записываются атомарно.
+Позднее завершение QA позволяет обоим сканерам подобрать прежнее решение
+по точному terminal event PRIMARY. Повтор не создаёт ещё одно событие Task.
+
+Изменены `plan_worker_result_consumer.py`, `plan_qa_execution.py`, реестр
+и валидатор событий. Alembic 0125 расширяет CHECK истории Task для
+существующих `task.started` и `task.completed`. Просмотренный SQL snapshot
+изменён в одной строке. Старые записи, RLS, grants, публичные и внутренние
+transport-контракты и mirrors совместимы. Миграция проверялась на тестовых
+БД. Проверенная версия среды — Darwin arm64, Python 3.13.5, Docker Desktop
+29.2.0, PostgreSQL 16.15-bookworm Testcontainers.
+
+**Проверки.** Из `backend/`:
+
+```sh
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_plan_worker_result_consumer.py -k task_completion
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_plan_worker_result_consumer.py tests/integration/postgres/test_plan_qa_execution.py
+.venv/bin/python -B -m pytest -q tests/integration/postgres/test_schema_drift.py tests/integration/postgres/test_migrations.py -k 'migrated_schema_matches or snapshot or drift_is_detected or upgrade_from_empty or task_lifecycle_upgrade'
+```
+
+4 passed, 25 deselected, exit 0 в целевом сценарии Task. Проверены порядок
+переходов, точные причины, соответствие AsyncAPI, повторы Result/решения,
+поздний QA через сканер, отсутствие перехода при изменении версии Task
+и при отсутствии подтверждения критериев. Первый RED дал 1 failed и
+1 passed, exit 1. Миграции и drift — 6 passed, 50 deselected, exit 0,
+включая upgrade 0124 → 0125 с сохранением Task history и smoke с пустой БД.
+Snapshot был сгенерирован отдельно, итоговый drift выполнен без режима
+генерации.
+
+Общий PostgreSQL-прогон consumer/QA дал 41 passed, exit 0. После его
+запуска отдельно добавлен тест повтора исходного Result для завершённой
+Task и повторно проверен целевой набор из четырёх случаев. Из корня
+`UV_NO_SYNC=1 UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never PYTHONDONTWRITEBYTECODE=1 make -j1 pre-push-fast contracts-check contracts-test infra-scan-secrets`
+дал exit 0, 2353 быстрых и 81 контрактный тест, 15 import contracts,
+0 находок сканера. Ruff, mypy и `git diff --check` прошли. В одном
+промежуточном прогоне offline migration test выявил перенос строки в
+новом CHECK. Проверка нормализует пробелы и по-прежнему требует точное
+имя и число замен.
+
+**Независимое ревью.** Read-only reviewer сначала выявил обход допустимых
+Task states и отсутствие повторного выбора завершённого PRIMARY после QA.
+Оба замечания исправлены и перепроверены. Открытый HIGH — штатный
+`worker_review_consumer` сохраняет finding, но не завершает QA Run.
+Положительные тесты явно моделируют завершённый QA Run, поэтому
+реальный end-to-end mandatory QA ещё открыт.
+
+Следующие работы внутри G03 — штатная финализация QA, completion для rework
+и coordination, агрегирование DAG/Operation. NCP-32A ожидает решения владельца
+для стандартных входов S22/S24. Общий G7/pre-pr/Linux CI и доставка остаются
+после реализации состава группы.
+
+## Проверка штатного QA-сканера · 2026-11-27
+
+Интеграционный тест Worker listener дожидается QA dispatch от фонового
+сканера и проверяет подписанный первый вход PRIMARY и QA. Убран
+конкурирующий искусственный вызов `process_submission` из теста.
+Связанный набор PostgreSQL — 20 passed. S25 остаётся IN_PROGRESS.
+[Команды и границы проверки](../groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#возобновление-и-проверка-qa-listener).
+
 ## Checkpoint 2026-11-27 · ADR-277–283
 
 Owned QA scanner/authority/Gate/content, Manager review и receipt recovery, post-submit/decision consumer.

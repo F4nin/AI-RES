@@ -34,17 +34,28 @@ pytestmark = pytest.mark.postgres
 async def _scenario(
     database, api, *, additional_actions=(), output_hash=None, include_evidence=True,
     definition_version_id=WDV, qa_source: tuple[UUID, UUID] | None = None, forged_context_object=False,
+    existing_epic_id: UUID | None = None, namespace: str = "fixture", native_start_request: UUID | None = None, native_source=None,
 ):
     dispatch, workflow_run, lease = await _assigned_worker(
         database, api, None, additional_actions=additional_actions, output_hash=output_hash, include_evidence=include_evidence,
         definition_version_id=definition_version_id, qa_source=qa_source, forged_context_object=forged_context_object,
+        existing_epic_id=existing_epic_id, namespace=namespace, native_source=native_source,
     )
-    digest = b"e" * 32
-    with database.connect("ai_res_platform_api") as connection:
-        assert connection.execute("""
-            SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,'fixture',%s,%s,20,1)
-        """, (dispatch.assignment_id, dispatch.operation_id, workflow_run, dispatch.worker_run_id, dispatch.readiness_evaluation_id,
-              dispatch.run_grant_id, f"worker-run-{dispatch.worker_run_id}", digest)).fetchone() == (True,)
+    if native_source is not None:
+        assert native_start_request is None
+        digest = await native_source.admit(dispatch, workflow_run)
+    else:
+        digest = b"e" * 32
+        with database.connect("ai_res_platform_api") as connection, connection.transaction():
+            if native_start_request is not None:
+                connection.execute("""
+                    SELECT set_config('app.worker_native_start_request_id',%s,true),
+                           set_config('app.worker_native_start_stamp','7',true)
+                """, (str(native_start_request),))
+            assert connection.execute("""
+                SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,%s,%s,%s,20,1)
+            """, (dispatch.assignment_id, dispatch.operation_id, workflow_run, dispatch.worker_run_id, dispatch.readiness_evaluation_id,
+                  dispatch.run_grant_id, namespace, f"worker-run-{dispatch.worker_run_id}", digest)).fetchone() == (True,)
     async with UnitOfWork(api) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
         found = (await uow.session.execute(text("""

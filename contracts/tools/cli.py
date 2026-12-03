@@ -7,10 +7,10 @@ import contracts_lib as L
 
 OAS = L.CONTRACTS / "openapi/AI_RES_Public_API_v1.4.yaml"
 ASY = L.CONTRACTS / "asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.7.yaml"
-WORKER_INTERNAL = L.CONTRACTS / "internal/AI_RES_Worker_Runtime_Internal_API_v0.1.yaml"
-PLAN_INTERNAL = L.CONTRACTS / "internal/AI_RES_Plan_Worker_Dispatch_Internal_API_v1.1.yaml"
-COORDINATION_INTERNAL = L.CONTRACTS / "internal/AI_RES_Manager_Coordination_Internal_API_v1.0.yaml"
-MANAGER_REVIEW_INTERNAL = L.CONTRACTS / "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.1.yaml"
+WORKER_INTERNAL = L.CONTRACTS / "internal/AI_RES_Worker_Runtime_Internal_API_v0.3.yaml"
+PLAN_INTERNAL = L.CONTRACTS / "internal/AI_RES_Plan_Worker_Dispatch_Internal_API_v1.3.yaml"
+COORDINATION_INTERNAL = L.CONTRACTS / "internal/AI_RES_Manager_Coordination_Internal_API_v1.2.yaml"
+MANAGER_REVIEW_INTERNAL = L.CONTRACTS / "internal/AI_RES_Manager_Worker_Result_Review_Internal_API_v1.6.yaml"
 SCHEMAS = sorted((L.CONTRACTS / "json-schema").rglob("*.json"))
 BASELINE = L.CONTRACTS / "spectral-baseline.json"
 MIN_SCHEMAS = 4

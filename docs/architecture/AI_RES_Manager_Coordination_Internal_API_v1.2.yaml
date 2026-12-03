@@ -1,0 +1,233 @@
+openapi: 3.1.0
+info:
+  title: AI RES private Manager coordination
+  version: 1.2.0
+  description: >
+    Read an assigned pending proposal and record a decision against its exact stored version.
+    Each action requires current Policy, including per-reference ACL.
+    A read releases proposal text only when Policy explicitly authorizes its unmodified text.
+    An unavailable trusted execution candidate prevents a positive decision from being committed.
+x-status: BASELINED
+x-source: NCP-24, NCP-32 option A and NCP-34, DOC-006, DOC-068, DOC-084.
+security:
+  - platformAr2: []
+paths:
+  /internal/v4/operations/{operationId}/worker-coordination-event:
+    post:
+      operationId: readAssignedCoordinationEvent
+      summary: Resolve one recorded coordination event for its assigned Workflow Run.
+      description: >
+        Resolves a worker.coordination.requested v1 event from the Plan v2 coordination
+        notice. The Backend checks the exact event, source Run, assignment and current
+        Policy and ACL. A pending response allows the assigned Manager to request the
+        proposal through the existing action. A resolved response supports recovery
+        without repeating a model decision. The response consists of references and status.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.read_coordination_event
+      parameters:
+        - in: path
+          name: operationId
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventRequest'
+      responses:
+        '200':
+          description: Exact coordination references and pending or resolved status.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventReceipt'
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /internal/v4/operations/{operationId}/worker-coordination-request:
+    post:
+      operationId: readAssignedCoordinationRequest
+      summary: Read one pending proposal.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.read_coordination_request
+      parameters:
+        - in: path
+          name: operationId
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Request'
+      responses:
+        '200':
+          description: Exact response bound to the authorized proposal.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /internal/v4/operations/{operationId}/worker-coordination-decision:
+    post:
+      operationId: recordAssignedCoordinationDecision
+      summary: Record a decision on the immutable proposal.
+      description: >
+        APPROVE on an immutable HANDOFF request requires
+        sourceRunDisposition=CANCEL_ON_SUCCESSOR_START. All other combinations
+        reject a non-null disposition. Backend derives type and source from the
+        assigned stored request. The decision alone neither starts a successor
+        nor revokes source authority. A positive HANDOFF requires a separately
+        supported candidate and final revalidation of the successor's Gate at entry.
+        If the candidate is unavailable, the decision is refused before any domain effect.
+      x-caller: MANAGER_RUNTIME
+      x-action: manager.record_coordination_decision
+      parameters:
+        - in: path
+          name: operationId
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Decision'
+      responses:
+        '200':
+          description: Exact response bound to the authorized proposal.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionReceipt'
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    platformAr2:
+      type: http
+      scheme: bearer
+      bearerFormat: ar2
+      description: DOC-084 ar2 bound to the active Plan v2 assignment, method, path, body digest, nonce and expiry.
+  responses:
+    Problem:
+      description: Safe RFC 9457 problem. An unavailable execution candidate prevents an approval decision from being committed.
+      content:
+        application/problem+json:
+          schema: {type: object}
+  schemas:
+    Identifier: {type: string, format: uuid}
+    EventRequest:
+      type: object
+      additionalProperties: false
+      required: [workflowId, workflowRunId, eventId]
+      properties:
+        workflowId: {type: string, pattern: '^operation-[0-9a-f-]{36}$'}
+        workflowRunId: { $ref: '#/components/schemas/Identifier' }
+        eventId: { $ref: '#/components/schemas/Identifier' }
+    EventReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, eventId, sourceWorkerRunId, coordinationRequestId, status]
+      properties:
+        operationId: { $ref: '#/components/schemas/Identifier' }
+        eventId: { $ref: '#/components/schemas/Identifier' }
+        sourceWorkerRunId: { $ref: '#/components/schemas/Identifier' }
+        coordinationRequestId: { $ref: '#/components/schemas/Identifier' }
+        status: {enum: [PENDING, RESOLVED]}
+    RequestHash: {type: string, pattern: '^[0-9a-f]{64}$'}
+    Outcome: {enum: [APPROVE, REJECT, NEEDS_CLARIFICATION, CONVERT_TO_TASK]}
+    Request:
+      type: object
+      additionalProperties: false
+      required: [workflowId, workflowRunId, sourceWorkerRunId, coordinationRequestId]
+      properties:
+        workflowId: {type: string, pattern: '^operation-[0-9a-f-]{36}$'}
+        workflowRunId: { $ref: '#/components/schemas/Identifier' }
+        sourceWorkerRunId: { $ref: '#/components/schemas/Identifier' }
+        coordinationRequestId: { $ref: '#/components/schemas/Identifier' }
+    Decision:
+      type: object
+      additionalProperties: false
+      if:
+        required: [sourceRunDisposition]
+        properties:
+          sourceRunDisposition: {const: CANCEL_ON_SUCCESSOR_START}
+      then:
+        properties:
+          outcome: {const: APPROVE}
+      required: [workflowId, workflowRunId, sourceWorkerRunId, coordinationRequestId, requestSha256, outcome, rationale]
+      properties:
+        workflowId: {type: string, pattern: '^operation-[0-9a-f-]{36}$'}
+        workflowRunId: { $ref: '#/components/schemas/Identifier' }
+        sourceWorkerRunId: { $ref: '#/components/schemas/Identifier' }
+        coordinationRequestId: { $ref: '#/components/schemas/Identifier' }
+        requestSha256: { $ref: '#/components/schemas/RequestHash' }
+        outcome: { $ref: '#/components/schemas/Outcome' }
+        rationale: {type: string, minLength: 1, maxLength: 4000}
+        sourceRunDisposition:
+          enum: [CANCEL_ON_SUCCESSOR_START, null]
+          description: Omit or use null for decisions without a source disposition.
+    Proposal:
+      type: object
+      additionalProperties: false
+      required: [operationId, requestSha256, proposal]
+      properties:
+        operationId: { $ref: '#/components/schemas/Identifier' }
+        requestSha256: { $ref: '#/components/schemas/RequestHash' }
+        proposal:
+          type: object
+          description: DOC-007 coordination proposal with only authorized input refs and without the idempotency key, inline quotes or locators.
+          required: [coordinationRequestId, sourceWorkerRunId, requestType, purpose, rationale, inputRefs]
+          properties:
+            coordinationRequestId: { $ref: '#/components/schemas/Identifier' }
+            sourceWorkerRunId: { $ref: '#/components/schemas/Identifier' }
+            requestType: {enum: [CONSULTATION, DELEGATED_SUBTASK, HANDOFF]}
+            purpose: {type: string, minLength: 1, maxLength: 2000}
+            rationale: {type: string, minLength: 1, maxLength: 4000}
+            inputRefs:
+              type: array
+              maxItems: 100
+              items:
+                type: object
+                additionalProperties: false
+                required: [objectType, objectId]
+                properties:
+                  objectType: {type: string}
+                  objectId: { $ref: '#/components/schemas/Identifier' }
+                  versionId: { $ref: '#/components/schemas/Identifier' }
+                  fragmentId: { $ref: '#/components/schemas/Identifier' }
+                  checksum: {type: string}
+    DecisionReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, decisionId, outcome]
+      properties:
+        operationId: { $ref: '#/components/schemas/Identifier' }
+        decisionId: { $ref: '#/components/schemas/Identifier' }
+        outcome: { $ref: '#/components/schemas/Outcome' }

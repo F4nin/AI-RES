@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.runtime.helpers import INFRA, LONG_RUNNING, SECRETS, compose, sh
+from tests.runtime.helpers import INFRA, LONG_RUNNING, PROJECT_FILES, SECRETS, compose, sh
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -30,12 +30,16 @@ def stack_up():
 
     # Runtime cases can stop and recreate services. A shared project name is not proof of checkout ownership.
     owners = sh([
-        "docker", "inspect", "--format", '{{index .Config.Labels "com.docker.compose.project.working_dir"}}',
+        "docker", "inspect", "--format",
+        '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}',
         *(running[service] for service in LONG_RUNNING),
     ])
-    paths = owners.stdout.splitlines()
-    if owners.returncode != 0 or len(paths) != len(LONG_RUNNING) or any(Path(path).resolve() != INFRA for path in paths):
-        stop("Running Compose project belongs to a different checkout.")
+    labels = [line.split("|", 1) for line in owners.stdout.splitlines()]
+    if owners.returncode != 0 or len(labels) != len(LONG_RUNNING) or any(
+        len(parts) != 2 or Path(parts[0]).resolve() != INFRA
+        or tuple(Path(path).resolve() for path in parts[1].split(",")) != PROJECT_FILES for parts in labels
+    ):
+        stop("Running Compose project uses a different checkout or Compose files.")
 
 
 

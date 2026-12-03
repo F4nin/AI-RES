@@ -97,6 +97,13 @@ paths:
           $ref: '#/components/responses/Problem'
 components:
   schemas:
+    DelegatedCoordinationOrigin:
+      type: object
+      additionalProperties: false
+      required: [sourceWorkerRunId, coordinationRequestId]
+      properties:
+        sourceWorkerRunId: {type: string, format: uuid}
+        coordinationRequestId: {type: string, format: uuid}
     PlanVersionDraftRequest:
       type: object
       additionalProperties: false
@@ -129,6 +136,8 @@ components:
       additionalProperties: false
       required: [id, title, taskType]
       properties:
+        delegatedCoordination:
+          $ref: '#/components/schemas/DelegatedCoordinationOrigin'
         id: {type: string, format: uuid}
         title: {type: string, minLength: 1, maxLength: 240}
         taskType: {type: string, pattern: '^[A-Z][A-Z_]*$'}
@@ -167,6 +176,8 @@ components:
       additionalProperties: false
       required: [id, title, taskType, predecessors, description, rationale, expectedOutput, acceptanceCriteria]
       properties:
+        delegatedCoordination:
+          $ref: '#/components/schemas/DelegatedCoordinationOrigin'
         id: {type: string, format: uuid}
         title: {type: string}
         taskType: {type: string}

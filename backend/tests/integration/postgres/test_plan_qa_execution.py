@@ -10,10 +10,14 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import text
 
+from ai_res.application.manager_readiness_control import ManagerReadinessControl, PlanWorkerDecisionGrant
+from ai_res.application.manager_readiness_input import ManagerReadinessInputConfig, ManagerReadinessInputControl, PlanReadinessInputGrant
+from ai_res.application.manager_worker_review_control import AssignedWorkerReviewCommand, ManagerWorkerReviewControl
 from ai_res.application.plan_acceptance_policy import PlanAcceptancePolicy
 from ai_res.application.plan_primary_producer import PlanPrimaryProducer
 from ai_res.application.plan_qa_execution import PlanQAExecution, PlanQAExecutionConfig
 from ai_res.application.plan_qa_producer import PlanQAProducer
+from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
 from ai_res.application.plan_worker_start_facts import PlanWorkerStartFactsSource
 from ai_res.application.readiness_dispatch import DispatchLease, WorkerStartProof, start_worker_run
 from ai_res.application.worker_input_authority import WorkerInputAuthority
@@ -21,24 +25,36 @@ from ai_res.application.worker_input_policy import WorkerInputPolicy
 from ai_res.application.worker_qa_input_delivery import QAInputModelRoute
 from ai_res.application.worker_result_input_scope import PrimaryWorkerInputForAdmission
 from ai_res.application.worker_result_submission import WorkerResultSubmission
+from ai_res.application.worker_review_consumer import process_worker_review_page
 from ai_res.db.cas import canonical_json
 from ai_res.db.session import create_session_factory
 from ai_res.llm.registry import Egress
 from ai_res.modules.context.repository import ContextRepository
+from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION
 from ai_res.modules.iam.platform_credentials import (
+    PlatformAction,
     PlatformCredentialLimits,
     PlatformCredentialVerifier,
+    VerifiedPlatformCredential,
     WorkerPlatformAction,
     WorkerPlatformCredentialIssuer,
     WorkerPlatformRequest,
 )
 from ai_res.modules.idempotency.service import IdempotencyKeyRing
 from ai_res.modules.model_registry.repository import load_model_registry
-from ai_res.modules.worker_runs.repository import WorkerRunRepository
-from ai_res.platform.problems import ProblemError
+from ai_res.modules.operations.execution_authority import PlatformExecution
+from ai_res.modules.tasks.repository import NewTask, TaskRepository
+from ai_res.modules.worker_runs.repository import NewWorkerRun, WorkerRunRepository
+from ai_res.orchestration.contracts import OperationRef, workflow_id_for
+from ai_res.platform.clock import utc_now
+from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision
+from ai_res.platform.ports import ServiceName
+from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.worker_contracts import WorkerContracts
 from ai_res.worker_contracts.output import OutputContractRef, WorkerOutputContracts
 
+from .test_manager_worker_review_control import Policy, decision
 from .test_model_registry import add_profile, approve
 from .test_plan_completeness import _insert as insert_unknown
 from .test_plan_primary_producer import _config, _insert_context_rule
@@ -53,22 +69,28 @@ from .test_worker_runtime_readiness import _definition
 pytestmark = pytest.mark.postgres
 
 
-async def _setup(pg, engines, *, poll=3600, priced=True):
+async def _setup(pg, engines, *, poll=3600, priced=True, budget_version=None, namespace=None, model_call=False, **plan_options):
     definition, qa_definition = _definition(pg), _definition(pg, role="QUALITY_ASSURANCE")
-    engine, run, _, acceptance, original = await _scenario(
+    plan_options.setdefault("require_independent_qa", True)
+    engine, run, context, acceptance, original = await _scenario(
         pg, engines, definition_version_id=definition, qa_definition_version_id=qa_definition,
         expected_output="An evidence-backed independent assessment",
+        **({} if namespace is None else {"namespace": namespace}), **plan_options,
     )
     with pg.connect() as connection:
-        model = add_profile(connection, key="qa-execution", retry_class="NONE", **(
+        model = add_profile(connection, key="qa-execution", retry_class="NONE", **({"egress": "LOCAL"} if model_call else {}), **(
             {"cost_currency": "USD", "cost_input_per_million": 1, "cost_output_per_million": 2} if priced else {}
         ))
         approve(connection, model)
-    qa = replace(original, mechanism_version=PlanQAProducer.version, model_profile_id=model)
+    qa = replace(original, mechanism_version=PlanQAProducer.version, model_profile_id=model,
+                 egress_policy="LOCAL" if model_call else original.egress_policy,
+                 **({} if budget_version is None else {"budget_profile_version": budget_version}))
+    primary = _config().with_model_profile(qa.model_profile_id)
     gate = replace(
-        _config().with_model_profile(qa.model_profile_id), classification=qa.classification, egress_policy=qa.egress_policy,
+        primary, classification=qa.classification, egress_policy=qa.egress_policy,
         budget_profile_version=qa.budget_profile_version, budget=qa.budget, lease_lifetime=timedelta(minutes=2),
         acceptance_policy=PlanAcceptancePolicy(acceptance.policy_version, (acceptance.binding,)), verification_plan=qa,
+        actions=(*primary.actions, WorkerPlatformAction.CALL_MODEL.value) if model_call else primary.actions,
     )
     factory, worker = create_session_factory(engine), create_session_factory(engines("ai_res_worker_platform_api"))
     key, ttl = Ed25519PrivateKey.generate(), timedelta(seconds=30)
@@ -85,40 +107,58 @@ async def _setup(pg, engines, *, poll=3600, priced=True):
     outputs = WorkerOutputContracts({(row[2], row[3]): row[4] for row in schemas})
     qa_output = next(OutputContractRef(*row[:4]) for row in schemas if row[0] == qa_definition)
     contracts, policy = WorkerContracts.from_file(SCHEMA), _policy(engine)
+    if model_call:
+        policy = PlanWorkerGrantPolicy(factory, policy_version="p1", model_call=True)
 
     async def registry():
         async with tenant_uow(engine) as uow:
             return await load_model_registry(uow.session)
 
     config = PlanQAExecutionConfig(
-        ORG_A, PRJ_A, "grant-policy-test", gate, acceptance,
-        QAInputModelRoute(qa.model_profile_id, 1, qa.classification, Egress(qa.egress_policy), qa.budget_profile_version, "QA_VERIFICATION", 128, 2),
+        ORG_A, PRJ_A, namespace or "grant-policy-test", gate, acceptance,
+        QAInputModelRoute(
+            qa.model_profile_id, 1, qa.classification, Egress(qa.egress_policy), qa.budget_profile_version, "QA_VERIFICATION", 128,
+            1 if model_call else 2,
+        ),
         qa_output, None, 5, 5, 16384, 10, 10, poll,
     )
     consumer_policy = SyntheticPolicy()
     execution = PlanQAExecution(factory, config, policy=policy, result_policy=consumer_policy, content_policy=_ContentPolicyForTest(),
                                  authority=authority, contracts=contracts, outputs=outputs, load_registry=registry)
     _insert_context_rule(pg)
-    return SimpleNamespace(engine=engine, factory=factory, worker=worker, run=run, qa=qa, gate=gate, execution=execution, policy=policy,
+    return SimpleNamespace(namespace=namespace or "grant-policy-test",
+                           engine=engine, factory=factory, worker=worker, run=run, context=context, qa=qa, gate=gate, execution=execution, policy=policy,
                            authority=authority, contracts=contracts, outputs=outputs, issuer=WorkerPlatformCredentialIssuer(key, limits),
                            ttl=ttl, parent=parent, workflow=workflow, correlation=correlation, decision=decision, consumer_policy=consumer_policy)
 
 
-async def _submit(pg, env):
+async def _submit(pg, env, *, record_qa=True, rework_run=None, scheduled_event=20):
     producer = PlanPrimaryProducer(env.factory, env.policy, env.gate, verification_mechanism=env.execution)
-    prepared = await producer.prepare(organization_id=ORG_A, project_id=PRJ_A, operation_id=env.run.operation_id,
-                                      assignment_id=env.parent, decision_id=UUID(env.decision["decisionId"]))
+    readiness = env.decision
+    if rework_run is not None:
+        readiness = readiness | {"decisionId": str(uuid4())}
+        async with tenant_uow(env.engine) as uow:
+            await uow.with_tenant(ORG_A, PRJ_A)
+            await _insert_plan_readiness_decision(uow.session, env.run.operation_id, env.parent, env.workflow,
+                                                  UUID(readiness["planItemId"]), readiness)
+    prepared = await producer.prepare(
+        organization_id=ORG_A, project_id=PRJ_A, operation_id=env.run.operation_id,
+        assignment_id=env.parent, decision_id=UUID(readiness["decisionId"]), rework_run_id=rework_run,
+        rework_binding=env.gate.acceptance_policy.bindings[0] if rework_run is not None else None,
+    )
     evaluated = await producer.evaluate(prepared, assignment_id=env.parent)
     assert evaluated.dispatch is not None
-    dispatch, digest = evaluated.dispatch, b"e" * 32
+    dispatch = evaluated.dispatch
+    digest = dispatch.assignment_id.bytes * 2
+    run_id = dispatch.worker_run_id
     with pg.connect() as connection:
         lease = DispatchLease(*connection.execute("SELECT id,worker_run_id,evaluation_id,expires_at "
                                                   "FROM execution.readiness_dispatch_leases WHERE evaluation_id=%s", (evaluated.evaluation_id,)).fetchone())
         scope_hash, = connection.execute("SELECT encode(scope_hash,'hex') FROM execution.worker_run_grants WHERE id=%s", (dispatch.run_grant_id,)).fetchone()
     with pg.connect("ai_res_platform_api") as connection:
-        assert connection.execute("SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,'grant-policy-test',%s,%s,20,1)", (
-            dispatch.assignment_id, env.run.operation_id, env.workflow, env.run.id, dispatch.readiness_evaluation_id, dispatch.run_grant_id,
-            f"worker-run-{env.run.id}", digest,
+        assert connection.execute("SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,'grant-policy-test',%s,%s,%s,1)", (
+            dispatch.assignment_id, env.run.operation_id, env.workflow, run_id, dispatch.readiness_evaluation_id, dispatch.run_grant_id,
+            f"worker-run-{run_id}", digest, scheduled_event,
         )).fetchone() == (True,)
     source = PlanWorkerStartFactsSource(env.factory, env.policy, env.gate, verification_mechanism=env.execution)
     facts = await source(SimpleNamespace(organization_id=ORG_A, project_id=PRJ_A, dispatch=dispatch, grant_scope_hash=scope_hash))
@@ -128,16 +168,16 @@ async def _submit(pg, env):
             output_contracts=env.outputs, lifetime=timedelta(minutes=2), authority_expires_at=facts.authority_expires_at,
             correlation_id=env.correlation, issuance=WorkerStartProof(dispatch.assignment_id, digest),
             worker_input=PrimaryWorkerInputForAdmission(dispatch, env.contracts))
-        current = await WorkerRunRepository(uow.session).get(env.run.id)
-        evidence = await uow.session.scalar(text("SELECT evidence FROM execution.worker_result_input_scopes WHERE worker_run_id=:run"), {"run": env.run.id})
+        current = await WorkerRunRepository(uow.session).get(run_id)
+        evidence = await uow.session.scalar(text("SELECT evidence FROM execution.worker_result_input_scopes WHERE worker_run_id=:run"), {"run": run_id})
     payload = valid_result(current)
     payload["findings"][0]["evidenceRefs"] = evidence
     body = canonical_json({"assignmentId": str(dispatch.assignment_id), "operationId": str(env.run.operation_id),
         "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
         "idempotencyKey": "qa-execution-source", "result": payload}).encode()
-    request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, env.run.id, body)
+    request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, run_id, body)
     token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=digest)
-    authorized = await env.authority.authorize_result(env.run.id, token, body, method="POST", path=request.path.encode(), query=b"")
+    authorized = await env.authority.authorize_result(run_id, token, body, method="POST", path=request.path.encode(), query=b"")
     result = await WorkerResultSubmission(env.worker, env.authority, env.contracts, env.outputs,
                                          IdempotencyKeyRing("t1", {"t1": b"t" * 32})).execute(authorized, body)
     async with tenant_uow(env.engine) as uow:
@@ -147,14 +187,129 @@ async def _submit(pg, env):
         decision = env.decision | {"decisionId": str(uuid4()), "taskVersion": version,
                                    "workerDefinitionVersionId": str(env.qa.qa_definition_version_id),
                                    "contextPackageVersionId": str(context.version_id), "contextManifestHash": context.content_hash}
-        await _insert_plan_readiness_decision(uow.session, env.run.operation_id, env.parent, env.workflow, UUID(decision["planItemId"]), decision)
+        if record_qa:
+            await _insert_plan_readiness_decision(uow.session, env.run.operation_id, env.parent, env.workflow, UUID(decision["planItemId"]), decision)
     with pg.connect() as connection:
         event, = connection.execute("SELECT event_id FROM agents.worker_run_events WHERE worker_run_id=%s AND event_type='worker_run.result_submitted'",
-                                     (env.run.id,)).fetchone()
+                                     (run_id,)).fetchone()
     return result, event
 
 
-async def test_live_execution_owns_actual_qa_grant_gate_and_signed_first_entry(world, engine_for):  # noqa: F811
+@pytest.mark.parametrize("task_status", ["READY", "SCHEDULED", "IN_PROGRESS"])
+async def test_assigned_input_opens_independent_qa_after_author_submission(world, engine_for, task_status):  # noqa: F811
+    env = await _setup(world, engine_for)
+    with world.connect() as connection:
+        connection.execute("""
+            UPDATE platform.operation_execution_assignments
+            SET allowed_actions=allowed_actions || ARRAY['plan.read_worker_readiness_input']
+            WHERE id=%s
+        """, (env.parent,))
+    config = ManagerReadinessInputConfig(
+        env.execution.config.acceptance.binding, env.run.worker_definition_version_id, env.run.context_package_version_id,
+        env.decision["semanticPolicyVersion"], 4096,
+    )
+
+    class InputPolicy:
+        async def authorize(self, assigned):
+            return PlanReadinessInputGrant(assigned, utc_now() + timedelta(seconds=10), "p1", True)
+
+        async def revalidate(self, session, grant):
+            return True
+
+    class DecisionPolicy:
+        async def authorize(self, assigned):
+            return PlanWorkerDecisionGrant(assigned, "p1", config.semantic_policy_version, utc_now() + timedelta(seconds=10))
+
+        async def revalidate(self, session, grant):
+            return True
+
+    inputs = ManagerReadinessInputControl(env.factory, InputPolicy(), config, verification=env.qa, timeout_seconds=2)
+    decisions = ManagerReadinessControl(env.factory, DecisionPolicy(), timeout_seconds=2)
+    credential = VerifiedPlatformCredential(ServiceName.MANAGER_RUNTIME, env.parent, uuid4(), utc_now() + timedelta(minutes=2))
+    execution = PlatformExecution(OperationRef(str(env.run.operation_id), str(ORG_A), str(PRJ_A)), env.correlation)
+    workflow = workflow_id_for(env.run.operation_id)
+
+    async def read():
+        return await inputs.read(credential, execution, workflow, env.workflow)
+
+    assert (await read())["status"] == "WAITING"
+    async with tenant_uow(env.engine) as uow:
+        await uow.with_tenant(ORG_A, PRJ_A)
+        original = await inputs._resolve(uow.session, credential, execution, workflow, env.workflow, include_assessed=True)
+    assert original is not None
+    from json import loads
+
+    primary_hash = loads(original.serialized_snapshot)["inputSha256"]
+    primary = PlanWorkerReadinessDecision.model_validate(env.decision)
+    async with env.execution.running():
+        _, event = await _submit(world, env, record_qa=False)
+        if task_status != "READY":
+            async with tenant_uow(env.engine) as uow:
+                await uow.with_tenant(ORG_A, PRJ_A)
+                tasks = TaskRepository(uow.session)
+                task = await tasks.get_task(env.run.task_id)
+                await tasks.update_task(task.id, task.row_version, status=task_status)
+        with pytest.raises(ProblemError):
+            await env.execution.process_submission(event)
+        mismatched = ManagerReadinessInputControl(
+            env.factory, InputPolicy(), config, verification=replace(env.qa, budget_profile_version="different-budget"), timeout_seconds=2,
+        )
+        assert (await mismatched.read(credential, execution, workflow, env.workflow))["status"] == "WAITING"
+        incoming = await read()
+        assert incoming["status"] == "AVAILABLE"
+        assert incoming["workerDefinitionVersionId"] == str(env.qa.qa_definition_version_id)
+        assert incoming["contextPackageVersionId"] == str(env.qa.qa_context_version_id)
+        assert not {"result", "sourceResultId", "sourceWorkerRunId", "findings"} & incoming.keys()
+        if task_status == "READY":
+            receipt = await decisions.record(credential, execution, workflow, env.workflow, primary, input_control=inputs, input_hash=primary_hash)
+            assert receipt.decision_id == primary.decision_id
+            with pytest.raises(ProblemError, match="AGGREGATE_VERSION_CONFLICT"):
+                await decisions.record(credential, execution, workflow, env.workflow, primary.model_copy(update={"decision_id": uuid4()}),
+                                       input_control=inputs, input_hash=primary_hash)
+        fields = {field.alias for field in PlanWorkerReadinessDecision.model_fields.values()}
+        opinion = PlanWorkerReadinessDecision.model_validate(
+            {key: value for key, value in incoming.items() if key in fields}
+            | {"decisionId": str(uuid4()), "outcome": "READY", "evidenceRefs": [ref["versionId"] for ref in incoming["evidence"]]}
+        )
+        with pytest.raises(ProblemError, match="RESOURCE_NOT_FOUND"):
+            await decisions.record(credential, execution, workflow, env.workflow, opinion, input_control=inputs, input_hash="0" * 64)
+        # Reproduce the WorkerResult replay lock order without writing another Result.
+        async with tenant_uow(env.engine) as worker, tenant_uow(env.engine) as observer:
+            await worker.with_tenant(ORG_A, PRJ_A)
+            await observer.with_tenant(ORG_A, PRJ_A)
+            await worker.session.execute(text("SELECT id FROM operations.operations WHERE id=:id FOR SHARE"), {"id": env.run.operation_id})
+            await worker.session.execute(text("SELECT id FROM agents.worker_runs WHERE id=:id FOR NO KEY UPDATE"), {"id": env.run.id})
+            holding = await worker.session.scalar(text("SELECT pg_backend_pid()"))
+            recording = asyncio.create_task(decisions.record(
+                credential, execution, workflow, env.workflow, opinion, input_control=inputs, input_hash=incoming["inputSha256"],
+            ))
+            try:
+                async with asyncio.timeout(2):
+                    while not await observer.session.scalar(text("""
+                        SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND :pid=ANY(pg_blocking_pids(pid)))
+                    """), {"pid": holding}):
+                        assert not recording.done()
+                        await asyncio.sleep(0.01)
+                await worker.session.execute(text("SELECT id FROM work.tasks WHERE id=:id FOR SHARE NOWAIT"), {"id": env.run.task_id})
+            except BaseException:
+                recording.cancel()
+                await asyncio.gather(recording, return_exceptions=True)
+                raise
+        await recording
+        assert (await read())["status"] == "WAITING"
+        assert await env.execution.process_page(after=None, page_size=1) is None
+        with world.connect() as connection:
+            assert connection.execute("""
+                SELECT count(*) FROM agents.worker_runs WHERE derived_from_worker_run_id=%s AND derivation_reason='INDEPENDENT_REVIEW'
+            """, (env.run.id,)).fetchone() == (1,)
+        prepared = await env.execution.process_submission(event)
+        assert prepared.dispatch is not None and prepared.dispatch.worker_run_id != env.run.id
+
+
+@pytest.mark.parametrize(("qa_outcome", "accept_report", "extra_task"), [
+    ("PASS", True, False), ("FAIL", True, False), ("PASS", False, False), ("PASS", True, True),
+])
+async def test_live_execution_owns_actual_qa_grant_gate_and_signed_first_entry(world, engine_for, qa_outcome, accept_report, extra_task):  # noqa: F811
     env = await _setup(world, engine_for)
     assert not env.execution.supports(env.qa)
     async with env.execution.running():
@@ -167,23 +322,244 @@ async def test_live_execution_owns_actual_qa_grant_gate_and_signed_first_entry(w
         first = successes[0]
         assert first == await env.execution.process_submission(event)
         dispatch = first.dispatch
-        with world.connect("ai_res_platform_api") as connection:
-            assert connection.execute("SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,'grant-policy-test',%s,%s,40,1)", (
-                dispatch.assignment_id, env.run.operation_id, env.workflow, dispatch.worker_run_id, dispatch.readiness_evaluation_id, dispatch.run_grant_id,
-                f"worker-run-{dispatch.worker_run_id}", b"q" * 32,
-            )).fetchone() == (True,)
-        request = _qa_input_request(dispatch)
-        token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=b"q" * 32)
-        issued = await env.execution.input_delivery.read(dispatch.worker_run_id, token, request.body,
-                                                           method="POST", path=request.path.encode(), query=b"")
-        assert issued.envelope["runPurpose"] == "INDEPENDENT_QA" and issued.source_excerpts
+        await _start_signed_qa(world, env, dispatch)
         with world.connect() as connection:
             assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (dispatch.worker_run_id,)).fetchone() == ("RUNNING",)
             assert connection.execute("SELECT count(*) FROM governance.worker_result_reviews WHERE source_result_id=%s", (result,)).fetchone() == (1,)
             assert connection.execute("SELECT count(*) FROM execution.readiness_evaluations WHERE worker_run_id=%s",
                                       (dispatch.worker_run_id,)).fetchone() == (1,)
             assert connection.execute("SELECT count(*) FROM execution.worker_run_grants WHERE worker_run_id=%s", (dispatch.worker_run_id,)).fetchone() == (1,)
+        await _accept_signed_qa_result(world, env, dispatch, result, qa_outcome, accept_report, extra_task=extra_task)
     assert not env.execution.supports(env.qa)
+
+
+async def _start_signed_qa(database, env, dispatch, *, scheduled_event=40, native_start=None):
+    digest = dispatch.assignment_id.bytes * 2
+    with database.connect("ai_res_platform_api") as connection, connection.transaction():
+        if native_start is not None:
+            connection.execute("SELECT set_config('app.worker_native_start_request_id',%s,true)", (str(native_start),))
+            connection.execute("SELECT set_config('app.worker_native_start_stamp','0',true)")
+        assert connection.execute("SELECT platform.register_worker_activity(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)", (
+            dispatch.assignment_id, env.run.operation_id, env.workflow, dispatch.worker_run_id, dispatch.readiness_evaluation_id, dispatch.run_grant_id,
+            env.namespace, f"worker-run-{dispatch.worker_run_id}", digest, scheduled_event,
+        )).fetchone() == (True,)
+    request = _qa_input_request(dispatch)
+    token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=digest)
+    issued = await env.execution.input_delivery.read(dispatch.worker_run_id, token, request.body,
+                                                       method="POST", path=request.path.encode(), query=b"")
+    assert issued.envelope["runPurpose"] == "INDEPENDENT_QA" and issued.source_excerpts
+
+
+async def _accept_signed_qa_result(
+    database, env, dispatch, author_result, qa_outcome, accept_report, *, extra_task, stale_task=False, other_open_tasks=False,
+    hold_task_open=False, qa_result_id=None,
+):
+    async with tenant_uow(env.engine) as uow:
+        await uow.with_tenant(ORG_A, PRJ_A)
+        qa_run = await WorkerRunRepository(uow.session).get(dispatch.worker_run_id)
+        evidence = await uow.session.scalar(text("SELECT evidence FROM execution.worker_result_input_scopes WHERE worker_run_id=:run"),
+                                            {"run": dispatch.worker_run_id})
+    if qa_result_id is not None:
+        # The real Worker path already submitted this QA result.
+        result = qa_result_id
+    else:
+        payload = valid_result(qa_run, workerRole="QUALITY_ASSURANCE", outcome=qa_outcome)
+        payload["findings"][0]["evidenceRefs"] = evidence
+        body = canonical_json({"assignmentId": str(dispatch.assignment_id), "operationId": str(dispatch.operation_id),
+            "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
+            "idempotencyKey": "qa-execution-review", "result": payload}).encode()
+        request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, qa_run.id, body)
+        digest = dispatch.assignment_id.bytes * 2
+        token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=digest)
+        authorized = await env.authority.authorize_result(qa_run.id, token, body, method="POST", path=request.path.encode(), query=b"")
+        result = await WorkerResultSubmission(env.worker, env.authority, env.contracts, env.outputs,
+                                              IdempotencyKeyRing("t1", {"t1": b"t" * 32})).execute(authorized, body)
+    await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=2, timeout_seconds=6)
+    read, write = PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_QA_RESULT_REVIEW
+    control = ManagerWorkerReviewControl(env.factory, Policy(), timeout_seconds=2, max_projection_bytes=100_000)
+    credential = VerifiedPlatformCredential(ServiceName.MANAGER_RUNTIME, env.parent, uuid4(), utc_now() + timedelta(minutes=1))
+    tenant = OperationRef(str(dispatch.operation_id), str(ORG_A), str(PRJ_A))
+    command = AssignedWorkerReviewCommand(dispatch.operation_id, workflow_id_for(dispatch.operation_id), env.workflow, read, qa_run.id, result)
+    with database.connect() as connection:
+        assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (qa_run.id,)).fetchone() == ("REVIEW_PENDING",)
+        connection.execute("UPDATE platform.operation_execution_assignments SET allowed_actions=array_remove(allowed_actions,%s) WHERE id=%s",
+                           (write.value, env.parent))
+    with pytest.raises(ProblemError) as missing_action:
+        await control.execute(credential, command, tenant)
+    assert missing_action.value.code is ErrorCode.RESOURCE_NOT_FOUND
+    author = replace(command, worker_run_id=env.run.id, worker_result_id=author_result)
+    pending_author = await control.execute(credential, author, tenant)
+    assert pending_author["reviewInput"]["qa"] is None
+    for pending_outcome in ("ACCEPT_FOR_ORCHESTRATION", "REQUIRE_REWORK"):
+        with pytest.raises(ProblemError) as pending:
+            await control.execute(credential, replace(
+                author, action=PlatformAction.RECORD_WORKER_RESULT_REVIEW, decision=decision(pending_author, outcome=pending_outcome),
+            ), tenant)
+        assert pending.value.code is ErrorCode.OPERATION_NOT_READY
+    with database.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s",
+                                  (env.run.id,)).fetchone() == (0,)
+        connection.execute("UPDATE platform.operation_execution_assignments SET allowed_actions=array_append(allowed_actions,%s) WHERE id=%s",
+                           (write.value, env.parent))
+    view = await control.execute(credential, command, tenant)
+    assert view["qaRunReviewId"] and view["qaReviewId"] is None
+    assert (await control.execute(credential, author, tenant))["reviewInput"]["qa"] is None
+    outcome = "ACCEPT_FOR_ORCHESTRATION" if accept_report else "REQUIRE_REWORK"
+    opinion = decision(view, outcome=outcome, qaReviewId=view["qaRunReviewId"])
+    with pytest.raises(ProblemError):
+        await control.execute(credential, replace(command, action=write, decision=opinion.model_copy(update={"qa_review_id": uuid4()})), tenant)
+    record = replace(command, action=write, decision=opinion)
+    receipt = await control.execute(credential, record, tenant)
+    assert await control.execute(credential, record, tenant) == receipt
+    assert (await control.execute(credential, command, tenant))["qaRunDecisionId"] == str(opinion.decision_id)
+    with database.connect() as connection:
+        status, event = ("COMPLETED", "worker_run.completed") if accept_report else ("REJECTED", "worker_run.rejected")
+        assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (qa_run.id,)).fetchone() == (status,)
+        assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (env.run.id,)).fetchone()[0] in {"REVIEW_PENDING", "QA_PENDING"}
+        assert connection.execute("SELECT outcome FROM governance.worker_review_findings WHERE review_id=%s",
+                                  (opinion.qa_review_id,)).fetchone() == (qa_outcome,)
+        assert connection.execute("""
+            SELECT actor_type,causation_id FROM agents.worker_run_events
+            WHERE worker_run_id=%s AND event_type=%s
+        """, (qa_run.id, event)).fetchall() == [("MANAGER", opinion.decision_id)]
+    author_view = await control.execute(credential, author, tenant)
+    if not accept_report:
+        assert author_view["reviewInput"]["qa"] is None
+        return
+    assert author_view["reviewInput"]["qa"]["outcome"] == qa_outcome
+    if qa_outcome == "FAIL":
+        return control, credential, author, tenant, author_view
+    if qa_outcome == "PASS":
+        if extra_task:
+            async with tenant_uow(env.engine) as uow:
+                await uow.with_tenant(ORG_A, PRJ_A)
+                tasks = TaskRepository(uow.session)
+                task = await tasks.get_task(env.run.task_id)
+                await tasks.create_task(NewTask(ORG_A, PRJ_A, env.run.operation_id, task.epic_id, "ANALYSIS", "Unmapped work", "READY", "MANAGER"))
+        author_opinion = decision(author_view)
+        await control.execute(credential, replace(author, action=PlatformAction.RECORD_WORKER_RESULT_REVIEW,
+                                                  decision=author_opinion), tenant)
+        if stale_task:
+            with database.connect() as connection:
+                connection.execute("UPDATE work.tasks SET row_version=row_version+1 WHERE id=%s", (env.run.task_id,))
+        await env.execution.process_decision_page(after=None, page_size=2)
+        consumed = await env.execution._consumer.consume_decision(author_opinion.decision_id, organization_id=ORG_A, project_id=PRJ_A)
+        assert consumed.status == "COMPLETED"
+        if hold_task_open:
+            # The Run is COMPLETED but the guard must keep the Task READY; the caller retires the blocker and reconsumes.
+            with database.connect() as connection:
+                assert connection.execute("SELECT status FROM work.tasks WHERE id=%s", (env.run.task_id,)).fetchone() == ("READY",)
+            return author_opinion.decision_id
+        with database.connect() as connection:
+            assert connection.execute("SELECT status FROM work.tasks WHERE id=%s", (env.run.task_id,)).fetchone() == (
+                "READY" if stale_task else "COMPLETED",
+            )
+            assert connection.execute("SELECT status FROM operations.operations WHERE id=%s",
+                                      (env.run.operation_id,)).fetchone() == (
+                "RUNNING" if extra_task or stale_task or other_open_tasks else "SUCCEEDED",
+            )
+            events = connection.execute("""
+                SELECT event.event_id,task.event_type,task.task_id
+                FROM operations.operation_events event JOIN work.task_events task ON task.event_id=event.causation_id
+                WHERE event.operation_id=%s AND event.event_type='operation.succeeded'
+            """, (env.run.operation_id,)).fetchall()
+            assert len(events) == int(not (extra_task or stale_task or other_open_tasks))
+            if events:
+                event_id, cause, task_id = events[0]
+                assert (cause, task_id) == ("task.completed", env.run.task_id)
+                assert connection.execute("SELECT count(*) FROM audit.outbox_events WHERE event_id=%s", (event_id,)).fetchone() == (1,)
+
+
+async def test_primary_completion_is_not_relaxed_by_cancelled_unstarted_sibling(world, engine_for):  # noqa: F811
+    """Only a HANDOFF successor may ignore a cancelled candidate that never started; PRIMARY keeps refusing."""
+    env = await _setup(world, engine_for)
+    async with env.execution.running():
+        result, event = await _submit(world, env)
+        dispatch = (await env.execution.process_submission(event)).dispatch
+        await _start_signed_qa(world, env, dispatch)
+        async with tenant_uow(env.engine) as uow:
+            await uow.with_tenant(ORG_A, PRJ_A)
+            runs = WorkerRunRepository(uow.session)
+            input_contract, output_contract = (await uow.session.execute(text(
+                "SELECT input_contract_version,output_contract_version FROM agents.worker_runs WHERE id=:id"), {"id": env.run.id})).one()
+            created, _ = await runs.create(NewWorkerRun(
+                ORG_A, PRJ_A, env.run.operation_id, env.run.task_id, env.run.worker_definition_version_id,
+                env.run.context_package_version_id, input_contract, output_contract, attempt_number=9,
+            ), EventSpec("worker_run.created", 1, "SYSTEM", uuid4(), (DOMAIN_DESTINATION,)))
+            await runs.transition(created, "CANCELLED", EventSpec(
+                "worker_run.cancelled", 1, "SYSTEM", uuid4(), (DOMAIN_DESTINATION,),
+                {"cancellationOutcome": "CANCELLED", "sideEffectRefs": []}, from_status="CREATED", to_status="CANCELLED",
+            ))
+        await _accept_signed_qa_result(world, env, dispatch, result, "PASS", True, extra_task=False, hold_task_open=True)
+        with world.connect() as connection:
+            assert connection.execute("SELECT status FROM work.tasks WHERE id=%s", (env.run.task_id,)).fetchone() == ("READY",)
+            assert connection.execute("SELECT count(*) FROM work.task_events WHERE task_id=%s AND event_type='task.completed'",
+                                      (env.run.task_id,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize(("rework_count", "stale_task"), [(1, False), (1, True), (2, False)])
+async def test_rework_completion_preserves_failed_qa_and_closes_only_current_task(world, engine_for, rework_count, stale_task):  # noqa: F811
+    env = await _setup(world, engine_for)
+    async with env.execution.running():
+        consumer = env.execution._consumer
+        run_env, child = env, None
+        original_receipts, expected_history = [], set()
+        for attempt in range(rework_count + 1):
+            result, submitted = await _submit(world, env, rework_run=child, scheduled_event=20 + 40 * attempt)
+            prepared = await env.execution.process_submission(submitted)
+            dispatch = prepared.dispatch
+            await _start_signed_qa(world, env, dispatch, scheduled_event=40 + 40 * attempt)
+            if child is not None:
+                async with tenant_uow(env.engine) as uow:
+                    await uow.with_tenant(ORG_A, PRJ_A)
+                    child_run = await WorkerRunRepository(uow.session).get(child)
+                run_env = SimpleNamespace(**(vars(env) | {"run": child_run}))
+            outcome = "PASS" if attempt == rework_count else "FAIL"
+            expected_history.add((dispatch.worker_run_id, "COMPLETED", outcome))
+            receipt = await _accept_signed_qa_result(
+                world, run_env, dispatch, result, outcome, True, extra_task=False, stale_task=stale_task and outcome == "PASS",
+            )
+            if outcome == "FAIL":
+                control, credential, author, tenant, view = receipt
+                rework = decision(view, outcome="REQUIRE_REWORK")
+                await control.execute(credential, replace(author, action=PlatformAction.RECORD_WORKER_RESULT_REVIEW, decision=rework), tenant)
+                original = await consumer.consume_decision(rework.decision_id, organization_id=ORG_A, project_id=PRJ_A)
+                assert original.status == "REWORK_REQUIRED" and original.derived_run_id is not None
+                original_receipts.append((rework.decision_id, original, submitted))
+                expected_history.add((run_env.run.id, "REWORK_REQUIRED", None))
+                child = original.derived_run_id
+            else:
+                expected_history.add((child, "COMPLETED", None))
+
+        for decision_id, original, submitted in original_receipts:
+            assert await consumer.consume_decision(decision_id, organization_id=ORG_A, project_id=PRJ_A) == original
+            assert (await consumer.project_submission(submitted, organization_id=ORG_A, project_id=PRJ_A)).status == "REWORK_REQUIRED"
+        with world.connect() as connection:
+            history = connection.execute("""
+                SELECT run.id,run.status,finding.outcome FROM agents.worker_runs run
+                LEFT JOIN governance.worker_review_findings finding ON finding.reviewer_worker_run_id=run.id
+                WHERE run.task_id=%s
+            """, (env.run.task_id,)).fetchall()
+            assert set(history) == expected_history
+            causes = connection.execute("""
+                SELECT cause.worker_run_id FROM work.task_events event
+                JOIN agents.worker_run_events cause ON cause.event_id=event.causation_id
+                WHERE event.task_id=%s AND event.event_type='task.completed'
+            """, (env.run.task_id,)).fetchall()
+            assert causes == ([] if stale_task else [(child,)])
+
+
+async def test_qa_host_refuses_a_legacy_assignment_before_allocating_a_reviewer(world, engine_for):  # noqa: F811
+    env = await _setup(world, engine_for, require_independent_qa=False)
+    async with env.execution.running():
+        _, event = await _submit(world, env)
+        with pytest.raises(ProblemError) as missing_action:
+            await env.execution.process_submission(event)
+        assert missing_action.value.code is ErrorCode.OPERATION_NOT_READY
+        assert missing_action.value.detail == "Independent QA requires the Manager QA review action."
+    with world.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM governance.worker_result_reviews").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM agents.worker_runs WHERE derivation_reason='INDEPENDENT_REVIEW'").fetchone() == (0,)
 
 
 async def test_actual_owned_scan_processes_a_guarded_result_without_manual_trigger(world, engine_for):  # noqa: F811

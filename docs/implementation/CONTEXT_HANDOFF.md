@@ -1,5 +1,982 @@
 # CONTEXT_HANDOFF — сохранённый checkpoint
 
+## G03 · 2026-12-03 · ускоренная доставка
+
+По поручению владельца проверенное разбиение Linux CI перенесено в ветку
+G03. Итоговый `backend` требует Core, Bifrost и Native Temporal.
+Локальный `pre-pr` — PASS по совокупности проверок после продолжения:
+backend 4 514 passed и 4 skipped, инфраструктура 396 passed, LLM PoC
+19 passed. Повтор runtime убран из Makefile. G03 IN_PROGRESS до Linux CI.
+[Отчёт и журналы](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · 2026-12-03 · защищённое исполнение и координация
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD `96647370e09` и рабочий diff.
+NCP-38 проверен на отдельном Worker в защищённом Compose с синтетическим
+Gateway и парой PostgreSQL-бюджетов. Дочерняя CONSULTATION и отдельный
+QA завершились через native Temporal. ADR-341 закрывает сохранённый DENY,
+гонку Result и остановку источника HANDOFF по финальному тайм-ауту.
+S22–S25 IN_PROGRESS до Linux CI итогового SHA.
+[Проверки и ограничения](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · 2026-12-03 · восстановление после утраты квитанции
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD `96647370e09` и рабочий diff.
+Владелец поручил реализовать NCP-36 и NCP-37 в рамках MVP. DOC-091 v1.5
+и Manager восстановили PRIMARY в сценарии `REQUIRE_REWORK`. NCP-36
+получил native наблюдатель точной попытки, атомарную Backend-сверку и
+квитанцию для Plan v2. Координация с открытыми эффектами остаётся на
+сверке. Открыты общие gates и включение в штатном защищённом запуске.
+G03 IN_PROGRESS. [Проверки](reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## G03 · 2026-12-03 · окончательный отказ Policy по HANDOFF
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD `96647370e09` и рабочий
+diff. Закрытие не стартовавшего резерва HANDOFF связано с точным DENY.
+PostgreSQL покрыл отзыв grant только у преемника, повтор, откат при сбое
+аудита и связанное завершение Task/Operation с QA. G03 IN_PROGRESS.
+Открыты тайм-аут источника после передачи, гонка с результатом источника
+во время Policy, штатная композиция, NCP-36/NCP-37 и общая приёмка.
+[Проверки и ограничения](reviews/G03_2026_12_03_HANDOFF_POLICY_DENIAL.md).
+
+## G03 · 2026-12-03 · регрессии общей приёмки
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD `96647370e09` и рабочий diff.
+Исправлены отказ первому входу после смены версии Plan, отзыв Policy
+CONSULTATION во время native FINISH и завершение Task после REJECT/DENY.
+Есть независимое повторное review и PostgreSQL evidence. Начатый до
+этих правок `pre-pr` остановлен на 540 passed. S22–S25 IN_PROGRESS.
+Открыты штатная композиция, HANDOFF reconciliation, точный native исход
+без Result и PRIMARY-квитанция. Нужны решения NCP-36/NCP-37, завершение
+штатных сценариев и общий `pre-pr`/Linux CI итоговой версии.
+[Проверки и блокеры](reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md)
+
+## G03 · 2026-12-01 · общая приёмка
+
+Native CONSULTATION и HANDOFF с QA добавлены в Linux CI. Исправлены два точных ожидания
+наборов таблиц после миграции 0141. Изолированный dev Compose поднят с
+отдельным префиксом `app` и точным доверием API к адресу прокси.
+Прошли локальный HANDOFF и 148 runtime-тестов. Полный `pre-pr`
+прошёл PostgreSQL и выявил устаревшие Temporal фикстуры. После
+исправлений backend покрыт раздельными прогонами. Единый зелёный
+`pre-pr`, Linux CI и целевое включение остаются открытыми.
+[Проверки](reviews/G03_2026_12_01_ACCEPTANCE.md)
+
+## G03 · 2026-12-01 · NCP-35 · native CONSULTATION
+
+Штатный Worker listener по HTTPS выдаёт принятую проекцию с SQL ACL
+живой исходной Temporal Activity. После закрытия этой Activity PostgreSQL
+всё ещё разрешает точную проекцию. Ответ по HTTPS становится 404.
+CONSULTATION использует одну History и отдельный сценарий Compose.
+[Проверки и ревью](reviews/G03_2026_12_01_NATIVE_CONSULTATION.md)
+
+
+## G03 · 2026-12-01 · NCP-35 · отзывный допуск CONSULTATION
+
+Миграция 0141 применяет операторский ACL к точному тексту и всем ссылкам.
+Операторская запись и отзыв привязаны к scoped login и активной MFA.
+После native FINISH Backend сверяет прежний ACL ID в новой транзакции.
+Сквозной native CONSULTATION подтверждён следующим срезом. Целевое
+включение остаётся открытым.
+[Проверки и ревью](reviews/G03_2026_12_01_CONSULTATION_DISCLOSURE_ACL.md)
+
+
+## G03 · 2026-12-01 · DELEGATED_SUBTASK · точный одобренный PlanItem
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Добавлена штатная привязка заявки к неизменяемому одобренному PlanItem.
+Backend вычисляет исходную Task при записи плана. Штатный Manager
+материализует производную Task под ролью `ai_res_platform_api`.
+Подготовка, exact reservation, Gate и Policy admission прошли
+локальный PostgreSQL-сценарий. [ADR-334](ARCHITECTURE_DECISION_LOG.md#adr-334--привязка-delegated_subtask-к-одобренному-planitem)
+
+Штатная CONSULTATION выдача ждёт отдельного актуального ACL текста и
+ссылок. Предложена отзывная точная запись Policy. Полный `pre-pr`,
+Linux CI и общая приёмка S22–S25 открыты.
+
+## G03 · 2026-12-01 · NCP-35 · остановка и перезапуск History
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Native HANDOFF проверяет подтверждённую остановку History, отказ
+через Temporal Frontend во время простоя, нового владельца на том
+же адресе и отклонение прежнего окна до истечения. Новое окно
+подтверждается на той же Activity. Точный повтор Native HANDOFF
+прошёл целиком. Первый прогон итогового образа прошёл проверку
+перезапуска и остановился на тайм-ауте Manager QA.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_RESTART.md)
+
+Штатная выдача выключена. Для CONSULTATION остаются штатная ACL
+проекции и точных ссылок, целевая модель часов и сквозной сценарий.
+Для DELEGATED_SUBTASK остаётся доверенная связь заявки и одобренного
+PlanItem. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · повторное наблюдение через Temporal Frontend
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Тестовый Backend использует один mTLS-клиент Temporal Frontend.
+После управляемой смены владельца тест проверяет отказ старого окна
+и повтора открытия. Свежая пара подтверждается на новом владельце
+и после возврата обратно. Полный native HANDOFF прошёл.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_ROUTE.md)
+
+DOC-015 §11.7 определяет текущий Compose MVP как одноузловой.
+В приоритете закрытый отказ и восстановление после рестарта
+в существующей топологии. Для CONSULTATION остаются штатные ACL,
+часы и сквозная выдача. Для DELEGATED_SUBTASK остаётся доверенная
+связь заявки и одобренного PlanItem. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · RangeID в PostgreSQL
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Приватное наблюдение получает действующий RangeID из строки
+Temporal PostgreSQL под `FOR SHARE`. Штатная SQL-реализация
+`AssertShardOwnership` для прочих вызовов сохраняется. Native fixture
+обращается прямо к прежнему адресу после передачи шарда.
+Native HANDOFF прошёл, прежний владелец вернул `ShardOwnershipLost`.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_PERSISTED_RANGE.md)
+
+Штатный маршрут выключен. Для CONSULTATION остаются автоматическое
+переключение Frontend, условия часов, штатная ACL и сквозной сценарий.
+Для DELEGATED_SUBTASK остаётся доверенная связь заявки и одобренного
+PlanItem. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · предел окна Backend
+
+`AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Настроенный Worker listener требует отдельное окно до 5 секунд.
+Оно ограничивает оба History RPC и повторную транзакцию ACL.
+Истечение закрывает выдачу и освобождает блокировки. PostgreSQL
+и быстрые проверки прошли.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_WINDOW_LIMIT.md)
+
+Штатный маршрут выключен. Для CONSULTATION остаются штатная ACL,
+параметр окна для целевой среды, автоматический failover, проверка часов
+и сквозная выдача. Для DELEGATED_SUBTASK остаётся получение точной
+доверенной привязки заявки к одобренному PlanItem при создании Task.
+S22–S25 ждут общей приёмки. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · перенос между History-процессами
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Native HANDOFF проверяет принудительную передачу lease второму
+History-процессу. В PostgreSQL меняются адрес владельца и RangeID.
+Новый владелец отклоняет подтверждение старого окна до его дедлайна
+и подтверждает свежую пару для той же Activity. Полный native HANDOFF
+прошёл на повторе после сбоя в проверке QA.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_PEER.md)
+
+Штатный маршрут выключен. Для активации остаются автоматическая
+перемаршрутизация Frontend при failover, проверка старого владельца,
+модель часов целевой среды, штатный ACL и тайм-ауты, сквозной
+CONSULTATION, `pre-pr` и Linux CI.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · повторное получение History shard
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Native HANDOFF проверяет `CloseShard`, увеличение сохранённого
+`RangeID`, отказ по старому окну до его дедлайна и успешное
+подтверждение свежего окна той же попытки. Native HANDOFF прошёл.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_SHARD_RANGE.md)
+
+Штатный маршрут выключен. Для активации остаются межпроцессный
+failover, модель часов целевой среды, штатный ACL и тайм-ауты,
+сквозной CONSULTATION, `pre-pr` и Linux CI.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · отмена окна при уведомлении часов
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Каждое окно тестового History привязано к одному Linux timerfd.
+Доставленная ядром отмена, истечение таймера или ошибка закрывает
+окна этого поколения. Повторное создание таймера открывает новое
+поколение. Linux-тесты и native HANDOFF прошли.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_CLOCK_WATCH.md)
+
+Штатный маршрут выключен. Для активации остаются проверенная модель
+часов в целевом окружении, реальный failover, штатные тайм-ауты и ACL,
+сквозной CONSULTATION, `pre-pr` и Linux CI.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · одноразовый допуск открытия
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Frontend использует подписанный ID окна как одноразовый nonce
+существующего auth-control. Открытие в History проходит после
+фиксации nonce в PostgreSQL. Приватный internode-вызов ограничен
+одной отправкой, включая смену адреса shard. Native HANDOFF и
+12 тестов PostgreSQL прошли.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_OPEN_ADMISSION.md)
+
+Следующий шаг — доказать непрерывность времени окна. Открыты
+физический failover в native-стенде, штатные тайм-ауты и ACL,
+сквозной CONSULTATION, `pre-pr` и Linux CI.
+Штатный маршрут выключен. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · окно на стороне History
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Первый подписанный вызов открывает окно для точной попытки и поколения
+History shard. Второй подтверждает его однократно. Поздний heartbeat и
+повтор открытия в том же процессе окно не продлевают.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_WINDOW.md)
+
+Штатный маршрут выключен. Открыты защита от повтора открытия после
+переноса или рестарта процесса и обнаружение скачков часов между
+вызовами. Штатная конфигурация окна, ACL и сквозной native
+CONSULTATION открыты. `pre-pr` и Linux CI открыты.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · подписанный путь Backend → History
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Добавлен Backend-клиент точной попытки. Тестовый Frontend проверяет
+mTLS observer и подписанный запрос, затем получает один признак
+от History. Штатный runtime сохраняет закрытый маршрут.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_TRANSPORT.md)
+
+Далее — доказательство непрерывности окна, настройка совместимого
+тайм-аута, штатная ACL и сквозной native CONSULTATION. Промышленное
+подключение и доставка не выполнялись. `pre-pr` и Linux CI открыты.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · чтение точной квитанции в Backend
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Миграция 0140 связывает native start из неизменяемой квитанции с точной
+разрешённой проекцией. Backend получает поля в транзакции действующего
+допуска, очищает временное значение и передаёт типизированную квитанцию
+только наблюдателю. Legacy-квитанция и старая схема закрывают выдачу.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_BACKEND_RECEIPT.md)
+
+Далее — приватный авторизованный транспорт Backend → native History,
+непрерывность окна, штатная ACL и сквозной native CONSULTATION.
+Штатный маршрут выключен. `pre-pr` и Linux CI открыты.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · маршрутизация в History shard
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Добавлен внутренний History-вызов для точной попытки. Положительный
+ответ использует lease, часы и владение того же shard. Ответ содержит
+один бит. Вызов включён только в `temporal_postgres_probe`.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_ROUTING.md)
+
+Далее — приватный Backend-адаптер с разрешением по точной
+сохранённой квитанции, гарантия непрерывности окна, штатная ACL
+и native CONSULTATION. Сквозная приёмка, `pre-pr` и Linux CI открыты.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · квитанция точного native start
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Принятый History start проходит внутри Temporal до защищённой
+регистрации и вместе с digest сохраняется миграцией 0139.
+Роль, сигнатура SQL и Worker SDK сохраняют совместимость.
+Штатный rollout требует БД → Backend → совместимые Matching/Frontend.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_START_RECEIPT.md)
+
+Далее — приватный авторизованный вызов из Backend в текущий History shard
+по сохранённой квитанции, гарантия непрерывности окна, штатная ACL
+и native CONSULTATION. Маршрут выдачи выключен. `pre-pr` и Linux CI
+открыты. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · чтение в Temporal History
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Добавлен приватный Go reader под Workflow lease и с подтверждением
+владения shard. Он сверяет точный native start, состояние и дедлайны.
+Backend требует запас до native-таймера и отклоняет выдачу, если
+процесс допуска вышел за монотонное окно. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_READER.md)
+
+Далее — зафиксировать start request ID и Stamp на принятом старте
+и связать с квитанцией, подключить узкий авторизованный вызов из
+Backend, доказать непрерывность окна при смене владельца и часов.
+Штатный ACL-адаптер, сквозной native CONSULTATION, `pre-pr` и Linux CI
+открыты. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 · финальное наблюдение после ACL
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Backend проверяет ту же native-попытку до и после транзакции,
+которая подтверждает ACL, grant и проекцию. Оба наблюдения
+вне транзакции. Отрицательный ответ, сбой или истечение срока
+останавливают выдачу. Проверено в PostgreSQL с тестовым наблюдателем.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FINAL_OBSERVATION.md)
+
+Штатный маршрут закрыт. Следующий срез по ADR-333 — приватный
+native-адаптер с неизменяемой идентичностью попытки и проверками
+закрытия, отмены и истечения. Штатный ACL-адаптер, сквозной
+native-прогон, общий `pre-pr` и Linux CI открыты.
+G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · свёртка Task и Operation при HANDOFF
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+Свёртка Operation отклоняет второй стартовавший HANDOFF и оба
+направления цепочки, даже если у Task есть причинно подтверждённое
+событие завершения. Существующая защита Task покрыта отдельными
+регрессиями. [Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_COMPLETION.md)
+
+Следующий срез — NCP-35, доказательство активности точной попытки
+CONSULTATION в native Temporal с финальной проверкой закрытия.
+Общая приёмка и Linux CI открыты. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · неоднозначный и цепной HANDOFF перед QA
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+QA-вход проверяет единственность стартовавшего преемника до выбора
+Context и отклоняет цепочку HANDOFF. Native HANDOFF проверяет
+штатное завершение одношагового сценария и отказ селектора для двух
+преемников и цепочки. Негативная свёртка Task/Operation для этих
+двух исторических проекций остаётся открытой.
+[Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_QA_LINEAGE.md)
+
+NCP-35 открыт. Уточнено по исходникам v1.29.7, что для проверки
+требуется прямое подтверждение точной попытки в native Temporal.
+Общая приёмка и CI открыты. G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · NCP-35 и порядок блокировок HANDOFF
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+В NCP-35 Backend вызывает наблюдение точной попытки вне транзакции,
+затем повторно проверяет grant, ACL и локальное состояние.
+Локальный срез проверен. Маршрут остаётся выключенным до появления
+точного native-доказательства текущей попытки и рабочего ACL-адаптера.
+Проверен порядок блокировок первого входа HANDOFF при конкуренции
+с отменой. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_LIVENESS.md)
+
+Далее — native-проверка точной неизменяемой попытки по ADR-333.
+Независимые остатки — два преемника и цепочки HANDOFF.
+G03 остаётся IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+
+## G03 · 2026-12-01 · G-161 и решения ADR-333
+
+Рабочая папка `AI-RES-G02`, ветка `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+G-161 реализован и проверен локально. Доверенный approval-конфиг
+включает обязательный QA только для назначенного Plan v2. Точный
+Manager assignment получает QA-действие при создании Operation.
+Старые назначения проверяются при попытке создать QA и при обработке
+уже диспетчеризованного QA. Native HANDOFF использует действие,
+полученное в штатной транзакции создания Operation.
+[Проверки и ревью](reviews/G03_2026_12_01_G161_REVIEWS.md)
+
+По ADR-333 разрешена разработка узкого native liveness для NCP-35,
+техническая приёмка G03 идёт с тестовым Gateway. Отдельная реальная
+проверка требует допуска OD-21. G03 и S22–S25 остаются IN_PROGRESS /
+IMPLEMENTATION NOT VERIFIED. Далее NCP-35, остаток HANDOFF и общая
+приёмка. Порядок Git-доставки указан в прежнем handoff.
+
+## G03 · 2026-12-01 · G-160
+
+`AI-RES-G02`, `feat/g03-worker-execution`,
+HEAD `96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+**G-160 закрыт локально**, G03 и S22–S25 остаются
+**IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+
+Обе команды записи checkpoint собственного Run проходят в
+`RESULT_SUBMITTED`, `VALIDATING`, `REVIEW_PENDING` при точном результате,
+действующих grant и текущей попытке. После security review выделена
+отдельная авторизация записи. Замечания code review закрыты синхронной
+фиксацией родительского checkpoint и совместимым обновлением provision.
+На native-запуске с опросом host Activity штатно завершилась после проекции.
+Дополнительно проверены поздний результат отменённого источника и неверные
+causation event и assignment при свёртке Operation.
+
+Локальные результаты, команды и ограничения в [отчёте G-160](reviews/G03_2026_12_01_G160_REVIEWS.md).
+Остаются два преемника, цепочки, порядок блокировок и общая приёмка G03.
+Для соответствующих сценариев нужны решения владельца по NCP-35, OD-21
+и G-161. Порядок Git-доставки указан в записи ниже.
+
+## G03 · 2026-12-01 · конец дня, ADR-332
+
+Рабочая папка `AI-RES-G02`, ветка `feat/g03-worker-execution`, изменения
+не закоммичены (commit/push — только по просьбе владельца). Группа и S22–S25
+— IN_PROGRESS, IMPLEMENTATION NOT VERIFIED.
+
+**Сделано в этой сессии:** Operation SUCCEEDED после HANDOFF на native
+(`plan_completion.py`); отложенные прокси `deferred_manager_readiness.py`
+(readiness, readiness input, worker review); настоящая активность Manager
+по готовности QA, включая преемника HANDOFF (`manager_readiness_input.py`,
+`_handoff_successor`); QA-Run готовит страница host и исполняет
+`Probe.run_qa` через настоящий путь Worker; ревью QA и автора — настоящие
+активности (`ManagerWorkerReviewReasoning`, тестовый Gateway); снятие
+BLOCKED/QUEUED-резервов (`worker_handoff_transfer.py`); отрицательные
+случаи Task completion (кандидат стартовал и отменён; преемник derived).
+Лимит `docker compose run` для `--handoff` — 360 с.
+
+**Принятые решения (ADR-332):** F2 принят как риск; G-160 — целевое решение
+после security-review; цепочки A→B→C — ограничение MVP.
+
+**Evidence:** native `G02_NATIVE_PROBE_IMAGE=ai-res/temporal-auth-poc-postgres:g03-handoff-successor-recovery infra/.venv/bin/python -B -m infra.temporal_auth_poc.compose_candidate --network --handoff` — 1 passed, 128 с;
+PG (test_worker_coordination, test_plan_qa_execution, test_manager_readiness_control, `-k "not native"`) — 50 passed;
+`make pre-push-fast infra-scan-secrets` — 2402 passed, 0 находок.
+
+**Следующий шаг:** G-160 (security-review → реализация → проверка цикла
+host с опросом), затем негативные тесты (два преемника, цепочки, поздний
+результат отменённого источника, негативы свёртки Operation, порядок
+блокировок), `make pre-pr`, независимое review, Linux CI, итоговый отчёт.
+Ждут владельца: NCP-35, OD-21, G-161 (где проверять флаг QA-действия).
+
+## G03 · 2026-11-30 · ADR-331
+
+Guard завершения Task для HANDOFF реализован по решению владельца;
+native HANDOFF с независимым QA — 1 passed. Открыты: снятие
+неиспользованных резервов, отрицательные PG-тесты guard, Operation на
+native, штатный host QA, pre-pr, Linux CI, NCP-35, OD-21.
+[ADR-331](ARCHITECTURE_DECISION_LOG.md), [ревью](reviews/G03_2026_11_29_REVIEWS.md).
+
+## G03 · 2026-11-29 · пауза после ADR-330
+
+По поручению владельца разработка приостановлена до возобновления.
+Группа и S22–S25 остаются IN_PROGRESS. Рабочая папка `AI-RES-G02`,
+ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочими изменениями.
+
+Последняя проверенная точка: HANDOFF на native Temporal прошёл
+до REVIEW_PENDING и подписанного чтения Manager с точным планом
+независимого QA. Native Compose — 1 passed, быстрые проверки —
+2395 passed, сканирование секретов — 0 находок. Общий pre-pr и
+Linux CI итогового SHA открыты.
+
+Точка возобновления — штатная постановка независимого QA для
+преемника HANDOFF и решение Manager. Отдельно открыты native
+recovery, liveness CONSULTATION и материализация DELEGATED_SUBTASK.
+[Сводка всей работы и условия возобновления](groups/G03_WORK.md#пауза-по-поручению-владельца--2026-11-29).
+
+## G03 · 2026-11-29 · ADR-330
+
+S24 проверяет обработку результата преемника HANDOFF до
+REVIEW_PENDING и чтение назначенным Manager через DOC-091 HTTPS.
+Проверены отзыв Policy, чужие Result ID и Workflow Run, повтор
+проекции и план независимого QA. Открыты запуск QA через штатный
+Backend host, решение Manager, native recovery и остальные ветки S24.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-329
+
+S24 проводит преемника HANDOFF через штатный WorkerReasoning,
+LangGraph и защищённый checkpoint API. В checkpoint остаётся только
+ID результата, второй вход возвращает ту же квитанцию. Исходный токен
+не получает checkpoint преемника. Вызов модели имитируется через
+LLMGatewayPort. Открыты штатный producer и Backend execution host,
+native recovery, Manager/QA, CONSULTATION и DELEGATED_SUBTASK.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-328
+
+Native HANDOFF подтверждает отмену источника и запись результата
+преемника через закрытый DOC-088. При повторе получен прежний ID.
+PostgreSQL содержит один результат и одно событие Outbox. В истории
+Temporal проверена квитанция из двух ID и replay. Остались штатная
+сборка producer и Worker host, native recovery после сбоя Activity,
+приёмка результата Manager/QA, CONSULTATION и DELEGATED_SUBTASK.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-327
+
+S24 подтвердил первый вход преемника HANDOFF через закрытый Worker
+Platform HTTPS на native Temporal. Хеш токена исходной Activity
+получил HTTP 404, преемник остался WAITING_FOR_GATE. Его точная
+попытка получила вход и повторила запрос с новой подписью. Парные
+резервы и адресная остановка источника проверены в том же сценарии.
+Открыты штатный producer, итоговый результат преемника, native
+CONSULTATION и материализация DELEGATED_SUBTASK.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-326
+
+Защищённый Compose-прогон подтвердил передачу HANDOFF на подготовленном
+Plan v2. Подписанный первый вход запускает преемника и резервирует
+бюджет продукта и Run. Native фиксирует остановку точной исходной
+Activity, Outbox завершает её доменной записью CANCELLED.
+Исправлена совместимость patch marker с закреплённым frontend.
+S24 остаётся IN_PROGRESS. Открыты штатная композиция сценария,
+native CONSULTATION и материализация связи DELEGATED_SUBTASK.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-325
+
+В S24 Plan сохраняет новый wake во время Activity преемника и
+после сбоя снова читает назначение для ещё живого исходного Run.
+Подтверждённая остановка имеет приоритет над чтением и оценкой.
+Native frontend принимает новый marker. Его нужно обновить до
+Manager Workflow. Следующий шаг — защищённый сквозной HANDOFF
+с первым входом, бюджетом, адресной доставкой остановки и
+доменным подтверждением.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-324
+
+В S24 истёкший Policy binding незапущенного HANDOFF больше не
+удерживает резерв источника при новой подписанной заявке.
+Старое назначение отклоняется, для новой попытки требуется собственный Gate.
+PostgreSQL проверяет резерв бюджета продукта и Run после передачи
+полномочий, смену Activity attempt и отзыв grant. Следующий шаг —
+повтор HANDOFF после отказа уже запланированной Activity преемника
+и сквозной прогон на защищённом стеке.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-323
+
+В S24 HANDOFF wake может разбудить активный Plan v2 до окончания
+таймера координации. При совместной активации wake имеет приоритет.
+Native принимает новый patch marker вместе с существующей командой
+таймера. Перед развёртыванием Workflow обновляется native frontend.
+Дальше — Policy/lease и бюджет преемника, затем защищённый сквозной
+HANDOFF с подтверждённой отменой источника.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#handoff-во-время-таймера-координации).
+
+## G03 · 2026-11-29 · ADR-322
+
+В S24 после исчерпания первого чтения из-за временной ошибки или
+тайм-аута сохраняется возможность одного чтения по тому же wake и
+источнику. Manager и native frontend используют имеющиеся проверки
+DOC-089 и повторно подтверждают право планирования.
+При обновлении сначала подготовить native frontend и Manager Activity
+workers, распознающие `/2`. Следующий шаг — обработка wake во время
+координационного таймера и проверка срока Policy и lease, затем
+позитивный HANDOFF через защищённый native стек.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-321
+
+Защищённый dispatcher доставляет HANDOFF через существующую подписанную
+аренду Outbox. 0137 привязывает маршрут к namespace и точному назначению.
+Frontend выводит факт остановки из ActivityTaskCanceled. Backend сохраняет
+CANCELLED, событие и аудит после точной проверки. Поздний факт возвращает
+команду из карантина один раз и инвалидирует предыдущую аренду.
+
+При развёртывании порядок migration → listener/native authorizer →
+dispatcher. Позитивная сквозная проверка HANDOFF на защищённом стеке
+ещё нужна. Штатное создание HANDOFF выключено до этой проверки и
+закрытия восстановления wake и бюджета. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-320
+
+Владелец утвердил DOC-068 v1.18 и один узкий EXECUTE для нативного
+HANDOFF. 0136 и подписанный auth-control сверяют Outbox, назначение,
+источник и последнюю выданную Activity. Go frontend использует
+cancel identity, историю и точный Scheduled Event ID. Пустой heartbeat
+отозванного источника имеет отдельную проверку.
+
+Открыты включение защищённого маршрута Outbox, запись
+`worker_run.cancelled` по подтверждённому исходу, восстановление wake,
+общий бюджет и позитивный сквозной native HANDOFF. Публикация выключена.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-319
+
+Продолжение внутри G03 поручено владельцем без отдельных команд на
+каждый этап. Backend разрешает исходную Activity по сохранённому HANDOFF,
+формирует минимальный сигнал точного Plan Workflow Run, а Workflow
+отменяет только активный handle источника и ждёт подтверждение.
+
+Следующий срез по S24 включает допуск защищённой команды Outbox,
+проверку native scheduled event ID и исход остановки. После отзыва
+grant существующая heartbeat-проверка требует живой grant и
+блокирует доставку отмены Worker. Общий dispatcher сохраняет команду в Outbox до подключения адресной
+доставки. На допуск роли запрошено отдельное решение.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-318
+
+Активный Plan Workflow читает точное назначение по сохранённому wake и
+запускает одного преемника через существующую Worker Activity. Temporal
+проверяет подпись и привязку через Backend и 0135. Новый Backend требует
+подтверждение новой SQL-проверки даже на смешанных версиях.
+
+Штатная публикация HANDOFF выключена. Для включения остаются адресная
+отмена источника по уже атомарно сохранённой команде первого входа,
+восстановление после пропущенного lookup, общий бюджет и полный
+native позитивный сценарий. Координационный таймер может задержать
+активное чтение до 30 секунд. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · 2026-11-29 · ADR-317
+
+По согласованию владельца DOC-089 v1.3 и миграция 0134 добавили
+подписанное чтение HANDOFF по точным wake и исходному Run. Несовпавший
+селектор возвращает WAITING. Штатный Workflow сохраняет прежнее
+поведение. Дальше подключение активной обработки и запуска, отзыв
+и подтверждение адресной отмены, восстановление истёкшего допуска.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#точное-чтение-преемника-по-wake).
+
+## G03 · 2026-11-29 · ADR-316
+
+Backend scanner регистрирует точный HANDOFF dispatch в той же Plan
+Operation по явному режиму. Штатные read и wake находят его. Worker
+Host оставляет режим выключенным, пока активный Workflow не умеет
+адресно принять преемника. Далее восстановление срока, live Temporal
+и адресная отмена источника. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#публикация-назначения-преемника-handoff).
+
+## G03 · 2026-11-29 · ADR-315
+
+PostgreSQL и Backend по существующему DOC-088 подтверждают первый вход
+точного преемника HANDOFF. Отложенный триггер требует атомарного факта
+передачи и ожидающей адресной отмены. Сканер назначения ещё закрыт для
+HANDOFF. Дальше публикация и восстановление, сквозной Temporal и
+подтверждение остановки источника. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#защищённый-первый-вход-handoff).
+
+## G03 · 2026-11-29 · ADR-314
+
+После записи HANDOFF существующие SQL-маршруты повторного входа и
+бюджета используют сохранённый факт передачи и полномочия преемника.
+Native первый вход и фоновый сканер закрыты. Перед включением нужны
+точная native выдача первого входа, согласование его финальной проверки
+с пост-стартовыми сроками, восстановление резерва и адресная отмена.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#полномочия-преемника-после-передачи-handoff).
+
+## G03 · 2026-11-29 · ADR-313
+
+Команда первого старта HANDOFF записывает старт, отзыв grants источника,
+переход в CANCEL_REQUESTED, адресный Outbox и аудит в общей транзакции.
+PostgreSQL-сценарий не имитирует доставку Temporal. Для активации нужны
+отдельная пост-стартовая авторизация преемника, доставка отмены по точному
+assignment и восстановление при истечении допуска.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарная-передача-при-первом-старте-handoff).
+
+## G03 · 2026-11-29 · ADR-312
+
+Binder сохраняет точный отдельный допуск Policy для HANDOFF и audit.
+Проверяет назначение и полномочия readiness до и после обращения к Policy.
+Миграция 0131 сохраняет RLS и состав grants. Запуск HANDOFF по обычному
+или native пути закрыт. Дальше атомарный первый старт с отзывом источника,
+восстановление при истечении допуска и публикация точной команды отмены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#допуск-policy-для-точного-резерва-handoff).
+
+## G03 · 2026-11-29 · ADR-311
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+Plan Workflow запускает оценку HANDOFF через существующие Activity
+во время исходной Worker Activity. Digest-only lookup и общий набор
+оценённых входов защищают от повторного платного вызова. Поддержаны
+потеря квитанции и ограниченный повтор preflight. Открыты отдельный
+Policy binding, первый старт, отзыв источника и адресная отмена.
+Новый marker требует обновлённого native валидатора до Python runtime.
+**G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#оценка-handoff-во-время-исходной-activity).
+
+## G03 · 2026-11-29 · ADR-310
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+DOC-089 подписанно выдаёт точный вход оценки HANDOFF в opt-in
+конфигурации и принимает оценку по её свежему digest с отдельной
+Policy. Закрыты legacy-обход и повтор Context прежнего резерва.
+Проверено Backend HTTP → запись → отдельный Gate.
+Открыты автоматический запуск assessment в Temporal во время
+исходной Activity, Policy binding, атомарная передача и адресная
+отмена. NCP-35 ждёт ACL и отдельного native liveness.
+**G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанная-оценка-преемника-по-doc-089).
+
+## G03 · 2026-11-29 · ADR-309
+
+Ветка `feat/g03-worker-execution`, checkout `AI-RES-G02`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+Сканер Backend оценивает точный резерв HANDOFF после актуальной оценки
+Manager по собственному Context. Проверены отдельный READY и lease,
+отказ чужому/заменённому резерву и повторы технической ошибки и истёкшего
+lease. Источник остаётся RUNNING. Runtime вход новой оценки в штатном
+назначенном DOC-089, Policy binding, атомарная передача и native отмена
+остаются открытыми. NCP-35 ждёт отдельного native liveness и ACL.
+G03 **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#отдельный-readiness-gate-преемника-handoff).
+
+## G03 · 2026-11-29 · ADR-308
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+Backend резервирует точного подготовленного преемника HANDOFF в
+той же Task и Plan Operation в явно включённой конфигурации. Сверены
+самостоятельные Context, grant и budget, утверждённые критерии, связь
+источника с назначенным Workflow Run. Сохраняются источник и его grant.
+Следующий срез покрывает отдельный Gate и Policy binding, supersession,
+атомарный первый старт и отмену исходной Activity после commit.
+По NCP-35 остаются ACL и согласование отдельного native liveness.
+G03 остаётся **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#резервирование-преемника-handoff).
+
+## G03 · 2026-11-29 · ADR-307
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+Manager Runtime передаёт проверенное распоряжение HANDOFF через
+существующий подписанный Activity. Положительное мнение разрешается
+только доверенным маршрутом, выключено по умолчанию. PostgreSQL
+подтвердил отказ при недоступном преемнике с сохранением Run и grant.
+Temporal dev-server подтвердил replay и историю без содержимого.
+Следующий срез реализует защищённое назначение преемника в той же
+Task и Operation, собственный Gate и атомарный первый старт.
+G03 остаётся **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#формирование-распоряжения-handoff-в-manager-runtime).
+
+## G03 · 2026-11-29 · ADR-306 и native liveness
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff.
+DOC-090 v1.2, Backend и клиент подписывают и проверяют
+`CANCEL_ON_SUCCESSOR_START` для одобренного HANDOFF. Исходник
+RUNNING и действующий grant сохранены при недоступном преемнике.
+Положительный путь требует отдельного согласованного Gate,
+назначения в той же Operation и атомарной передачи с адресной отменой.
+
+Для NCP-35 действующий `boundRunStatusOnly` намеренно исключает
+PendingActivities. Запрошено решение владельца об отдельном native
+действии, которое возвращает единственный признак текущей попытки.
+Права действующего observer и Worker остаются прежними. Группа
+**IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#подписанное-распоряжение-handoff).
+
+## G03 · 2026-11-29 · ADR-304/305
+
+Checkout `AI-RES-G02`, `feat/g03-worker-execution`, базовый
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff.
+В S24 Manager Runtime формирует подписанный выбор проекции
+по DOC-091 v1.4. Владелец утвердил узкий EXECUTE, закреплённый
+DOC-068 v1.17 и Alembic 0130. DOC-088 v0.2 содержит подписанное
+чтение. Сконфигурированный HTTP listener проверен с PostgreSQL,
+тестовыми Policy, моделью и liveness. Дедлайн и grant повторно
+сверяются перед выдачей. Маршрут по умолчанию выключен.
+
+**G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.** Для активации Worker
+нужны рабочий ACL adapter и подтверждение живой попытки в native Temporal,
+включая закрытие или timeout до появления новой квитанции. После этого
+нужен сквозной native приёмочный тест и подключение результата к
+правильной исходной обработке Worker. Положительный HANDOFF (NCP-34),
+модельный допуск и общая приёмка остаются открытыми.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#выбор-manager-и-выдача-консультации).
+
+## G03 · 2026-11-29 · ADR-303 · подписанный выбор проекции
+
+Владелец утвердил сохранение выбора NCP-35 в существующем подписанном
+решении Manager. В рабочем diff `AI-RES-G02`, `feat/g03-worker-execution`
+на HEAD `9664737`, DOC-091 v1.3 и Backend связывают выбор и digest
+с точным CONSULTATION, неизменяемым Result и Gate. DOC-091 v1.2
+сохранён. Миграций и новых прав записи нет. Следующий срез NCP-35 —
+формирование выбора в Manager Runtime и защищённая выдача по DOC-088
+только живой исходной Activity после проверки точного события принятия и
+актуального ACL. G03 остаётся **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+[Проверки и границы](increments/S24_manager_worker_coordination_REPORT.md#подписанный-выбор-проекции-консультации).
+
+## G03 · 2026-11-29 · ADR-301/302
+
+Checkout `AI-RES-G02`, ветка `feat/g03-worker-execution`, базовый HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c`, рабочий diff сохранён.
+В S24 подтверждено штатное принятие CONSULTATION до Outbox. Событие несёт
+идентификаторы и статус. В S25 проверено восстановление после потери ответа
+Manager и позднего завершения Operation, повторы модели отсутствуют.
+Изменения используют прежние схемы и миграции. Выполнены изолированные
+PostgreSQL и Temporal dev server тесты с replay и независимое review дельт.
+Основной checkout `AI-RES` и его изменения G02 сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#принятие-результата-консультации-и-outbox) ·
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#восстановление-review-при-отложенном-завершении-operation).
+
+**G03 IN_PROGRESS.** Следующий срез NCP-35 требует точного сохраняемого
+допуска Manager к выбранной версии проекции и подписанного чтения
+DOC-088 для живого исходного Worker. На этом checkpoint требовалось
+согласовать формат выбора. Решение владельца и реализация приведены в ADR-303. Положительный HANDOFF по NCP-34, точный
+модельный допуск и общая приёмка S22–S25 остаются открытыми.
+
+## G03 · ADR-298 · назначенный coordination Run
+
+Рабочий checkout `AI-RES-G02`, `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` плюс рабочий diff.
+Для заранее подготовленного одобренного кандидата Backend связывает заявку,
+решение Manager, новый purpose-bound Gate, отдельный Allow Policy,
+назначение дочерней Plan v2, подписанный READ_INPUT и бюджет модели.
+PostgreSQL подтверждает назначенный старт CONSULTATION и отказы.
+Прямой сценарий DELEGATED_SUBTASK использует подготовленную связь Task.
+Владелец утвердил бизнес-семантику NCP-34 для положительного HANDOFF.
+Для NCP-34 выбран технический подход с явным решением Manager, отзывом
+полномочий при старте преемника и адресной отменой исходной Activity.
+Открыты версионирование контрактов, реализация и приёмка.
+Владелец утвердил состав результата CONSULTATION и подписанное чтение
+живой исходной попыткой по NCP-35. Открыты версия DOC-088, реализация
+и security acceptance. Общая приёмка требует
+проверить сквозную доставку результата и предусмотренный модельный допуск.
+Цели локального `pre-pr` выполнены на одном срезе в двух запусках.
+Backend дал 4 378 passed, остальные цели после восстановления Caddy
+завершились с exit 0, включая 148 live runtime и 19 no-paid PoC.
+Linux CI итогового SHA остаётся частью приёмки.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#назначенный-запуск-в-дочерней-plan-v2).
+
+## G03 · ADR-297 · проверка первого старта
+
+Текущая ветка `feat/g03-worker-execution`, HEAD
+`96647370e090bf4ffba5319b6c84a844e8b90e9c` с рабочим diff. Перед
+первым стартом S24 проверяется и удерживается текущая authority источника.
+Обычный native-путь исключает Run с сохранённой Manager reservation.
+Следующий срез S24 — положительное native назначение и READ_INPUT,
+привязанные к точному coordination purpose, обязательному Gate и Policy.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#полномочия-при-первом-старте).
+
+## G03 · ADR-296 · допуск производного WorkerRun
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737` и локальный diff.
+Настроенный Backend подбирает уже подготовленного кандидата из сохранённого
+решения Manager и exact Gate/grant/budget, отдельно вызывает Policy и пишет
+binding. Проверена гонка отзыва полномочия и Backend revalidation Gate.
+Открыты штатная подготовка кандидата, native dispatch и защищённый READ_INPUT
+для coordination purpose, живой маршрут и общая приёмка. **G03 IN_PROGRESS.**
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#допуск-подготовленного-производного-workerrun).
+
+## G03 · ADR-295 · решение Manager по координации
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737` и локальный diff.
+Настроенная Activity рассматривает `PENDING` через DOC-090 и заданный Gateway.
+Тесты используют синтетическую модель, PostgreSQL подтверждает запись
+подписанных REJECT и APPROVE. История Temporal содержит только ссылки и статус.
+Открыты штатное подключение модельного маршрута, завершение положительного
+сценария от отдельного гранта и Gate до результата производного Run,
+и общая приёмка G03. **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#решение-manager-по-заявке-координации).
+
+## G03 · ADR-294 · доставка и чтение статуса координации
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737` и локальный diff.
+S24 включает tenant-scoped scanner, подтверждение доставки и точный
+Temporal signal. Manager может прочитать статус во время Worker Activity
+и после её завершения. Дубликаты подавляются, временная недоступность
+перепроверяется в пределах текущего бюджета. **G03 IN_PROGRESS.**
+Открыты содержательное рассмотрение `PENDING`, штатный допуск профиля и
+бюджета, интеграционная приёмка native server и общие gates.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#доставка-уведомления-и-чтение-статуса-координации).
+
+## G03 · ADR-293 · назначенная семантическая оценка Readiness
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737` и локальный diff.
+Task с доступным NCP-32A входом может быть оценена настроенным Manager Runtime.
+Workflow передаёт ссылки и digest, Activity повторно сверяет вход, LangGraph
+выдаёт typed opinion через Gateway, Backend принимает решение по DOC-089.
+Профиль, классификация, egress и бюджет должны поступить от доверенной композиции.
+Открыты доставка и обработка coordination, приёмка полного native/runtime пути,
+восстановление после длительной недоступности без wake и групповые gates.
+**G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.**
+[ADR-293 и проверки](increments/S22_readiness_gate_REPORT.md#назначенная-оценка-readiness-в-manager-runtime).
+
+## G03 · ADR-292 · Завершение после REWORK
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, базовый HEAD `9664737` и локальный diff.
+В S25 принятая итоговая попытка завершает Task и Plan Operation после сверки
+всей цепочки REWORK, исходных независимых QA FAIL и итогового QA PASS.
+Точные повторы исторических команд проверяют причинность и действующую Policy.
+При потере ответа Activity Temporal возвращает уже записанное терминальное состояние
+той же Operation после read-only перепроверки.
+
+**G03 IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.** Открыты штатные Manager
+Activities для readiness/coordination, решение о purpose-bound профиле и бюджете,
+и общий набор приёмки. Случай, когда платный PRIMARY review записан, но фоновый
+consumer ещё не завершил Operation к перепроверке, остаётся открытым.
+[Отчёт ADR-292](increments/S25_independent_qa_rework_REPORT.md#завершение-task-и-plan-после-rework).
+
+## G03 · ADR-291 · независимая фаза readiness для QA
+
+`feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737`.
+Настроенный backend выдаёт отдельный NCP-32A вход после сохранения результата
+текущей попытки автора. QA producer требует свежую оценку и использует свой
+Gate. Точная квитанция PRIMARY доступна в фазе QA. **G03 IN_PROGRESS**.
+Открыты штатные Manager Activities, допуск профиля/egress/бюджета, завершение
+производных Task/Operation и общая приёмка.
+[Отчёт](increments/S25_independent_qa_rework_REPORT.md#назначенный-readiness-вход-независимого-qa).
+
+## G03 · ADR-289/290 · 2026-11-28
+
+Ветка `feat/g03-worker-execution`, worktree `AI-RES-G02`, HEAD `9664737`.
+G03 (S22–S25) остаётся **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED**.
+Вариант A NCP-32 выбран по делегированию владельца. Добавлены два
+конфигурируемых назначенных чтения для закрытого Platform API и решение,
+связанное с хэшем входа, с миграцией 0127. Backend восстанавливает незапущенный
+PRIMARY/REWORK после истечения lease собственным новым Gate; Temporal может
+принять новое назначение после ошибки прежней Activity.
+Далее идут штатные Manager Activities, governed model authority, completion
+производных попыток и общая приёмка G03.
+[Текущий checkpoint](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
+## G03 · ADR-288 · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+Configured Worker Execution Host готовит REWORK точного PlanItem, выполняет
+отдельный Gate и публикует dispatch при READY. Подписанный первый вход
+транзакционно перепроверяет полномочия. Технический повтор сохраняет
+grant и бюджет этого Run. Открыты штатная переоценка Manager, восстановление
+после потери актуальности ранее успешного Gate, derived completion,
+NCP-32A, допущенный provider и общая приёмка.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-gate-и-dispatch-повторной-попытки)
+
+## G03 · ADR-287 · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+Штатный Backend scanner с configured PRIMARY поддерживает подготовку
+точного Plan v2 REWORK. Ему нужна новая подписанная assessment от того же
+назначенного Manager. Grant и бюджет привязаны к дочернему Run. Открыты
+получение assessment через штатный Manager workflow, configured первый
+Gate и dispatch REWORK, completion производных ветвей, NCP-32A и общие gates.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#подготовка-повторной-попытки-primary)
+
+## G03 · ADR-286 · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+Backend завершает opt-in Plan v2 по полному набору принятых Task и DAG
+в транзакции последней приёмки. Temporal ограниченно перепроверяет
+позднее завершение. Открыты completion производных ветвей, долгий
+terminal reconciliation, отклонённые QA, допущенный model builder,
+NCP-32A и общие gates. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#завершение-operation-по-принятым-задачам).
+
+## G03 · ADR-285 · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+NCP-33A явно утверждён. Реализованы подписанный QA Result → Review pending,
+отдельная атомарная приёмка отчёта в DOC-091 v1.2 и refs-only неплатное
+восстановление её квитанции. Новое действие доступно для opt-in Plan v2.
+Открыты отдельный допущенный model builder, recovery после отклонённого QA,
+производные ветви и Operation outcome, NCP-32A, pre-pr и Linux CI.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#принятие-результата-qa-run-по-ncp-33a).
+
+## G03 · ADR-284 · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+Группа IN_PROGRESS / IMPLEMENTATION NOT VERIFIED. Подтверждённый PRIMARY
+для текущего Task Plan v2 может провести Task через утверждённый lifecycle.
+Миграция 0125 расширяет CHECK для двух существующих событий DOC-008.
+Точный повтор после завершения QA подключён к обоим bounded сканерам.
+Открытый HIGH из независимого review: штатный QA consumer сохраняет
+finding без завершения QA Run. Следующий срез — штатная финализация QA,
+completion производных ветвей и DAG/Operation outcome. NCP-32A ожидает
+решения для штатных входов S22/S24. Общий pre-pr, CI и merge впереди.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доменное-завершение-task-plan-v2).
+
+## G03 · возобновление · 2026-11-27
+
+Ветка `feat/g03-worker-execution`, HEAD `9664737`, worktree `AI-RES-G02`.
+Исправлен интеграционный тест lifespan Worker listener. QA dispatch теперь
+поступает из фонового сканера, что устраняет гонку с искусственным вторым
+вызовом из теста. Группа IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.
+Решение по NCP-32A запрошено для assigned readiness input и разрешения
+coordination event. Открыты model-call bridge, Task/DAG/Operation completion,
+общее review, pre-pr и Linux CI. [Проверки и границы evidence](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#возобновление-и-проверка-qa-listener).
+
 ## G03 · остановка по просьбе владельца · 2026-11-27 · ADR-277–283
 
 **IN_PROGRESS / IMPLEMENTATION NOT VERIFIED.** Ветка `feat/g03-worker-execution`.

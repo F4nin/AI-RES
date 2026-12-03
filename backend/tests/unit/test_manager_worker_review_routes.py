@@ -20,16 +20,16 @@ from ai_res.modules.iam.platform_credentials import (
 from ai_res.orchestration.contracts import workflow_id_for
 
 
-@pytest.mark.parametrize("record", [False, True])
-async def test_manager_review_route_validates_signed_body_and_preserves_receipt(record):
+@pytest.mark.parametrize("action", [PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW,
+                                    PlatformAction.RECORD_QA_RESULT_REVIEW])
+async def test_manager_review_route_validates_signed_body_and_preserves_receipt(action):
     operation, run, result, assignment = uuid4(), uuid4(), uuid4(), uuid4()
     key = Ed25519PrivateKey.generate()
     limits = PlatformCredentialLimits(timedelta(seconds=30), timedelta(0), 8192, 8192)
     issuer = PlatformCredentialIssuer(key, limits)
     verifier = PlatformCredentialVerifier([key.public_key()], limits)
-    action = PlatformAction.RECORD_WORKER_RESULT_REVIEW if record else PlatformAction.READ_WORKER_RESULT_REVIEW
     body = {"workflowId": workflow_id_for(operation), "workflowRunId": str(uuid4())}
-    if record:
+    if action is not PlatformAction.READ_WORKER_RESULT_REVIEW:
         body["decision"] = {
             "decisionId": str(uuid4()), "workerRunId": str(run), "workerResultId": str(result),
             "contextPackageVersionId": str(uuid4()), "qaReviewId": None,
@@ -60,3 +60,11 @@ async def test_manager_review_route_validates_signed_body_and_preserves_receipt(
     assert (await send(body | {"userId": str(uuid4())})).status_code == 422
     assert (await send(body, signed=b"{}")).status_code == 401
     control.execute.assert_not_awaited()
+    if action is PlatformAction.READ_WORKER_RESULT_REVIEW:
+        receipt = body | {"receiptDecisionId": str(uuid4())}
+        assert (await send(receipt | {"includeConsultation": True})).status_code == 422
+        assert (await send(receipt | {"receiptDecisionId": None})).status_code == 422
+        assert (await send(receipt, signed=json.dumps(body).encode())).status_code == 401
+        control.execute.assert_not_awaited()
+        assert (await send(receipt)).status_code == 200
+        assert str(control.execute.await_args.args[1].worker_review.receipt_decision_id) == receipt["receiptDecisionId"]

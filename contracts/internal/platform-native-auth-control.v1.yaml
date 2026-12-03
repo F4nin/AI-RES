@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: AI RES private native authorization metadata
-  version: 1.7.0
+  version: 1.9.0
   description: Metadata-only authorization and durable issuance receipts for the native frontend.
 x-status: WORKING
-x-source: ADR-129 sections 2 and 3.2, ADR-160, NCP-22, NCP-26 and NCP-29
+x-source: ADR-129 sections 2 and 3.2, ADR-160, NCP-22, NCP-26, NCP-29, NCP-34 and ADR-333
 security:
   - authControlAr2: []
 paths:
@@ -70,6 +70,30 @@ paths:
               schema: {const: no-store}
         default:
           $ref: '#/components/responses/Problem'
+  /internal/auth-control/v1/authorize-handoff-source-stop:
+    post:
+      operationId: authorizeNativeHandoffSourceStop
+      description: >-
+        Checks the committed HANDOFF cancellation against its exact Plan Workflow Run, source dispatch and latest issued attempt.
+        The frontend requests a scheduled event check when authorizing a cancellation command. A separate token-only request
+        is used for an empty heartbeat after grant revocation. This operation returns authority for stop control only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/HandoffSourceStop'
+                - $ref: '#/components/schemas/HandoffStopHeartbeat'
+      responses:
+        '204':
+          description: The exact stop control is authorized.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+        default:
+          $ref: '#/components/responses/Problem'
   /internal/auth-control/v1/authorize-worker-schedule:
     post:
       operationId: authorizeNativeWorkerSchedule
@@ -94,7 +118,10 @@ paths:
   /internal/auth-control/v1/register-worker-activity:
     post:
       operationId: registerNativeWorkerActivity
-      description: Records the token digest and exact scheduled event and attempt before the token is delivered to Worker Runtime.
+      description: >
+        Records the token digest, scheduled event and attempt before the token is delivered to Worker Runtime.
+        A patched native frontend also supplies the accepted History start. An exact replay preserves its
+        recorded identity. Legacy registrations may omit nativeStart.
       requestBody:
         required: true
         content:
@@ -301,6 +328,14 @@ components:
       allOf:
         - $ref: '#/components/schemas/WorkerScheduleBinding'
         - $ref: '#/components/schemas/WorkerTaskTokenBinding'
+      properties:
+        nativeStart:
+          type: object
+          additionalProperties: false
+          required: [requestId, stamp]
+          properties:
+            requestId: {type: string, format: uuid}
+            stamp: {type: integer, minimum: 0, maximum: 2147483647}
     WorkerReply:
       type: object
       unevaluatedProperties: false
@@ -322,6 +357,23 @@ components:
       else:
         properties:
           workerResultId: {type: 'null'}
+    HandoffSourceStop:
+      type: object
+      additionalProperties: false
+      required: [eventId, operationId, workflowRunId, namespace, sourceWorkerRunId, sourceDispatchId]
+      properties:
+        eventId: {type: string, format: uuid}
+        operationId: {type: string, format: uuid}
+        workflowRunId: {type: string, format: uuid}
+        namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
+        sourceWorkerRunId: {type: string, format: uuid}
+        sourceDispatchId: {type: string, format: uuid}
+        scheduledEventId: {type: integer, minimum: 1, maximum: 9223372036854775807}
+    HandoffStopHeartbeat:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/WorkerTaskTokenBinding'
     BoundCancellation:
       type: object
       additionalProperties: false
@@ -365,7 +417,7 @@ components:
         action:
           enum: [authorize-start, authorize-reconciliation-describe, authorize-bound-status, authorize-bound-cancel,
                  register-task, check-task, workflow-task-context, authorize-worker-schedule, register-worker-activity, authorize-plan-dispatch-wake,
-                 authorize-plan-coordination-notice, check-worker-activity-reply]
+                 authorize-plan-coordination-notice, authorize-handoff-source-stop, check-worker-activity-reply]
         method: {const: POST}
         path: {type: string}
         bodySha256: {type: string, pattern: '^[0-9a-f]{64}$'}

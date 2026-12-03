@@ -25,15 +25,28 @@ from ai_res.orchestration.contracts import (
     OPERATION_WORKFLOW_TYPE,
     PLAN_COORDINATION_NOTICE_SIGNAL,
     PLAN_DISPATCH_WAKE_SIGNAL,
+    PLAN_HANDOFF_CANCEL_SIGNAL,
     AssignedWorkflowInput,
     OperationWorkflowInput,
     PlanDispatchWake,
+    PlanHandoffCancellation,
     assert_compact,
     supports_assigned_workflow_major,
     workflow_id_for,
 )
 from ai_res.platform.config import ConfigError, Settings
 from ai_res.platform.export import process_tracer
+
+
+def require_direct_temporal_mtls(client: Client) -> TLSConfig:
+    config = client.service_client.config
+    tls = config.tls
+    if (not isinstance(tls, TLSConfig) or not tls.server_root_ca_cert or not tls.domain
+            or not tls.client_cert or not tls.client_private_key or config.http_connect_proxy_config is not None):
+        raise ConfigError("assigned delivery requires direct Temporal mTLS with an explicit CA and server name")
+    if config.api_key is not None or any(name.lower() == "authorization" for name in config.rpc_metadata):
+        raise ConfigError("assigned Temporal clients accept only mTLS authentication")
+    return tls
 
 
 class StartOutcome(StrEnum):
@@ -197,5 +210,28 @@ class AssignedPlanCoordinationNotifier:
             workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
             signal_name=PLAN_COORDINATION_NOTICE_SIGNAL,
             request_id=str(event_id),
+            input=Payloads(payloads=payloads),
+        ), timeout=self._deadline)
+
+class AssignedPlanHandoffCanceller:
+    """Send the committed command to one specific Plan Workflow Run."""
+
+    def __init__(self, client: Client, *, deadline: timedelta) -> None:
+        if deadline <= timedelta(0):
+            raise ValueError("HANDOFF cancellation deadline must be positive")
+        self._client, self._deadline = client, deadline
+
+    @property
+    def namespace(self) -> str:
+        return self._client.namespace
+
+    async def signal(self, operation_id: UUID, run_id: UUID, cancellation: PlanHandoffCancellation) -> None:
+        assert_compact(cancellation)
+        payloads = await self._client.data_converter.encode([cancellation])
+        await self._client.workflow_service.signal_workflow_execution(SignalWorkflowExecutionRequest(
+            namespace=self.namespace,
+            workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
+            signal_name=PLAN_HANDOFF_CANCEL_SIGNAL,
+            request_id=cancellation.event_id,
             input=Payloads(payloads=payloads),
         ), timeout=self._deadline)

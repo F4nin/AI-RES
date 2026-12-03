@@ -23,19 +23,23 @@ from ai_res.db.cas import canonical_json
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter
 from ai_res.modules.context.repository import ContextRepository
+from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION
 from ai_res.modules.iam.platform_credentials import PlatformAction, VerifiedPlatformCredential
 from ai_res.modules.tasks.plan_versions import PlanSnapshot
-from ai_res.modules.worker_runs.repository import TERMINAL
+from ai_res.modules.worker_runs.repository import TERMINAL, WorkerRunRepository
 from ai_res.modules.worker_verification.decision import ManagerVerification, RiskTier, VerificationMode, VerificationTarget
 from ai_res.orchestration.contracts import OperationRef
 from ai_res.platform.clock import utc_now
 from ai_res.platform.manager_worker_review_contract import ManagerWorkerReviewDecision as ManagerWorkerReviewDecision
+from ai_res.platform.manager_worker_review_contract import consultation_projection_sha256
 from ai_res.platform.ports import AuditOutcome, AuditRecord, ServiceName
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.platform.redaction import scan_secrets
 
 _READ = "manager.read_worker_result_review"
 _RECORD = "manager.record_worker_result_review"
+_RECORD_QA = "manager.record_qa_result_review"
 _METHODS = frozenset({"MANAGER_REVIEW", "INDEPENDENT_QA", "SCHEMA_VALIDATION", "TEST_EXECUTION", "HUMAN_REVIEW", "OTHER"})
 
 
@@ -46,6 +50,10 @@ def _hidden() -> ProblemError:
 def _decision_body(decision: ManagerWorkerReviewDecision) -> dict[str, Any]:
     body = decision.model_dump(by_alias=True, mode="json")
     body["evidenceRefs"], body["reasonCodes"] = sorted(body["evidenceRefs"]), sorted(body["reasonCodes"])
+    disclosure = body.get("consultationDisclosure")
+    if disclosure is not None:
+        disclosure["findingIds"] = sorted(disclosure["findingIds"])
+        disclosure["limitationIndexes"] = sorted(disclosure["limitationIndexes"])
     return body
 
 
@@ -62,6 +70,8 @@ class AssignedWorkerReviewCommand:
     worker_run_id: UUID
     worker_result_id: UUID
     decision: ManagerWorkerReviewDecision | None = None
+    include_consultation: bool = False
+    receipt_decision_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -77,6 +87,9 @@ class WorkerReviewPolicyInput:
     qa_classification: str | None
     evidence_version_ids: frozenset[UUID]
     proposal_targets: frozenset[tuple[str, str, str | None]]
+    qa_gate_id: UUID | None = None
+    requires_qa_completion: bool = False
+    alternate_input_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -112,8 +125,10 @@ class ManagerWorkerReviewControl:
         self, credential: VerifiedPlatformCredential, command: AssignedWorkerReviewCommand, tenant: OperationRef,
     ) -> dict[str, Any]:
         if (credential.issuer is not ServiceName.MANAGER_RUNTIME or credential.expires_at <= utc_now()
-                or command.action.value not in {_READ, _RECORD}
-                or (command.action.value == _RECORD) != (command.decision is not None)):
+                or command.action.value not in {_READ, _RECORD, _RECORD_QA}
+                or (command.action.value != _READ) != (command.decision is not None)
+                or (command.include_consultation and command.action.value != _READ)
+                or (command.receipt_decision_id is not None and (command.action.value != _READ or command.include_consultation))):
             raise _hidden()
         if command.decision is not None:
             # Frozen model_copy is not a validation boundary.
@@ -122,6 +137,8 @@ class ManagerWorkerReviewControl:
                 command.worker_run_id, command.worker_result_id,
                 ManagerWorkerReviewDecision.model_validate(command.decision.model_dump(by_alias=True, mode="json")),
             )
+            if command.decision is not None and command.decision.consultation_disclosure is not None and command.action.value != _RECORD:
+                raise _hidden()
         async with UnitOfWork(self._factory) as uow:
             binding = await self._resolve(uow, credential, command, tenant)
         try:
@@ -146,9 +163,15 @@ class ManagerWorkerReviewControl:
                 raise ProblemError(ErrorCode.POLICY_ENGINE_UNAVAILABLE, "Worker review Policy unavailable.") from None
             if allowed is not True or min(grant.expires_at, credential.expires_at) <= utc_now():
                 raise _hidden()
+            if command.receipt_decision_id is not None:
+                return {"operationId": str(command.operation_id), "workerRunId": str(command.worker_run_id),
+                        "workerResultId": str(command.worker_result_id), "decisionId": str(command.receipt_decision_id)}
             result: dict[str, Any] = json.loads(current.projection_json) | {"inputHash": current.input_hash}
             if command.decision is not None:
-                result = await self._record(uow.session, current, grant)
+                result = await (
+                    self._record_qa(uow.session, current, grant) if command.action.value == _RECORD_QA
+                    else self._record(uow.session, current, grant)
+                )
             if min(grant.expires_at, credential.expires_at) <= utc_now():
                 raise _hidden()
         return result
@@ -167,7 +190,8 @@ class ManagerWorkerReviewControl:
             "org": org, "project": project, "operation": command.operation_id, "assignment": credential.assignment_id,
             "workflow": command.workflow_id, "workflow_run": command.workflow_run_id, "action": command.action.value,
             "expires": credential.expires_at, "run": command.worker_run_id, "result": command.worker_result_id,
-            "replay": False, "terminal": sorted(TERMINAL), "read_action": _READ,
+            "replay": False, "terminal": sorted(TERMINAL), "read_action": _READ, "qa_action": _RECORD_QA,
+            "receipt": command.receipt_decision_id is not None, "record_action": _RECORD,
         }
         if command.decision is not None:
             # The immutable key spans Operations and Runs within this tenant.
@@ -182,6 +206,7 @@ class ManagerWorkerReviewControl:
                 (:org,:project,:operation,:assignment,:workflow,:workflow_run)
               AND workflow_type='PlanExecutionWorkflow' AND workflow_contract_version=2 AND task_queue='ai-res-manager'
               AND start_admitted AND revoked_at IS NULL AND :action=ANY(allowed_actions) AND :expires>clock_timestamp()
+              AND (NOT :receipt OR :record_action=ANY(allowed_actions))
             FOR SHARE
         """), params)
         if parent is None or await session.scalar(text("""
@@ -190,16 +215,26 @@ class ManagerWorkerReviewControl:
         """), params) is None:
             raise _hidden()
         if command.decision is not None:
-            params["replay"] = await session.scalar(text("""
-                SELECT EXISTS(SELECT 1 FROM governance.manager_worker_result_decisions
+            decisions = "manager_qa_result_decisions" if command.action.value == _RECORD_QA else "manager_worker_result_decisions"
+            params["replay"] = await session.scalar(text(f"""
+                SELECT EXISTS(SELECT 1 FROM governance.{decisions}
                     WHERE (organization_id,project_id,id,operation_id,assignment_id,workflow_run_id,worker_run_id,worker_result_id,command_hash)=
                         (:org,:project,:id,:operation,:assignment,:workflow_run,:run,:result,:fingerprint))
-            """), params | {"id": command.decision.decision_id, "fingerprint": _decision_fingerprint(command.decision)}) is True
+            """), params | {"id": command.decision.decision_id, "fingerprint": _decision_fingerprint(command.decision)}) is True  # noqa: S608
+        if command.receipt_decision_id is not None:
+            committed = await session.scalar(text("""
+                SELECT id FROM governance.manager_worker_result_decisions
+                WHERE (organization_id,project_id,id,operation_id,assignment_id,workflow_run_id,worker_run_id,worker_result_id)=
+                    (:org,:project,:id,:operation,:assignment,:workflow_run,:run,:result)
+            """), params | {"id": command.receipt_decision_id})
+            if committed is None:
+                raise _hidden()
+            params["replay"] = True
         source = (await session.execute(text("""
             SELECT w.task_id,w.context_package_version_id,w.row_version,w.started_with_readiness_evaluation_id,
                    r.payload,r.payload_hash,g.scope_snapshot->>'classification' AS classification,
                    t.title,t.description,t.task_type,t.acceptance_criteria,pi.item_id,pe.plan_version_id,pv.snapshot,pv.content_hash AS plan_hash,
-                   p.correlation_id
+                   p.correlation_id,p.allowed_actions,w.derivation_reason
             FROM agents.worker_runs w
             JOIN agents.worker_results r ON (r.organization_id,r.project_id,r.worker_run_id,r.id)=(w.organization_id,w.project_id,w.id,:result)
             JOIN work.tasks t ON (t.organization_id,t.project_id,t.operation_id,t.id)=(w.organization_id,w.project_id,w.operation_id,w.task_id)
@@ -213,8 +248,22 @@ class ManagerWorkerReviewControl:
             JOIN platform.operation_execution_assignments p ON (p.organization_id,p.project_id,p.operation_id,p.id)=
                 (w.organization_id,w.project_id,w.operation_id,:assignment)
             WHERE (w.organization_id,w.project_id,w.operation_id,w.id)=(:org,:project,:operation,:run)
-              AND (w.status IN ('REVIEW_PENDING','QA_PENDING') OR (:replay AND w.status=ANY(CAST(:terminal AS text[]))))
-              AND (w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW' OR (:action=:read_action AND EXISTS (
+              AND (w.status IN ('REVIEW_PENDING','QA_PENDING') OR (w.status=ANY(CAST(:terminal AS text[])) AND (
+                  :replay OR (:action=:read_action AND :qa_action=ANY(p.allowed_actions) AND EXISTS (
+                      SELECT 1 FROM governance.manager_qa_result_decisions decided
+                      WHERE (decided.organization_id,decided.project_id,decided.operation_id,decided.assignment_id,
+                             decided.workflow_run_id,decided.worker_run_id,decided.worker_result_id)=
+                            (w.organization_id,w.project_id,w.operation_id,p.id,p.workflow_run_id,w.id,r.id)
+                  ))
+              )))
+              AND (:action<>:qa_action OR w.derivation_reason='INDEPENDENT_REVIEW')
+              AND (NOT :receipt OR (w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW' AND w.result_ref->>'id'=r.id::text))
+              AND (w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW' OR :qa_action=ANY(p.allowed_actions) OR NOT EXISTS (
+                  SELECT 1 FROM platform.worker_dispatch_assignments dispatched
+                  WHERE (dispatched.operation_assignment_id,dispatched.worker_run_id,dispatched.evaluation_id)=
+                        (p.id,w.id,w.started_with_readiness_evaluation_id)
+              ))
+              AND (w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW' OR (:action IN (:read_action,:qa_action) AND EXISTS (
                   SELECT 1 FROM governance.worker_result_reviews own_review
                   JOIN governance.worker_review_findings finding ON
                       (finding.organization_id,finding.project_id,finding.review_id,finding.reviewer_worker_run_id,finding.reviewer_result_id)=
@@ -255,7 +304,9 @@ class ManagerWorkerReviewControl:
         if (not keys or not isinstance(methods, dict) or methods.keys() != set(keys)
                 or not all(value in _METHODS for value in methods.values())):
             raise _hidden()
-        qa_id, qa, qa_refs, qa_classification = await _read_qa(session, params, source.context_package_version_id)
+        qa_id, qa, qa_refs, qa_classification, requires_qa_completion = await _read_qa(
+            session, params, source.context_package_version_id, require_completion=_RECORD_QA in source.allowed_actions,
+        )
         refs = sorted({canonical_json(ref): ref for ref in [*refs, *qa_refs]}.values(), key=canonical_json)
         result_projection = _result_projection(source.payload)
         risk = (await session.execute(text("""
@@ -290,8 +341,62 @@ class ManagerWorkerReviewControl:
                 ], "evidenceRefs": refs, "verificationPlan": verification_plan, "qa": qa,
             },
         }
+        qa_gate_id = None
+        if source.derivation_reason == "INDEPENDENT_REVIEW" and _RECORD_QA in source.allowed_actions:
+            own = (await session.execute(text("""
+                SELECT review.id,review.source_worker_run_id,review.source_result_id,author.context_package_version_id
+                FROM governance.worker_result_reviews review
+                JOIN agents.worker_runs author ON author.id=review.source_worker_run_id
+                JOIN agents.worker_runs reviewer ON reviewer.id=review.reviewer_worker_run_id
+                JOIN platform.worker_dispatch_assignments dispatch ON (dispatch.worker_run_id,dispatch.evaluation_id)=
+                    (reviewer.id,reviewer.started_with_readiness_evaluation_id)
+                JOIN agents.worker_run_events requested ON requested.worker_run_id=reviewer.id
+                JOIN agents.worker_run_events submitted ON submitted.event_id=requested.causation_id
+                JOIN governance.worker_review_findings finding ON (finding.review_id,finding.reviewer_worker_run_id,finding.reviewer_result_id)=
+                    (review.id,review.reviewer_worker_run_id,:result)
+                WHERE (review.organization_id,review.project_id,review.reviewer_worker_run_id)=(:org,:project,:run)
+                  AND finding.readiness_evaluation_id=:gate
+                  AND dispatch.operation_assignment_id=:assignment AND reviewer.result_ref->>'id'=CAST(:result AS text)
+                  AND requested.event_type='worker_run.review_requested' AND requested.actor_type='SYSTEM'
+                  AND requested.to_status='REVIEW_PENDING'
+                  AND submitted.worker_run_id=reviewer.id AND submitted.event_type='worker_run.result_submitted'
+                  AND submitted.actor_type='WORKER' AND submitted.actor_id=reviewer.id
+                  AND submitted.data->>'resultRef'=CAST(:result AS text)
+            """), params | {"gate": source.started_with_readiness_evaluation_id})).one_or_none()
+            if own is None:
+                raise _hidden()
+            independent = await _independent_evidence(
+                session, VerificationTarget(own.source_worker_run_id, own.source_result_id, own.context_package_version_id), own.id,
+            )
+            if independent is None or independent.qa_result_id != command.worker_result_id:
+                raise _hidden()
+            projection["qaRunReviewId"] = str(own.id)
+            qa_gate_id = independent.assignment.readiness_evaluation_id
+            committed = await session.scalar(text("""
+                SELECT id FROM governance.manager_qa_result_decisions
+                WHERE (organization_id,project_id,operation_id,assignment_id,workflow_run_id,worker_run_id,worker_result_id)=
+                      (:org,:project,:operation,:assignment,:workflow_run,:run,:result)
+            """), params)
+            if committed is not None:
+                projection["qaRunDecisionId"] = str(committed)
         encoded = canonical_json(projection)
         input_hash = sha256(encoded.encode()).hexdigest()
+        decision = command.decision
+        disclosure = None if decision is None else decision.consultation_disclosure
+        matched = alternate_hash = None
+        if command.include_consultation or command.action.value == _RECORD:
+            matched = await session.scalar(text("""
+                SELECT coordination_request_id FROM agents.worker_coordination_executions
+                WHERE (organization_id,project_id,child_worker_run_id,child_evaluation_id)=(:org,:project,:run,:gate)
+                  AND run_purpose='CONSULTATION'
+            """), params | {"gate": source.started_with_readiness_evaluation_id})
+            if matched is not None and result_projection["resultStatus"] == "COMPLETED":
+                expanded = canonical_json(projection | {"consultationRequestId": str(matched)})
+                expanded_hash = sha256(expanded.encode()).hexdigest()
+                alternate_hash = expanded_hash
+                if command.include_consultation or (decision is not None and decision.input_hash == expanded_hash):
+                    projection["consultationRequestId"] = str(matched)
+                    encoded, input_hash, alternate_hash = expanded, expanded_hash, input_hash
         wire_bytes = len(canonical_json(projection | {"inputHash": input_hash}).encode())
         # Canonical hash bytes intentionally escape Unicode. Security scanning
         # must see decoded text so normalization can expose masked credentials.
@@ -311,10 +416,77 @@ class ManagerWorkerReviewControl:
                 ):
                     raise _hidden()
             targets.update((change["targetObjectType"], change["targetObjectId"], change.get("expectedVersionId")) for change in payload["proposedChanges"])
+        if disclosure is not None:
+            if matched != disclosure.coordination_request_id:
+                raise _hidden()
+            try:
+                digest = consultation_projection_sha256(result_projection, command.worker_result_id, matched, disclosure)
+            except ValueError:
+                raise _hidden() from None
+            if digest != disclosure.projection_sha256:
+                raise _hidden()
         return WorkerReviewPolicyInput(
             credential.assignment_id, org, project, source.correlation_id, command, encoded, input_hash, source.classification,
-            qa_classification, evidence, frozenset(targets),
+            qa_classification, evidence, frozenset(targets), qa_gate_id, requires_qa_completion, alternate_hash,
         )
+
+    async def _record_qa(self, session: AsyncSession, current: WorkerReviewPolicyInput, grant: WorkerReviewPolicyGrant) -> dict[str, Any]:
+        command, snapshot = current.command, json.loads(current.projection_json)
+        decision = command.decision
+        assert decision is not None
+        fingerprint = _decision_fingerprint(decision)
+        params = {"org": current.organization_id, "project": current.project_id, "id": decision.decision_id,
+                  "operation": command.operation_id, "assignment": current.assignment_id, "workflow": command.workflow_run_id,
+                  "run": command.worker_run_id, "result": command.worker_result_id}
+        prior = (await session.execute(text("""
+            SELECT id,command_hash,operation_id,assignment_id,workflow_run_id,worker_run_id,worker_result_id
+            FROM governance.manager_qa_result_decisions
+            WHERE (organization_id,project_id)=(:org,:project) AND (id=:id OR worker_run_id=:run)
+        """), params)).all()
+        receipt = {"operationId": str(command.operation_id), "decisionId": str(decision.decision_id), "outcome": decision.outcome}
+        expected = (decision.decision_id, fingerprint, command.operation_id, current.assignment_id, command.workflow_run_id,
+                    command.worker_run_id, command.worker_result_id)
+        if prior:
+            if len(prior) != 1 or tuple(prior[0]) != expected:
+                raise ProblemError(ErrorCode.VERSION_CONFLICT, "QA review differs from its prior decision.")
+            return receipt
+        if (current.qa_gate_id is None or decision.qa_review_id is None
+                or decision.input_hash != current.input_hash or decision.expected_worker_run_version != snapshot["workerRunVersion"]
+                or str(decision.qa_review_id) != snapshot.get("qaRunReviewId")
+                or decision.context_package_version_id != UUID(snapshot["contextPackageVersionId"])
+                or (decision.worker_run_id, decision.worker_result_id) != (command.worker_run_id, command.worker_result_id)
+                or (decision.outcome == "ACCEPT_FOR_ORCHESTRATION"
+                    and set(decision.reason_codes) != {"ACCEPTANCE_CRITERIA_SATISFIED"})
+                or not set(decision.evidence_refs) <= current.evidence_version_ids):
+            raise _hidden()
+        runs = WorkerRunRepository(session)
+        run = await runs.get(command.worker_run_id)
+        if run is None or run.status != "REVIEW_PENDING":
+            raise _hidden()
+        await session.execute(text("""
+            INSERT INTO governance.manager_qa_result_decisions(id,organization_id,project_id,operation_id,assignment_id,workflow_run_id,
+                worker_run_id,worker_result_id,review_id,readiness_evaluation_id,context_package_version_id,
+                expected_worker_run_version,command_hash,decision)
+            VALUES (:id,:org,:project,:operation,:assignment,:workflow,:run,:result,:review,:gate,:context,:version,:fingerprint,CAST(:body AS jsonb))
+        """), params | {"review": decision.qa_review_id, "gate": current.qa_gate_id, "context": decision.context_package_version_id,
+                       "version": run.row_version, "fingerprint": fingerprint, "body": canonical_json(_decision_body(decision))})
+        if decision.outcome == "ACCEPT_FOR_ORCHESTRATION":
+            status, event = "COMPLETED", "worker_run.completed"
+        elif decision.outcome == "REQUIRE_REWORK":
+            status, event = "REJECTED", "worker_run.rejected"
+        else:
+            status, event = "UNVERIFIED", "worker_run.unverified"
+        await runs.transition(run, status, EventSpec(
+            event, 1, "MANAGER", current.correlation_id, (DOMAIN_DESTINATION,), actor_id=current.assignment_id,
+            causation_id=decision.decision_id, from_status="REVIEW_PENDING", to_status=status,
+        ))
+        await SqlAuditWriter(session).write(AuditRecord(
+            action="MANAGER_QA_RESULT_REVIEW_RECORDED", outcome=AuditOutcome.SUCCEEDED, actor_type="MANAGER",
+            actor_id=str(current.assignment_id), resource_type="WORKER_RUN", resource_id=str(run.id),
+            organization_id=str(current.organization_id), project_id=str(current.project_id), request_id=str(current.correlation_id),
+            policy_version=grant.policy_version, details={"decisionId": str(decision.decision_id), "outcome": decision.outcome},
+        ))
+        return receipt
 
     async def _record(self, session: AsyncSession, current: WorkerReviewPolicyInput, grant: WorkerReviewPolicyGrant) -> dict[str, Any]:
         command, snapshot = current.command, json.loads(current.projection_json)
@@ -346,14 +518,18 @@ class ManagerWorkerReviewControl:
             raise _hidden()
         if await session.scalar(text("""
             SELECT EXISTS(SELECT 1 FROM governance.manager_worker_result_decisions
-                WHERE (organization_id,project_id,worker_run_id,input_hash)=(:org,:project,:run,:hash))
-        """), params | {"hash": bytes.fromhex(current.input_hash)}):
+                WHERE (organization_id,project_id,worker_run_id)=(:org,:project,:run)
+                  AND input_hash IN (:hash, :alternate))
+        """), params | {"hash": bytes.fromhex(current.input_hash),
+                       "alternate": None if current.alternate_input_hash is None else bytes.fromhex(current.alternate_input_hash)}):
             raise ProblemError(ErrorCode.VERSION_CONFLICT, "This Worker review projection already has an opinion.")
         view = snapshot["reviewInput"]
         plan = view["verificationPlan"]
         target = VerificationTarget(command.worker_run_id, command.worker_result_id, decision.context_package_version_id)
         accepted = decision.outcome == "ACCEPT_FOR_ORCHESTRATION"
         qa = view["qa"]
+        if current.requires_qa_completion and snapshot["qaReviewId"] is not None and qa is None:
+            raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Assigned QA result acceptance is pending.")
         disagreement = "MATERIAL_DISAGREEMENT" in decision.reason_codes or (not accepted and qa is not None and qa["outcome"] == "PASS")
         verification = await record_worker_verification(session, VerificationAssessment(
             id=uuid4(), source_result_id=command.worker_result_id, mode=VerificationMode(plan["verificationMode"]), risk=RiskTier(plan["riskTier"]),
@@ -415,23 +591,30 @@ def _result_projection(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _read_qa(
-    session: AsyncSession, params: dict[str, Any], context_id: UUID,
-) -> tuple[UUID | None, dict[str, Any] | None, list[dict[str, str]], str | None]:
+    session: AsyncSession, params: dict[str, Any], context_id: UUID, *, require_completion: bool = False,
+) -> tuple[UUID | None, dict[str, Any] | None, list[dict[str, str]], str | None, bool]:
     reviews = (await session.execute(text("""
-        SELECT review.id FROM governance.worker_result_reviews review
+        SELECT review.id,qa.status,EXISTS (
+            SELECT 1 FROM platform.worker_dispatch_assignments dispatched
+            WHERE (dispatched.operation_assignment_id,dispatched.worker_run_id,dispatched.evaluation_id)=
+                  (:assignment,qa.id,qa.started_with_readiness_evaluation_id)
+        ) AS assigned FROM governance.worker_result_reviews review
         JOIN agents.worker_runs qa ON (qa.organization_id,qa.project_id,qa.id)=
             (review.organization_id,review.project_id,review.reviewer_worker_run_id)
         WHERE (review.organization_id,review.project_id,review.source_worker_run_id,review.source_result_id)=(:org,:project,:run,:result)
         ORDER BY review.id FOR NO KEY UPDATE OF qa
-    """), params)).scalars().all()
+    """), params)).all()
     if not reviews:
-        return None, None, [], None
+        return None, None, [], None, require_completion
     if len(reviews) != 1:
         raise ProblemError(ErrorCode.OPERATION_NOT_READY, "An unambiguous Worker review is required.")
-    review_id = reviews[0]
+    review_id, status, assigned = reviews[0]
+    require_completion = require_completion or assigned
+    if require_completion and status != "COMPLETED":
+        return review_id, None, [], None, require_completion
     independent = await _independent_evidence(session, VerificationTarget(params["run"], params["result"], context_id), review_id)
     if independent is None:
-        return review_id, None, [], None
+        return review_id, None, [], None, require_completion
     qa = (await session.execute(text("""
         SELECT r.payload,r.payload_hash,g.scope_snapshot->>'classification' AS classification
         FROM agents.worker_results r
@@ -453,4 +636,4 @@ async def _read_qa(
         "authorDisclosedAt": None if independent.author_disclosed_at is None else independent.author_disclosed_at.isoformat(),
         "visibleResultReason": independent.visible_result_reason, "result": _result_projection(qa.payload),
     }
-    return review_id, output, context_evidence_refs(context), qa.classification
+    return review_id, output, context_evidence_refs(context), qa.classification, require_completion

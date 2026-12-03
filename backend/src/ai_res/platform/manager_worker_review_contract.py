@@ -18,9 +18,52 @@ _REASONS = MANAGER_WORKER_REVIEW_REASON_CODES
 _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
-class ManagerWorkerReviewDecision(BaseModel):
+class _ReviewWire(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, frozen=True, extra="forbid")
 
+
+class ConsultationSelection(_ReviewWire):
+    finding_ids: tuple[Annotated[str, Field(min_length=1)], ...]
+    limitation_indexes: tuple[Annotated[int, Field(strict=True, ge=0)], ...]
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> Self:
+        if (not (self.finding_ids or self.limitation_indexes)
+                or len(set(self.finding_ids)) != len(self.finding_ids)
+                or len(set(self.limitation_indexes)) != len(self.limitation_indexes)):
+            raise ValueError("Invalid consultation disclosure selection.")
+        return self
+
+
+class ConsultationDisclosure(ConsultationSelection):
+    coordination_request_id: UUID
+    projection_sha256: _Hash
+
+
+def consultation_projection_sha256(
+    result: dict[str, Any], result_id: UUID, request_id: UUID, selection: ConsultationSelection,
+) -> str:
+    """Digest the exact transport projection in immutable Result order."""
+    if result["resultStatus"] != "COMPLETED":
+        raise ValueError("Consultation result is incomplete.")
+    ids = set(selection.finding_ids)
+    findings = [finding for finding in result["findings"] if finding["findingId"] in ids]
+    limitations = result["limitations"]
+    if (len(findings) != len(ids) or {finding["findingId"] for finding in findings} != ids
+            or any(index >= len(limitations) for index in selection.limitation_indexes)):
+        raise ValueError("Consultation selection does not match its result.")
+    response = {
+        "coordinationRequestId": str(request_id), "workerResultId": str(result_id),
+        "findings": [
+            {key: finding[key] for key in ("findingId", "classification", "statement", "evidenceRefs")} for finding in findings
+        ],
+        "limitations": [limitations[index] for index in sorted(selection.limitation_indexes)]
+        + [limitation for finding in findings for limitation in finding.get("limitations", [])],
+    }
+    return sha256(json.dumps(response, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+class ManagerWorkerReviewDecision(_ReviewWire):
     decision_id: UUID
     input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     expected_worker_run_version: int = Field(strict=True, ge=1, le=2**63 - 1)
@@ -32,18 +75,16 @@ class ManagerWorkerReviewDecision(BaseModel):
     evidence_refs: tuple[UUID, ...] = Field(min_length=1)
     rationale: str = Field(min_length=1, max_length=4000)
     reason_codes: tuple[str, ...] = Field(min_length=1, max_length=16)
+    consultation_disclosure: ConsultationDisclosure | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def valid_opinion(self) -> Self:
-        if (not self.rationale.strip() or scan_secrets(self.rationale).found
+        if (self.consultation_disclosure is not None and self.outcome != "ACCEPT_FOR_ORCHESTRATION"
+                or not self.rationale.strip() or scan_secrets(self.rationale).found
                 or len(self.evidence_refs) != len(set(self.evidence_refs))
                 or len(self.reason_codes) != len(set(self.reason_codes)) or not set(self.reason_codes) <= _REASONS):
             raise ValueError("Invalid Manager review opinion.")
         return self
-
-
-class _ReviewWire(BaseModel):
-    model_config = ConfigDict(alias_generator=to_camel, frozen=True, extra="forbid")
 
 
 class ReviewEvidenceReference(_ReviewWire):
@@ -140,6 +181,9 @@ class ManagerWorkerReviewSnapshot(_ReviewWire):
     context_package_version_id: UUID
     qa_review_id: UUID | None
     review_input: ReviewInput
+    qa_run_review_id: UUID | None = None
+    qa_run_decision_id: UUID | None = None
+    consultation_request_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod

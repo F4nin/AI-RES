@@ -21,15 +21,18 @@ from .test_repositories import engine_for, world  # noqa: F401
 pytestmark = pytest.mark.postgres
 
 
-def _definition(pg, *, runtime=WORKER_RUNTIME_PROFILE_VERSION, contract="1.1", schema='{"type":"object"}', role="REQUIREMENTS"):
+def _definition(
+    pg, *, runtime=WORKER_RUNTIME_PROFILE_VERSION, contract="1.1", schema='{"type":"object"}',
+    role="REQUIREMENTS", schema_id="runtime-test.output",
+):
     definition = uuid4()
     with pg.connect() as connection:
         connection.execute("""
             INSERT INTO agents.worker_definition_versions(id,worker_definition_id,version,input_contract_version,
                 output_contract_version,output_schema_id,output_schema_version,acceptance_schema,runtime_profile_version)
-            SELECT %s,id,%s,%s,'1.1','runtime-test.output','1',%s::jsonb,%s
+            SELECT %s,id,%s,%s,'1.1',%s,'1',%s::jsonb,%s
             FROM agents.worker_definitions WHERE worker_role=%s
-        """, (definition, str(definition), contract, schema, runtime, role))
+        """, (definition, str(definition), contract, schema_id, schema, runtime, role))
     return definition
 
 

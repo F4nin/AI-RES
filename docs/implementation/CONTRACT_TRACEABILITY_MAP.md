@@ -1,5 +1,200 @@
 # CONTRACT_TRACEABILITY_MAP
 
+## G03 · DOC-088 v0.3 · NCP-38
+
+Private `CALL_MODEL` принимает четыре ID подписанной Activity. Backend
+восстанавливает вход, возвращает только принятый ответ с идентичностью
+профиля и usage. DOC-088 v0.2 сохранён в manifest v1.28 и проверяется
+на совместимость. 0143 и 0144 уточняют действующие scoped SQL-функции
+без добавления GRANT. Native остановка принимает опциональную пару
+`timeoutAttempt` и `timeoutStartRequestId` для точного Scheduled Event.
+[Проверки и ограничения](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · DOC-091 v1.5/v1.6 · квитанции PRIMARY и Worker Activity
+
+Режим `receiptDecisionId` добавлен в signed review-input. Ответ содержит
+четыре ID. Существующие QA, review и legacy Manager используют прежние
+формы. DOC-091 v1.6 добавляет `includeTerminal` к чтению NCP-31.
+Ответ `TERMINAL` подтверждает записанный исход точного WorkerRun,
+содержит только два ID и статус. DOC-068 v1.19 фиксирует один EXECUTE
+логина `ai_res_api`. Canonical, зеркала и manifest согласованы. [Отчёт](reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## G03 · S24/S25 · ADR-337
+
+Событие `worker_run.cancelled` связывается через `causationId` с
+неизменяемым `worker.coordination.decision_recorded` Policy DENY. Схемы,
+endpoint, доставка и PostgreSQL privileges сохраняют текущие версии.
+[Отчёт](reviews/G03_2026_12_03_HANDOFF_POLICY_DENIAL.md).
+
+## G03 · Регрессии ADR-336 · 2026-12-03
+
+DOC-088 v0.2 сохраняет прежние запросы и ответы `READ_INPUT` и
+CONSULTATION. Проверки старого Plan и дополнительного Policy закрывают
+выдачу по существующим отказам. При завершении Task после REJECT/DENY
+`task.completed` имеет прежнюю схему и точную ссылку на принятый Run.
+[NCP-36](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-36--сверка-терминального-исхода-worker-activity)
+и [NCP-37](decisions/NORMATIVE_CHANGE_PROPOSALS.md#ncp-37--квитанция-primary-решения-после-потери-ответа)
+на том checkpoint были на согласовании. [Проверки](reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+## G03 · S24 · DOC-088 · точная квитанция CONSULTATION
+
+0140 сохраняет сигнатуру и результат `read_worker_consultation_projection`.
+Native-метаданные остаются внутри Backend. Подписанный запрос и
+ответ Worker сохраняют существующие форматы.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_BACKEND_RECEIPT.md)
+
+## G03 · S24 · private auth-control v1.9 · выдача попытки
+
+`register-worker-activity` поддерживает необязательный объект
+`nativeStart` с точными History request ID и Stamp. Запрос подписан
+прежним credential. SQL-сигнатура регистрации и Worker SDK не меняются.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_START_RECEIPT.md)
+
+## G03 · S24 · события завершения HANDOFF
+
+При конфликтующей истории существующие `task.completed` и
+`operation.succeeded` не создаются на соответствующем этапе.
+При штатном HANDOFF сохраняются прежние схемы и связь
+`operation.succeeded.causationId` с точным событием Task.
+[Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_COMPLETION.md)
+
+## G03 · G-160 · DOC-088 v0.2
+
+Обе команды записи checkpoint соблюдают прежние wire-схемы DOC-088.
+ADR-332 продлевает допуск двух существующих действий до REVIEW_PENDING
+для exact Run с сохранённым WorkerResult. Миграция 0138, профильное
+ревью и PostgreSQL/native проверки приведены в [отчёте G-160](reviews/G03_2026_12_01_G160_REVIEWS.md).
+
+**ADR-317 · NCP-34.** DOC-089 v1.3 → signed body → выбор точного
+HANDOFF wake в 0134. Request без селекторов сохраняет прежнюю
+семантику. Структура ответов, action и права ролей сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#точное-чтение-преемника-по-wake).
+
+**ADR-316 · NCP-34.** Публикация HANDOFF использует существующие
+назначение и read DOC-089, а также committed dispatch wake NCP-26.
+Новых wire-полей, SQL функций и прав нет. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#публикация-назначения-преемника-handoff).
+
+**ADR-315 · NCP-34.** Первый вход переиспользует существующий
+DOC-088, точный резерв DOC-090 и события WorkerRun DOC-061.
+0133 проверяет выдачу и перенос внутри существующей поверхности.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#защищённый-первый-вход-handoff).
+
+**ADR-314 · NCP-34.** Повторный вход Worker Runtime переиспользует
+существующий DOC-088. DOC-061 события первого старта и отмены связаны
+causationId и сверяются в закрытом SQL helper. Wire и grants сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#полномочия-преемника-после-передачи-handoff).
+
+**ADR-313 · NCP-34.** DOC-061 `worker_run.cancel_requested` v1 связан
+через causationId с первым подтверждённым стартом преемника. Внутренний
+Outbox передаёт ссылки на точное назначение и исходный dispatch.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарная-передача-при-первом-старте-handoff).
+
+**ADR-312 · NCP-34.** Распоряжение DOC-090 входит в точный снимок
+готовности и неизменяемый Policy binding. Migration 0131 сохраняет
+существующие private API и PostgreSQL grants.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#допуск-policy-для-точного-резерва-handoff).
+
+**ADR-311 · NCP-34.** Режим Temporal lookup для живого источника
+переиспользует подписанный DOC-089 v1.2. Результат Activity содержит
+только ID Operation и хеш оценки либо ожидание. Внутренний replay marker
+добавлен в allowlist валидатора.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#оценка-handoff-во-время-исходной-activity).
+
+**ADR-310 · NCP-34.** DOC-089 v1.2
+`readAssignedPlanWorkerReadinessInput` и запись оценки используют
+канонический `inputSha256` точного Context и внутренний ID резерва.
+Переиспользованы существующие действия назначения, поля wire и схема БД.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанная-оценка-преемника-по-doc-089).
+
+**ADR-309 · NCP-34.** DOC-090 решение связывается с внутренним
+`GateSnapshot.handoff_decision_id`. Новый ключ отсутствует в прежних
+снимках. Wire DOC-089/DOC-090, роли и схема БД сохранены.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#отдельный-readiness-gate-преемника-handoff).
+
+**ADR-308 · NCP-34.** DOC-090 v1.2 `sourceRunDisposition` проходит
+через существующую Policy и связывается с неизменяемым решением и точным
+преемником. Использовано существующее поле `handoff_disposition_ref`.
+API, schema и роли сохранены. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#резервирование-преемника-handoff).
+
+**ADR-307 · NCP-34.** DOC-090 v1.2 связывает неизменяемый HANDOFF
+с `CoordinationOpinion` → `ManagerActivities.review_coordination_request`
+→ подписанным Platform client → Policy. Старый payload по-прежнему
+строится без поля при остальных исходах.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#формирование-распоряжения-handoff-в-manager-runtime).
+
+**ADR-306 · NCP-34.** `Decision.sourceRunDisposition` из DOC-090 v1.2
+подписывается штатным Manager-клиентом и сверяется с точным неизменяемым
+HANDOFF после очередной проверки Policy. Отдельных новых прав
+записи, выдачи grant или запуска этот формат не предоставляет.
+[Срез S24](increments/S24_manager_worker_coordination_REPORT.md#подписанное-распоряжение-handoff).
+
+**ADR-304/305 · NCP-35.** DOC-091 v1.4 `includeConsultation` →
+точный CONSULTATION snapshot и inputHash → Manager Runtime выбирает ID/индексы
+→ существующее подписанное решение. DOC-088 v0.2
+`readAssignedConsultationResult` → `HttpWorkerRunPlatform` →
+`WorkerConsultationDelivery` → 0130 + актуальный ACL и liveness.
+[Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#выбор-manager-и-выдача-консультации).
+
+**ADR-303 · NCP-35.** DOC-091 v1.3, правило
+`Decision.consultationDisclosure` → `ManagerWorkerReviewDecision` →
+привязка заявки, дочернего Run, Gate, точного Result и digest в
+`ManagerWorkerReviewControl` → неизменяемый fingerprint решения.
+Исторический запрос сохраняет прежний wire body. DOC-088 остаётся
+границей последующего отдельного чтения.
+[Evidence](increments/S24_manager_worker_coordination_REPORT.md#подписанный-выбор-проекции-консультации).
+
+**ADR-295 · S24.** Runtime пишет решение через действующий DOC-090 v1.1.
+Разрешённая Activity использует exact event ID и assignment. В квитанции
+Temporal только decision ID, event ID, Operation ID и статус.
+[Доказательства](increments/S24_manager_worker_coordination_REPORT.md#решение-manager-по-заявке-координации).
+
+**ADR-294 · S24.** Используются действующий signal NCP-29 и назначенный
+read DOC-090 v1.1. Внутренняя Temporal Activity передаёт только идентификаторы
+и статус. JSON-схемы снаружи и Alembic сохраняются.
+[Доказательства](increments/S24_manager_worker_coordination_REPORT.md#доставка-уведомления-и-чтение-статуса-координации).
+
+**ADR-293 · S22.** Runtime использует существующий DOC-089 v1.2 для
+назначенного чтения и записи решения. Внутренние Temporal payloads содержат
+digest и UUID. Native принимает прежний и расширенный формат dispatch lookup.
+[Проверки](increments/S22_readiness_gate_REPORT.md#назначенная-оценка-readiness-в-manager-runtime).
+
+**ADR-292 · S25.** Существующие `worker_run.rework_required`,
+`worker_run.completed`, `task.completed` и `operation.succeeded` связываются
+причинными ссылками. Temporal replay использует новый marker и существующий
+`OperationState` с идентификатором и статусом.
+[Проверки](increments/S25_independent_qa_rework_REPORT.md#завершение-task-и-plan-после-rework).
+
+**ADR-291 · DOC-089 v1.2.** Существующее assigned input действие разрешает
+отдельную фазу QA. Проверяются критерии, собственные Definition/Context,
+хэш и точный повтор ранее записанного PRIMARY.
+[Отчёт](increments/S25_independent_qa_rework_REPORT.md#назначенный-readiness-вход-независимого-qa).
+
+**G03 · S22/S24 · ADR-290.** DOC-089 v1.2, DOC-090 v1.1 и DOC-068 v1.16
+связаны с `worker-readiness-input`, `worker-coordination-event`,
+хэшем входа решения для новых назначений и миграцией 0127. Registry,
+manifest v1.20 и зеркала синхронизированы.
+[Проверки](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#проверки-28-ноября).
+
+**G03 · S23/S25 · ADR-288.** DOC-006 §4, DOC-007 и DOC-088 используют
+действующий PRIMARY с обязательным `parentWorkerRunId` для rework.
+Первый вход и повтор проверены на том же сохранённом envelope.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-gate-и-dispatch-повторной-попытки)
+
+**G03 · S25 · ADR-286.** DOC-008 v1.7: существующий `operation.succeeded`
+фиксирует успешное завершение opt-in Plan v2 с причиной `task.completed`.
+Публичная Operation использует существующий статус и nullable `resultRef`.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#завершение-operation-по-принятым-задачам).
+
+**G03 · S25 · ADR-285.** DOC-091 v1.2 и DOC-068 v1.15 подключают
+отдельное ar2 действие принятия QA отчёта с точными refs и восстановлением
+decision ID. Прежние private маршруты и assignments сохраняются.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#принятие-результата-qa-run-по-ncp-33a).
+
+**G03 · S25 · ADR-284.** DOC-008 v1.7, существующие `TaskStartedEvent` и
+`TaskCompletedEvent`: Backend подключает канонические события к истории
+Task и Outbox. Контракт и зеркала сохраняют версию.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доменное-завершение-task-plan-v2).
+
 **G03 · NCP-30A/NCP-31A · ADR-280/281.** Утверждённые DOC-091v1.1 и DOC-068v1.14
 зеркальны canonical; Registry/manifestv1.18 согласованы. Новый приватный read receipt
 возвращает только FOUND+Result ID или WAITING для точного назначенного Run, no-store.

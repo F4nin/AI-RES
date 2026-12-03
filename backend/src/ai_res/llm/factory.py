@@ -9,10 +9,31 @@ from ai_res.llm.budget import BudgetLedgerPort
 from ai_res.llm.gateway import GatewayPolicy, GovernedLLMGateway
 from ai_res.llm.port import LLMGatewayPort, UnconfiguredLLMGateway
 from ai_res.llm.registry import ModelRegistry
+from ai_res.llm.transport import ProviderTransport
 from ai_res.llm.types import ContractCatalogPort
 from ai_res.platform.config import ConfigError, Settings
 
 _TEST_DOUBLE_MODULE = "ai_res_testkit.deterministic_llm"  # a string, not an import: no static dependency on the test package
+
+
+def _worker_test_transport_class() -> type[ProviderTransport]:
+    try:
+        module = importlib.import_module(_TEST_DOUBLE_MODULE)
+    except ImportError as exc:
+        raise ConfigError("The Worker test transport is unavailable in this image") from exc
+    transport_type: type[ProviderTransport] = module.DeterministicWorkerTransport
+    return transport_type
+
+
+def build_worker_test_transport(settings: Settings) -> ProviderTransport:
+    if settings.environment != "test":
+        raise ConfigError("The Worker test transport requires environment=test")
+    return _worker_test_transport_class()()
+
+
+def require_worker_test_transport(transport: ProviderTransport) -> None:
+    if type(transport) is not _worker_test_transport_class():
+        raise ConfigError("The signed Worker model command requires the local synthetic transport")
 
 
 def build_llm_gateway(settings: Settings, *, registry: Callable[[], ModelRegistry] | None = None, ledger: BudgetLedgerPort | None = None,

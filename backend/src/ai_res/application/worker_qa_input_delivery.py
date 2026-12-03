@@ -17,6 +17,7 @@ from ai_res.application.worker_input_authority import (
     AdmittedModelEnvelope,
     AuthorizedWorkerFirstInput,
     AuthorizedWorkerInputAttempt,
+    AuthorizedWorkerResume,
     WorkerInputAuthority,
     WorkerInputGrant,
     WorkerInputModelBinding,
@@ -28,7 +29,7 @@ from ai_res.llm.types import Capability
 from ai_res.platform.clock import utc_now
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.platform.redaction import scan_secrets
-from ai_res.platform.worker_runtime_contract import WorkerRuntimeInput
+from ai_res.platform.worker_runtime_contract import WorkerPlatformAction, WorkerRuntimeInput
 from ai_res.worker_contracts import WorkerContracts
 from ai_res.worker_contracts.models import WorkerRunEnvelopeModel
 from ai_res.worker_contracts.qa_prompt import qa_content_snapshot_hash, render_independent_qa_prompt
@@ -137,27 +138,31 @@ class WorkerInputDelivery:
     def __init__(
         self, authority: WorkerInputAuthority, contracts: WorkerContracts, *,
         admission: QAInputAdmission | None = None, primary_admission: QAInputAdmission | None = None,
-        first_start: WorkerInputStart | None = None, timeout_seconds: float,
+        coordination_admission: QAInputAdmission | None = None, first_start: WorkerInputStart | None = None, timeout_seconds: float,
     ) -> None:
         if not isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("A positive Worker input admission timeout is required.")
-        if admission is None and primary_admission is None:
+        if admission is None and primary_admission is None and coordination_admission is None:
             raise ValueError("A Worker input admission policy is required.")
-        if first_start is not None and (
-            (WorkerStartPurpose.PRIMARY in first_start.purposes and primary_admission is None)
-            or (WorkerStartPurpose.INDEPENDENT_QA in first_start.purposes and admission is None)
-        ):
-            raise ValueError("Each first-entry purpose requires its own input admission policy.")
         self._authority = authority
         self._contracts = contracts
         self._admission = admission
         self._primary_admission = primary_admission
+        self._coordination_admission = coordination_admission
         self._first_start = first_start
         self._timeout = timeout_seconds
+        if first_start is not None and any(self._admission_for(purpose) is None for purpose in first_start.purposes):
+            raise ValueError("Each first-entry purpose requires its own input admission policy.")
+
+    def _admission_for(self, purpose: WorkerStartPurpose) -> QAInputAdmission | None:
+        if purpose is WorkerStartPurpose.INDEPENDENT_QA:
+            return self._admission
+        if purpose is WorkerStartPurpose.PRIMARY:
+            return self._primary_admission
+        return self._coordination_admission
 
     async def read(self, worker_run_id: UUID, token: str, body: bytes, *, method: str, path: bytes, query: bytes) -> WorkerRuntimeInput:
         authorized = await self._authority.authorize(worker_run_id, token, body, method=method, path=path, query=query)
-        denied = ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Worker input assignment not found.")
         first_read = isinstance(authorized, AuthorizedWorkerFirstInput)
         purpose_filter = self._first_start.purposes if first_read and self._first_start is not None else frozenset(WorkerStartPurpose)
         if isinstance(authorized, AuthorizedWorkerFirstInput):
@@ -167,17 +172,48 @@ class WorkerInputDelivery:
             # A competing first request can have committed while we prepared.
             authorized = await self._authority.resume_first(authorized)
 
+        admitted, admission = await self._read_resume(authorized, purpose_filter=purpose_filter)
+        return self._response(authorized, admitted, admission)
+
+    async def resolve_model_call(
+        self, authorized: AuthorizedWorkerResume, body: bytes,
+    ) -> tuple[WorkerRuntimeInput, QAInputModelAdmission]:
+        """Resolve the saved input and model from a separately authorized call."""
+        if authorized.action is not WorkerPlatformAction.CALL_MODEL:
+            raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Worker model assignment not found.")
+        admitted, admission = await self._read_resume(authorized, purpose_filter=frozenset(WorkerStartPurpose), model_call_body=body)
+        return self._response(authorized, admitted, admission), admission
+
+    async def _read_resume(
+        self, authorized: AuthorizedWorkerResume, *, purpose_filter: frozenset[WorkerStartPurpose],
+        model_call_body: bytes | None = None,
+    ) -> tuple[AdmittedModelEnvelope, QAInputModelAdmission]:
+        denied = ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Worker input assignment not found.")
         reader = self._authority.read_authorized_primary_envelope
-        resolve = self._primary_admission if WorkerStartPurpose.PRIMARY in purpose_filter else None
-        admitted = await reader(authorized, contracts=self._contracts) if resolve is not None else None
-        if admitted is None:
+        admitted = None
+        if any(
+            purpose is not WorkerStartPurpose.INDEPENDENT_QA and self._admission_for(purpose) is not None for purpose in purpose_filter
+        ):
+            admitted = await reader(authorized, contracts=self._contracts, model_call_body=model_call_body)
+        if admitted is not None:
+            value = admitted.envelope.get("runPurpose")
+            if not isinstance(value, str):
+                raise denied
+            try:
+                purpose = WorkerStartPurpose(value)
+            except ValueError:
+                raise denied from None
+            if purpose is WorkerStartPurpose.INDEPENDENT_QA or purpose not in purpose_filter:
+                raise denied
+            resolve = self._admission_for(purpose)
+        else:
             if WorkerStartPurpose.INDEPENDENT_QA not in purpose_filter:
                 raise denied
             resolve = self._admission
             if resolve is None:
                 raise denied
             reader = self._authority.read_authorized_qa_envelope
-            admitted = await reader(authorized, contracts=self._contracts)
+            admitted = await reader(authorized, contracts=self._contracts, model_call_body=model_call_body)
         if admitted is None or resolve is None:
             raise denied
         admission = await self._resolve_model(authorized, admitted, resolve)
@@ -185,6 +221,7 @@ class WorkerInputDelivery:
         admitted = await reader(
             authorized, contracts=self._contracts,
             model=WorkerInputModelBinding(profile.id, profile.profile_version, admission.max_output_tokens, admission.timeout_seconds),
+            model_call_body=model_call_body,
         )
         if admitted is None:
             raise denied
@@ -198,10 +235,11 @@ class WorkerInputDelivery:
             admitted = await reader(
                 authorized, contracts=self._contracts,
                 model=WorkerInputModelBinding(profile.id, profile.profile_version, admission.max_output_tokens, admission.timeout_seconds),
+                model_call_body=model_call_body,
             )
             if admitted is None:
                 raise denied
-        return self._response(authorized, admitted, admission)
+        return admitted, admission
 
     async def _read_first(self, first: AuthorizedWorkerFirstInput) -> WorkerRuntimeInput | None:
         start = self._first_start
@@ -217,7 +255,7 @@ class WorkerInputDelivery:
                 return None
             raise
 
-        resolve = self._admission if prepared.purpose is WorkerStartPurpose.INDEPENDENT_QA else self._primary_admission
+        resolve = self._admission_for(prepared.purpose)
         if resolve is None:
             raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Worker input assignment not found.")
         admission = await self._resolve_model(first, prepared.input, resolve)

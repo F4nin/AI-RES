@@ -12,7 +12,7 @@ from ai_res.application.context import context_evidence_refs, context_resources_
 from ai_res.db.cas import canonical_json
 from ai_res.modules.context.repository import ContextRepository
 from ai_res.modules.readiness.gate import CheckCode, Verdict
-from ai_res.modules.readiness.snapshot import GateSnapshot
+from ai_res.modules.readiness.snapshot import CoordinationRunPurpose, GateSnapshot
 from ai_res.modules.tasks.plan_versions import PlanSnapshot
 from ai_res.orchestration.worker_execution import WorkerDispatch
 from ai_res.platform.problems import ErrorCode, ProblemError
@@ -32,11 +32,23 @@ class PrimaryWorkerInputForAdmission:
     contracts: WorkerContracts
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class CoordinationWorkerInputForAdmission:
+    dispatch: WorkerDispatch
+    contracts: WorkerContracts
+    purpose: CoordinationRunPurpose
+
+
 async def _input_binding(session: AsyncSession, params: Mapping[str, Any]) -> Row[Any] | None:
     return (await session.execute(text("""
         SELECT w.task_id,w.context_package_version_id,w.input_contract_version,w.attempt_number,w.derivation_reason,w.derived_from_worker_run_id,
             execution.matches_primary_worker_lineage(w.organization_id,w.project_id,w.id,w.derived_from_worker_run_id)
                 AS primary_lineage_matches,
+            b.run_purpose AS coordination_purpose,b.parent_worker_run_id AS coordination_parent,b.coordination_request_id,
+            EXISTS (
+                SELECT 1 FROM agents.worker_coordination_manager_decisions m
+                WHERE (m.organization_id,m.project_id,m.approved_child_run_id)=(w.organization_id,w.project_id,w.id)
+            ) AS reserved_for_coordination,
             t.epic_id,p.correlation_id,e.plan_version_id,v.worker_definition_id,d.worker_role,v.output_schema_id,v.output_schema_version,
             g.scope_snapshot->'resources' AS grant_resources,qa.id AS qa_review_id, g.scope_snapshot->'tools' AS grant_tools,
             e.tool_allowlist_snapshot,v.runtime_profile_version,t.title,t.description,t.task_type,t.acceptance_criteria
@@ -48,6 +60,9 @@ async def _input_binding(session: AsyncSession, params: Mapping[str, Any]) -> Ro
         JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=(w.organization_id,w.project_id,w.id,a.grant_id)
         JOIN agents.worker_definition_versions v ON v.id=w.worker_definition_version_id
         JOIN agents.worker_definitions d ON d.id=v.worker_definition_id
+        LEFT JOIN agents.worker_coordination_executions b ON
+            (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_grant_id,b.child_grant_scope_hash)=
+            (w.organization_id,w.project_id,w.id,e.id,g.id,g.scope_hash)
         LEFT JOIN governance.worker_result_reviews qa ON (qa.organization_id,qa.project_id,qa.reviewer_worker_run_id,qa.source_worker_run_id)=
             (w.organization_id,w.project_id,w.id,w.derived_from_worker_run_id)
         WHERE (w.organization_id,w.project_id,w.operation_id,w.id)=(:org,:project,:operation,:run)
@@ -61,8 +76,21 @@ async def build_primary_worker_envelope(
     session: AsyncSession, request: PrimaryWorkerInputForAdmission, snapshot: GateSnapshot,
 ) -> dict[str, Any]:
     """Project the primary input after the first-start Gate has been revalidated."""
-    dispatch, task, grant = request.dispatch, snapshot.task, snapshot.worker_grant
-    denied = ProblemError(ErrorCode.ACCESS_DENIED, "Primary Worker input is unavailable for this assignment.")
+    return await _build_planned_worker_envelope(session, request.dispatch, snapshot, coordination_purpose=None)
+
+
+async def build_coordination_worker_envelope(
+    session: AsyncSession, request: CoordinationWorkerInputForAdmission, snapshot: GateSnapshot,
+) -> dict[str, Any]:
+    """Project the exact child assignment without inheriting source input."""
+    return await _build_planned_worker_envelope(session, request.dispatch, snapshot, coordination_purpose=request.purpose)
+
+
+async def _build_planned_worker_envelope(
+    session: AsyncSession, dispatch: WorkerDispatch, snapshot: GateSnapshot, *, coordination_purpose: CoordinationRunPurpose | None,
+) -> dict[str, Any]:
+    task, grant = snapshot.task, snapshot.worker_grant
+    denied = ProblemError(ErrorCode.ACCESS_DENIED, "Planned Worker input is unavailable for this assignment.")
     if ((dispatch.operation_id, dispatch.worker_run_id) != (snapshot.operation_id, snapshot.worker_run_id)
             or grant is None or grant.id != dispatch.run_grant_id):
         raise denied
@@ -71,10 +99,17 @@ async def build_primary_worker_envelope(
         "assignment": dispatch.assignment_id, "evaluation": dispatch.readiness_evaluation_id, "grant": dispatch.run_grant_id,
     }
     bound = await _input_binding(session, params)
-    if (bound is None or not bound.primary_lineage_matches
-            or bound.grant_tools != [] or bound.tool_allowlist_snapshot != []
+    if (bound is None or bound.grant_tools != [] or bound.tool_allowlist_snapshot != []
             or (bound.task_id, bound.plan_version_id, bound.context_package_version_id)
             != (task.task_id, task.plan_version_id, task.context_package_version_id)):
+        raise denied
+    if coordination_purpose is None:
+        if not bound.primary_lineage_matches or bound.reserved_for_coordination:
+            raise denied
+    elif (
+        coordination_purpose != snapshot.coordination_run_purpose or coordination_purpose != bound.coordination_purpose
+        or bound.coordination_parent is None or bound.coordination_request_id is None
+    ):
         raise denied
     plan_data = await session.scalar(text("""
         SELECT v.snapshot
@@ -137,7 +172,12 @@ async def build_primary_worker_envelope(
         "allowedTools": [], "correlationId": str(bound.correlation_id), "attempt": bound.attempt_number,
         "idempotencyKey": f"primary-input:{dispatch.assignment_id}", "runPurpose": "PRIMARY",
     }
-    if bound.derived_from_worker_run_id is not None:
+    if coordination_purpose is not None:
+        envelope.update(
+            runPurpose=coordination_purpose, parentWorkerRunId=str(bound.coordination_parent),
+            coordinationRequestId=str(bound.coordination_request_id), idempotencyKey=f"coordination-input:{dispatch.assignment_id}",
+        )
+    elif bound.derived_from_worker_run_id is not None:
         envelope["parentWorkerRunId"] = str(bound.derived_from_worker_run_id)
     return envelope
 
@@ -178,6 +218,14 @@ async def record_worker_result_input_scope(
     if independent and (row.qa_review_id is None or envelope.worker_role != "QUALITY_ASSURANCE"
                         or envelope.parent_worker_run_id != row.derived_from_worker_run_id
                         or envelope.coordination_request_id is not None or not envelope.input_refs):
+        raise denied
+
+    if row.reserved_for_coordination:
+        if row.coordination_purpose is None or (
+            envelope.run_purpose, envelope.parent_worker_run_id, envelope.coordination_request_id,
+        ) != (row.coordination_purpose, row.coordination_parent, row.coordination_request_id):
+            raise denied
+    elif envelope.run_purpose not in {"PRIMARY", "INDEPENDENT_QA"}:
         raise denied
 
     context = await ContextRepository(session).load(envelope.organization_id, envelope.project_id, envelope.context_package_version_id)

@@ -1,5 +1,7 @@
 """Refresh configured Plan Gate facts instead of replaying saved PASS verdicts."""
 
+from datetime import timedelta
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -9,6 +11,7 @@ from ai_res.application.plan_primary_producer import PlanPrimaryProducerConfig, 
 from ai_res.application.plan_verification_plan import VerificationPlanMechanism
 from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
 from ai_res.application.readiness_dispatch import load_primary_manager_assessment
+from ai_res.application.worker_coordination_authority import CoordinationRunScope, HandoffGateReservation, lock_handoff_gate_reservation
 from ai_res.application.worker_input_authority import AuthorizedWorkerFirstInput
 from ai_res.application.worker_input_start import WorkerStartFacts
 from ai_res.db.session import UnitOfWork
@@ -18,6 +21,7 @@ from ai_res.modules.operations.repository import OperationRepository
 from ai_res.modules.readiness.gate import CheckCode, CheckResult, Verdict
 from ai_res.modules.rules.repository import RulesRepository
 from ai_res.modules.worker_runs.repository import WorkerRunRepository
+from ai_res.platform.problems import ErrorCode, ProblemError
 
 
 class PlanWorkerStartFactsSource:
@@ -30,9 +34,11 @@ class PlanWorkerStartFactsSource:
     def __init__(
         self, factory: async_sessionmaker[AsyncSession], policy: PlanWorkerGrantPolicy, config: PlanPrimaryProducerConfig, *,
         verification_mechanism: VerificationPlanMechanism | None = None, runtime_managed_versions: ManagedVersions | None = None,
+        handoff_max_request_age: timedelta | None = None,
     ) -> None:
         self._factory, self._policy, self._config = factory, policy, config
         self._mechanism, self._managed = verification_mechanism, runtime_managed_versions
+        self._handoff_max_request_age = handoff_max_request_age
 
     async def __call__(self, first: AuthorizedWorkerFirstInput) -> WorkerStartFacts | None:
         if self._config.model_profile_id is None:
@@ -74,10 +80,19 @@ class PlanWorkerStartFactsSource:
                 or run.operation_id != dispatch.operation_id):
             return None
         current = (await session.execute(text("""
-            SELECT e.evaluation_number,g.expires_at FROM execution.readiness_evaluations e
+            SELECT e.evaluation_number,g.expires_at,
+                   e.ready_snapshot#>>'{snapshot,coordination_run_purpose}' AS coordination_purpose,
+                   handoff.manager_decision_id AS handoff_decision_id
+            FROM execution.readiness_evaluations e
             JOIN agents.worker_runs w ON (w.id,w.latest_readiness_evaluation_id)=(e.worker_run_id,e.id)
             JOIN execution.worker_run_grants g ON (g.organization_id,g.project_id,g.worker_run_id,g.id)=
                 (:org,:project,e.worker_run_id,:grant)
+            LEFT JOIN agents.worker_coordination_executions handoff
+              ON (handoff.organization_id,handoff.project_id,handoff.child_worker_run_id,handoff.child_evaluation_id,
+                  handoff.child_grant_id,handoff.child_grant_scope_hash)=
+                 (g.organization_id,g.project_id,e.worker_run_id,e.id,g.id,g.scope_hash)
+              AND handoff.run_purpose='HANDOFF' AND handoff.policy_expires_at>clock_timestamp()
+              AND handoff.manager_decision_id::text=e.ready_snapshot#>>'{snapshot,handoff_decision_id}'
             WHERE (e.id,e.worker_run_id,e.evaluator_version) = (:evaluation,:run,:evaluator)
               AND e.evaluation_status='COMPLETED' AND e.gate_outcome='READY'
               AND encode(g.scope_hash,'hex')=:scope AND g.policy_version=:policy
@@ -89,15 +104,30 @@ class PlanWorkerStartFactsSource:
         })).one_or_none()
         if current is None:
             return None
+        handoff_expiry = None
+        if current.coordination_purpose == "HANDOFF":
+            if current.handoff_decision_id is None or self._handoff_max_request_age is None:
+                return None
+            try:
+                handoff_expiry = await lock_handoff_gate_reservation(
+                    session, CoordinationRunScope(run.organization_id, run.project_id, run.operation_id, run.id, dispatch.run_grant_id),
+                    assignment_id, HandoffGateReservation(current.handoff_decision_id, self._handoff_max_request_age),
+                )
+            except ProblemError as error:
+                if error.code is not ErrorCode.ACCESS_DENIED:
+                    raise
+                return None
         authority = PreparedPrimaryAuthority(run.id, dispatch.run_grant_id, run.organization_id, run.project_id,
                                              run.operation_id, current.expires_at)
         facts = await _facts(
             session, self._policy, config, authority, run, evaluation_number=current.evaluation_number,
             verification_mechanism=self._mechanism, runtime_managed_versions=self._managed, record_verification_plan=False,
+            handoff_decision_id=current.handoff_decision_id,
         )
         manager = await load_primary_manager_assessment(session, facts.snapshot, required=True,
                                                         operation_assignment_id=assignment_id)
         if manager is None:
             return None
         checks = tuple(CheckResult(CheckCode(check.check_code), Verdict(check.result)) for check in facts.checks)
-        return WorkerStartFacts(facts.snapshot, checks, manager, facts.authority_expires_at, self._managed)
+        expires = facts.authority_expires_at if handoff_expiry is None else min(facts.authority_expires_at, handoff_expiry)
+        return WorkerStartFacts(facts.snapshot, checks, manager, expires, self._managed)

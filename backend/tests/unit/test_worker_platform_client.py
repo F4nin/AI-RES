@@ -131,3 +131,48 @@ async def test_worker_platform_does_not_accept_redirects_or_invalid_responses(wo
         with pytest.raises(failure):
             await _platform(client, issuer, dispatch, response_bytes=128).input_for(dispatch)
     assert calls == ["worker.test"]
+
+
+@pytest.mark.parametrize("case", ["ok", "other_request", "quote", "null_checksum", "other_assignment"])
+async def test_consultation_read_binds_source_attempt_and_one_request(worker_platform, case):
+    issuer, verifier = worker_platform
+    dispatch = WorkerDispatch(uuid4(), uuid4(), uuid4(), uuid4(), uuid4())
+    request_id, result_id = uuid4(), uuid4()
+    nonces = set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/internal/v1/worker-runs/{dispatch.worker_run_id}/consultation-result/read"
+        proof = verifier.verify_worker(
+            request.headers["authorization"].split(" ")[1],
+            WorkerPlatformRequest(WorkerPlatformAction.READ_CONSULTATION_RESULT, dispatch.worker_run_id, request.content),
+            received_method=request.method, received_path=request.url.raw_path, received_query=request.url.query, require_attempt=True,
+        )
+        assert isinstance(proof, VerifiedWorkerAttemptCredential)
+        assert proof.task_token_digest == DIGEST and proof.assignment_id == dispatch.assignment_id and proof.nonce not in nonces
+        nonces.add(proof.nonce)
+        assert json.loads(request.content) == {
+            "coordinationRequestId": str(request_id), "operationId": str(dispatch.operation_id), "assignmentId": str(dispatch.assignment_id),
+            "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
+        }
+        evidence = {"objectType": "SourceVersion", "objectId": str(uuid4()), "versionId": str(uuid4())}
+        if case == "quote":
+            evidence["quote"] = "Unapproved source text."
+        if case == "null_checksum":
+            evidence["checksum"] = None
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json={
+            "coordinationRequestId": str(uuid4() if case == "other_request" else request_id), "workerResultId": str(result_id),
+            "findings": [{"findingId": "F-1", "classification": "FACT", "statement": "Approved finding.", "evidenceRefs": [evidence]}],
+            "limitations": ["Limited scope."],
+        })
+
+    async with httpx.AsyncClient(base_url="https://worker.test", transport=httpx.MockTransport(respond)) as client:
+        platform = _platform(client, issuer, dispatch)
+        if case == "ok":
+            for _ in range(2):
+                result = await platform.read_consultation_result(dispatch, request_id)
+                assert result.worker_result_id == result_id and result.findings[0].finding_id == "F-1"
+        else:
+            candidate = replace(dispatch, assignment_id=uuid4()) if case == "other_assignment" else dispatch
+            with pytest.raises(PlatformPermanentError):
+                await platform.read_consultation_result(candidate, request_id)
+    assert len(nonces) == {"ok": 2, "other_request": 1, "quote": 1, "null_checksum": 1, "other_assignment": 0}[case]

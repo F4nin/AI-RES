@@ -20,6 +20,8 @@ from ai_res.db.session import UnitOfWork, create_session_factory
 from ai_res.modules.context.manifest import ContextManifest
 from ai_res.modules.context.repository import ContextRepository
 from ai_res.modules.context.types import ContextItemKind, ContextRef, ResolvedRef
+from ai_res.modules.events.aggregate_events import EventSpec
+from ai_res.modules.events.envelope import DOMAIN_DESTINATION, EventRef
 from ai_res.modules.iam.platform_credentials import (
     PlatformAction,
     PlatformCredentialLimits,
@@ -34,7 +36,7 @@ from ai_res.modules.readiness.repository import NewCheck
 from ai_res.modules.requirements.version_metadata import RequirementVersionMetadataReader
 from ai_res.modules.tasks.repository import NewEpic, NewTask, TaskRepository
 from ai_res.modules.worker_runs.repository import NewWorkerRun, WorkerRunRepository
-from ai_res.orchestration.contracts import PLAN_WORKFLOW_CONTRACT_VERSION, workflow_id_for
+from ai_res.orchestration.contracts import EXECUTION_ASSIGNMENT_REF, PLAN_WORKFLOW_CONTRACT_VERSION, START_DESTINATION, workflow_id_for
 from ai_res.platform.clock import utc_now
 from ai_res.platform.ports import Effect, PolicyRequest
 from ai_res.platform.problems import ErrorCode, ProblemError
@@ -52,6 +54,7 @@ _PENDING = WorkerPlatformAction.CHECKPOINT_PENDING_WRITES
 async def _assigned_worker(
     database, api, denied_action, *, additional_actions=(), output_hash=None, include_evidence=True,
     definition_version_id=WDV, qa_source: tuple[UUID, UUID] | None = None, forged_context_object=False,
+    existing_epic_id: UUID | None = None, namespace: str = "fixture", native_source=None,
 ):
     item_id, version_id, author, workflow_run = uuid4(), uuid4(), uuid4(), uuid4()
     qa_source_run_id, qa_source_result_id = qa_source or (None, None)
@@ -69,25 +72,39 @@ async def _assigned_worker(
                 id,organization_id,project_id,requirement_id,version_number,requirement_type,statement,author_type
             ) VALUES (%s,%s,%s,%s,1,'FR','Checkpoint fixture','USER')
         """, (version_id, ORG_A, PRJ_A, item_id))
+    operation_spec = new_operation()
+    parent_id = uuid4()
+    accepted = spec()
+    actions = {PlatformAction.MATERIALIZE_PLAN_TASKS}
+    if native_source is not None:
+        accepted = EventSpec(
+            "operation.accepted", 1, "SYSTEM", operation_spec.correlation_id, (DOMAIN_DESTINATION, START_DESTINATION),
+            refs=(EventRef(EXECUTION_ASSIGNMENT_REF, parent_id),), dispatch_namespace=namespace,
+            data={"operationType": "PLAN_EXECUTION"},
+        )
+        actions.update({PlatformAction.ACKNOWLEDGE_START, PlatformAction.READ_WORKER_DISPATCH})
     async with UnitOfWork(api) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
-        operation, _ = await OperationRepository(uow.session).create(new_operation(), spec())
+        operation, _ = await OperationRepository(uow.session).create(operation_spec, accepted)
         parent = await OperationAssignments(uow.session).register(
-            operation.id, namespace="fixture", actions=frozenset({PlatformAction.MATERIALIZE_PLAN_TASKS}),
+            operation.id, assignment_id=parent_id, namespace=namespace, actions=frozenset(actions),
             contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
         )
-    assert await prepare_assigned_start(api, parent, operation_type="PLAN_EXECUTION", namespace="fixture")
+    if native_source is None:
+        assert await prepare_assigned_start(api, parent, operation_type="PLAN_EXECUTION", namespace=namespace)
+    else:
+        workflow_run = await native_source.start(operation.id)
     async with UnitOfWork(api) as uow:
         await uow.with_tenant(ORG_A, PRJ_A)
-        parent_id = UUID(parent.assignment_id)
-        assert await OperationAssignments(uow.session).bind_run(parent_id, operation.id, workflow_run)
+        if native_source is None:
+            assert await OperationAssignments(uow.session).bind_run(parent_id, operation.id, workflow_run)
         operations = OperationRepository(uow.session)
         await operations.transition(operation, "QUEUED", spec("operation.queued"), workflow_id=workflow_id_for(operation.id))
         queued = await operations.get(operation.id)
         assert queued is not None
         await operations.transition(queued, "RUNNING", spec("operation.started"), started_at=utc_now())
         tasks = TaskRepository(uow.session)
-        epic = await tasks.create_epic(NewEpic(ORG_A, PRJ_A, "Checkpoint fixture", "ACTIVE"))
+        epic = existing_epic_id or await tasks.create_epic(NewEpic(ORG_A, PRJ_A, "Checkpoint fixture", "ACTIVE"))
         task = await tasks.create_task(NewTask(ORG_A, PRJ_A, operation.id, epic, "ANALYSIS", "Checkpoint", "READY", "MANAGER"))
         metadata = await RequirementVersionMetadataReader(uow.session).resolve(version_id, ORG_A, PRJ_A)
         context = await ContextRepository(uow.session).save(ContextManifest(ORG_A, PRJ_A, (

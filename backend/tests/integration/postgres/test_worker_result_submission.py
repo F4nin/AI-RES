@@ -19,6 +19,7 @@ from ai_res.db.cas import canonical_json
 from ai_res.db.session import UnitOfWork, create_session_factory
 from ai_res.modules.events.contract import EventContract
 from ai_res.modules.iam.platform_credentials import (
+    WORKER_CHECKPOINT_ACTIONS,
     PlatformCredentialLimits,
     PlatformCredentialVerifier,
     WorkerPlatformAction,
@@ -231,3 +232,96 @@ async def test_worker_result_submission_enforces_signed_attempt_scope_and_atomic
     with pytest.raises(ProblemError) as revoked:
         await submit(exact)
     assert revoked.value.code is ErrorCode.RESOURCE_NOT_FOUND
+
+
+async def test_checkpoint_finalize_uses_only_write_authority_after_projection(world, engine_for):  # noqa: F811
+    api = create_session_factory(engine_for("ai_res_api"))
+    worker = create_session_factory(engine_for("ai_res_worker_platform_api"))
+    store_action = WorkerPlatformAction.STORE_RESULT
+    dispatch, lease, digest, envelope = await _scenario(
+        world, api, additional_actions=(store_action,), output_hash=_OUTPUT.fingerprint(_OUTPUT_REF),
+    )
+    contracts = WorkerContracts.from_file(SCHEMA)
+    ttl = timedelta(seconds=30)
+    key = Ed25519PrivateKey.generate()
+    limits = PlatformCredentialLimits(ttl, timedelta(0), 4096, 2048)
+    issuer = WorkerPlatformCredentialIssuer(key, limits)
+    authority = WorkerInputAuthority(worker, PlatformCredentialVerifier([], limits, worker_keys=[key.public_key()]),
+                                     WorkerInputPolicy(api, policy_version="p1"), policy_timeout_seconds=1)
+    writer = WorkerResultSubmission(worker, authority, contracts, _OUTPUT, IdempotencyKeyRing("k1", {"k1": b"t" * 32}))
+    scope = {
+        "assignmentId": str(dispatch.assignment_id), "operationId": str(dispatch.operation_id),
+        "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
+    }
+
+    async def authorize(action, fields):
+        request = WorkerPlatformRequest(action, dispatch.worker_run_id, canonical_json(fields).encode())
+        token = issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=ttl, task_token_digest=digest)
+        transport = {"method": "POST", "path": request.path.encode(), "query": b""}
+        if action in WORKER_CHECKPOINT_ACTIONS:
+            authorized = await authority.authorize_checkpoint(action, dispatch.worker_run_id, token, request.body, **transport)
+        elif action is store_action:
+            authorized = await authority.authorize_result(dispatch.worker_run_id, token, request.body, **transport)
+        else:
+            authorized = await authority.authorize(dispatch.worker_run_id, token, request.body, **transport)
+        return authorized, request.body
+
+    async def project(status, event):
+        async with UnitOfWork(api) as uow:
+            await uow.with_tenant(ORG_A, PRJ_A)
+            runs = WorkerRunRepository(uow.session)
+            run = await runs.get(dispatch.worker_run_id)
+            assert run is not None
+            await runs.transition(run, status, spec(event))
+
+    async with UnitOfWork(api) as uow:
+        await uow.with_tenant(ORG_A, PRJ_A)
+        await record_worker_result_input_scope(uow.session, dispatch, contracts, envelope)
+        runs = WorkerRunRepository(uow.session)
+        waiting = await runs.get(dispatch.worker_run_id)
+        assert waiting is not None
+        await uow.session.execute(text("""
+            SELECT set_config('app.revalidated_worker_dispatch_lease',:lease,true),
+                   set_config('app.worker_start_assignment',:assignment,true),
+                   set_config('app.worker_start_token_digest',:digest,true)
+        """), {"lease": str(lease), "assignment": str(dispatch.assignment_id), "digest": digest.hex()})
+        await runs.start(waiting, dispatch.readiness_evaluation_id, spec("worker_run.started"))
+        starting = await runs.get(dispatch.worker_run_id)
+        assert starting is not None
+        await runs.transition(starting, "RUNNING", spec("worker_run.resumed"))
+
+    result = valid_result(starting)
+    result["findings"][0]["evidenceRefs"] = envelope["inputRefs"]
+    submission = scope | {"idempotencyKey": "checkpoint-finalization", "result": result}
+    result_id = await writer.execute(*(await authorize(store_action, submission)))
+    write_actions = (WorkerPlatformAction.CHECKPOINT_WRITE, WorkerPlatformAction.CHECKPOINT_PENDING_WRITES)
+    read_actions = (WorkerPlatformAction.CHECKPOINT_READ, WorkerPlatformAction.CHECKPOINT_LIST, WorkerPlatformAction.READ_INPUT)
+    for status, event in (
+        ("RESULT_SUBMITTED", None), ("VALIDATING", "worker_run.validation_completed"), ("REVIEW_PENDING", "worker_run.review_requested"),
+    ):
+        if event is not None:
+            await project(status, event)
+        for action in write_actions:
+            proof, body = await authorize(action, scope)
+            assert proof.existing_result_id == result_id
+            async with UnitOfWork(worker) as uow:
+                assert await authority.lock_resume(uow.session, proof, action=action, body=body) == proof
+        if status == "RESULT_SUBMITTED":
+            for action in read_actions:
+                resume, _ = await authorize(action, scope)
+                assert resume.existing_result_id == result_id
+        else:
+            for action in (*read_actions, store_action):
+                with pytest.raises(ProblemError) as denied:
+                    await authorize(action, submission if action is store_action else scope)
+                assert denied.value.code is ErrorCode.RESOURCE_NOT_FOUND
+
+    await project("QA_PENDING", "worker_run.qa_requested")
+    for action in write_actions:
+        with pytest.raises(ProblemError) as terminal_scope:
+            await authorize(action, scope)
+        assert terminal_scope.value.code is ErrorCode.RESOURCE_NOT_FOUND
+    async with UnitOfWork(worker) as uow:
+        with pytest.raises(ProblemError) as stale:
+            await authority.lock_resume(uow.session, proof, action=proof.action, body=body)
+        assert stale.value.code is ErrorCode.RESOURCE_NOT_FOUND

@@ -9,15 +9,20 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.application.context import context_resources_current
 from ai_res.application.plan_completeness import load_plan_completeness
+from ai_res.application.plan_primary_preparation import load_plan_rework_preparation_event
+from ai_res.application.worker_coordination_authority import CoordinationRunScope, coordination_run_purpose, lock_coordination_source
+from ai_res.application.worker_handoff_transfer import confirm_handoff_execution
 from ai_res.application.worker_qa_input import build_blind_first_qa_envelope
 from ai_res.application.worker_result_input_scope import (
+    CoordinationWorkerInputForAdmission,
     PrimaryWorkerInputForAdmission,
     WorkerInputForAdmission,
+    build_coordination_worker_envelope,
     build_primary_worker_envelope,
     record_worker_result_input_scope,
 )
@@ -30,10 +35,10 @@ from ai_res.modules.events.envelope import DOMAIN_DESTINATION
 from ai_res.modules.iam.platform_credentials import PlatformAction
 from ai_res.modules.readiness.gate import CheckCode, CheckResult, Verdict
 from ai_res.modules.readiness.repository import ReadinessRepository
-from ai_res.modules.readiness.snapshot import GateSnapshot, ManagerAssessment, SemanticOutcome, evaluate_snapshot, revalidate_snapshot
+from ai_res.modules.readiness.snapshot import GateSnapshot, ManagerAssessment, SemanticOutcome, SnapshotEvaluation, evaluate_snapshot, revalidate_snapshot
 from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanSnapshot
 from ai_res.modules.worker_runs.repository import WorkerRunRepository
-from ai_res.orchestration.contracts import PLAN_EXECUTION_WORKFLOW, PLAN_WORKFLOW_CONTRACT_VERSION
+from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, PLAN_EXECUTION_WORKFLOW, PLAN_WORKFLOW_CONTRACT_VERSION
 from ai_res.orchestration.worker_execution import WorkerDispatch
 from ai_res.platform.ids import new_id
 from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision
@@ -75,12 +80,13 @@ async def load_bound_gate_plan_item(
         SELECT execution.plan_version_id, v.content_hash, v.snapshot, item.item_id, d.approved_items
         FROM work.plan_executions execution
         JOIN work.plan_versions v ON v.id=execution.plan_version_id
-        JOIN work.plans p ON p.id=v.plan_id AND p.epic_id=:epic
+        JOIN work.plans p ON p.id=v.plan_id AND p.epic_id=:epic AND p.last_version=v.version_number
         JOIN governance.plan_version_decisions d ON d.id=execution.decision_id
             AND d.plan_version_id=v.id AND d.content_hash=v.content_hash AND d.decision='APPROVE'
         JOIN work.plan_item_tasks item ON item.operation_id=execution.operation_id
             AND item.task_id=:task AND item.item_id=ANY(d.approved_items)
         WHERE execution.operation_id=:operation AND execution.organization_id=:org AND execution.project_id=:project
+        FOR SHARE OF p
     """), scope)).one_or_none()
     if plan is None:
         if operation_type == "PLAN_EXECUTION" or (task.plan_version_id, task.plan_item_id, task.plan_hash) != (None, None, None):
@@ -133,7 +139,13 @@ async def load_primary_manager_assessment(
         raise _stale_evaluation()
     task = snapshot.task
     evidence = (await session.execute(text("""
-        SELECT evidence.decision,evidence.policy_version,evidence.assignment_id,assignment.revoked_at,assignment.start_admitted
+        SELECT evidence.decision,evidence.policy_version,evidence.assignment_id,assignment.revoked_at,assignment.start_admitted,
+               (CAST(:handoff AS uuid) IS NULL OR ('plan.read_worker_readiness_input'=ANY(assignment.allowed_actions) AND EXISTS (
+                   SELECT 1 FROM agents.worker_coordination_manager_decisions reservation
+                   WHERE (reservation.organization_id,reservation.project_id,reservation.approved_child_run_id,reservation.id,reservation.manager_id)=
+                         (evidence.organization_id,evidence.project_id,:run,:handoff,evidence.assignment_id)
+                     AND evidence.recorded_at>reservation.decided_at
+               ))) AS current_for_handoff
         FROM governance.plan_worker_readiness_decisions evidence
         JOIN platform.operation_execution_assignments assignment
           ON (assignment.organization_id,assignment.project_id,assignment.id,assignment.operation_id,assignment.workflow_run_id)=
@@ -142,12 +154,14 @@ async def load_primary_manager_assessment(
               (:org,:project,:operation,:item)
         ORDER BY evidence.ordinal DESC LIMIT 1
     """), {"org": snapshot.organization_id, "project": snapshot.project_id,
-           "operation": snapshot.operation_id, "item": task.plan_item_id})).one_or_none()
+           "operation": snapshot.operation_id, "item": task.plan_item_id, "handoff": snapshot.handoff_decision_id,
+           "run": snapshot.worker_run_id})).one_or_none()
     if evidence is None:
         if required:
             raise _stale_evaluation()
         return None
-    if (evidence.revoked_at is not None or not evidence.start_admitted or evidence.policy_version != snapshot.policy_engine_version
+    if (evidence.revoked_at is not None or not evidence.start_admitted or not evidence.current_for_handoff
+            or evidence.policy_version != snapshot.policy_engine_version
             or (operation_assignment_id is not None and evidence.assignment_id != operation_assignment_id)):
         raise _stale_evaluation()
     try:
@@ -211,33 +225,64 @@ async def issue_dispatch_lease(
     The caller supplies the configured lease lifetime and the earliest current
     authority expiry. Dispatch consumes the returned identity on the protected path.
     """
+    current = _evaluate_dispatch(snapshot, checks, manager, lifetime, authority_expires_at)
+    runtime_purpose = await _lock_current_worker_runtime(session, snapshot, runtime_managed_versions)
+    return await _issue_dispatch_lease(
+        session, evaluation_id, snapshot=snapshot, manager=manager, output_contracts=output_contracts,
+        lifetime=lifetime, authority_expires_at=authority_expires_at, current=current, runtime_purpose=runtime_purpose,
+    )
+
+
+def _evaluate_dispatch(
+    snapshot: GateSnapshot, checks: Iterable[CheckResult], manager: ManagerAssessment | None,
+    lifetime: timedelta, authority_expires_at: datetime,
+) -> SnapshotEvaluation:
     if lifetime <= timedelta(0) or authority_expires_at.utcoffset() != timedelta(0):
         raise ValueError("readiness lease requires positive configuration and a UTC authority expiry")
     current = evaluate_snapshot(snapshot, checks, manager)
     if current.assessment.outcome != "READY":
         raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Current readiness checks deny dispatch.")
-    if snapshot.runtime_readiness_hash is not None:
-        # Lock current model/definition before parent/run locks, then hold the
-        # current configured compatibility through this final admission UoW.
-        from ai_res.application.worker_dispatch import WorkerGrantScope
-        from ai_res.application.worker_runtime_readiness import load_worker_runtime_readiness
-        binding = (await session.execute(text("""
-            SELECT g.scope_snapshot,CASE WHEN w.derivation_reason='INDEPENDENT_REVIEW' THEN 'INDEPENDENT_QA' ELSE 'PRIMARY' END AS purpose
-            FROM execution.worker_run_grants g JOIN agents.worker_runs w
-              ON (w.organization_id,w.project_id,w.id)=(g.organization_id,g.project_id,g.worker_run_id)
-            WHERE (g.organization_id,g.project_id,g.worker_run_id,g.id)=(:org,:project,:run,:grant)
-              AND encode(g.scope_hash,'hex')=:hash AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
-        """), {"org": snapshot.organization_id, "project": snapshot.project_id, "run": snapshot.worker_run_id,
-               "grant": None if snapshot.worker_grant is None else snapshot.worker_grant.id,
-               "hash": snapshot.grant_set_hash})).one_or_none()
-        if binding is None:
-            raise _stale_evaluation()
-        runtime = await load_worker_runtime_readiness(
-            session, definition_version_id=snapshot.definition_version_id, scope=WorkerGrantScope.model_validate(binding.scope_snapshot),
-            run_purpose=binding.purpose, managed_versions=runtime_managed_versions,
-        )
-        if not runtime.ready or runtime.snapshot_hash != snapshot.runtime_readiness_hash:
-            raise _stale_evaluation()
+    return current
+
+
+async def _lock_current_worker_runtime(
+    session: AsyncSession, snapshot: GateSnapshot, runtime_managed_versions: ManagedVersions | None,
+) -> str | None:
+    if snapshot.runtime_readiness_hash is None:
+        return None
+    # Lock current model/definition before parent/run locks, then hold the
+    # current configured compatibility through this final admission UoW.
+    from ai_res.application.worker_dispatch import WorkerGrantScope
+    from ai_res.application.worker_runtime_readiness import load_worker_runtime_readiness
+    binding = (await session.execute(text("""
+        SELECT g.scope_snapshot,CASE WHEN w.derivation_reason='INDEPENDENT_REVIEW' THEN 'INDEPENDENT_QA' ELSE 'PRIMARY' END AS purpose
+        FROM execution.worker_run_grants g JOIN agents.worker_runs w
+          ON (w.organization_id,w.project_id,w.id)=(g.organization_id,g.project_id,g.worker_run_id)
+        WHERE (g.organization_id,g.project_id,g.worker_run_id,g.id)=(:org,:project,:run,:grant)
+          AND encode(g.scope_hash,'hex')=:hash AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
+    """), {"org": snapshot.organization_id, "project": snapshot.project_id, "run": snapshot.worker_run_id,
+           "grant": None if snapshot.worker_grant is None else snapshot.worker_grant.id,
+           "hash": snapshot.grant_set_hash})).one_or_none()
+    if binding is None:
+        raise _stale_evaluation()
+    runtime_purpose = await coordination_run_purpose(
+        session, organization_id=snapshot.organization_id, project_id=snapshot.project_id, worker_run_id=snapshot.worker_run_id,
+        handoff_decision_id=snapshot.handoff_decision_id,
+    ) or str(binding.purpose)
+    runtime = await load_worker_runtime_readiness(
+        session, definition_version_id=snapshot.definition_version_id, scope=WorkerGrantScope.model_validate(binding.scope_snapshot),
+        run_purpose=runtime_purpose, managed_versions=runtime_managed_versions,
+    )
+    if not runtime.ready or runtime.snapshot_hash != snapshot.runtime_readiness_hash:
+        raise _stale_evaluation()
+    return runtime_purpose
+
+
+async def _issue_dispatch_lease(
+    session: AsyncSession, evaluation_id: UUID, *, snapshot: GateSnapshot, manager: ManagerAssessment | None,
+    output_contracts: WorkerOutputContracts, lifetime: timedelta, authority_expires_at: datetime,
+    current: SnapshotEvaluation, runtime_purpose: str | None,
+) -> DispatchLease:
     # Obtain the Operation lock before Task/Run locks, as in creation and cancellation.
     operation = (await session.execute(text("""
         SELECT o.operation_type, EXISTS (
@@ -265,13 +310,13 @@ async def issue_dispatch_lease(
         SELECT pg_advisory_xact_lock_shared(hashtextextended('ai_res.worker_definition_lifecycle:' || CAST(:definition AS text), 0))
     """), {"definition": snapshot.definition_version_id})
     current_gate = (await session.execute(text("""
-        SELECT t.epic_id,w.deadline_at,d.output_contract_version,d.output_schema_id,d.output_schema_version,
-            (w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL AND NOT EXISTS (
-                SELECT 1 FROM agents.worker_coordination_executions binding
-                WHERE (binding.organization_id,binding.project_id,binding.child_worker_run_id)=(w.organization_id,w.project_id,w.id)
-            )) AS primary_run
+        SELECT t.epic_id,w.deadline_at,d.output_contract_version,d.output_schema_id,d.output_schema_version,w.derivation_reason,
+            (w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL AND binding.child_worker_run_id IS NULL) AS primary_run,
+            binding.child_worker_run_id IS NOT NULL AS coordination_run
         FROM agents.worker_runs w JOIN work.tasks t ON t.id=w.task_id AND t.operation_id=w.operation_id
         JOIN agents.worker_definition_versions d ON d.id=w.worker_definition_version_id
+        LEFT JOIN agents.worker_coordination_executions binding ON
+            (binding.organization_id,binding.project_id,binding.child_worker_run_id)=(w.organization_id,w.project_id,w.id)
         JOIN execution.readiness_evaluations e ON e.worker_run_id=w.id AND e.id=w.latest_readiness_evaluation_id
         JOIN execution.readiness_event_streams history ON history.id=e.id
         JOIN context.context_package_versions cv ON cv.id=w.context_package_version_id
@@ -293,6 +338,8 @@ async def issue_dispatch_lease(
           AND e.id=:evaluation AND e.snapshot_hash=:hash AND e.evaluation_status='COMPLETED' AND e.gate_outcome='READY'
           AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluations next
                           WHERE next.worker_run_id=w.id AND next.evaluation_number>e.evaluation_number)
+          AND NOT EXISTS (SELECT 1 FROM execution.readiness_evaluation_events stale
+                          WHERE stale.evaluation_id=e.id AND stale.event_type='readiness_evaluation.stale')
         FOR NO KEY UPDATE OF w FOR SHARE OF t
     """), {
         "operation": snapshot.operation_id, "org": snapshot.organization_id, "project": snapshot.project_id,
@@ -303,6 +350,16 @@ async def issue_dispatch_lease(
     })).one_or_none()
     if current_gate is None:
         raise _stale_evaluation()
+    coordinated_purpose = await coordination_run_purpose(
+        session, organization_id=snapshot.organization_id, project_id=snapshot.project_id, worker_run_id=snapshot.worker_run_id,
+        handoff_decision_id=snapshot.handoff_decision_id,
+    )
+    if coordinated_purpose != snapshot.coordination_run_purpose:
+        raise _stale_evaluation()
+    if coordinated_purpose is not None or runtime_purpose is not None:
+        current_purpose = coordinated_purpose or ("INDEPENDENT_QA" if current_gate.derivation_reason == "INDEPENDENT_REVIEW" else "PRIMARY")
+        if current_purpose != runtime_purpose:
+            raise _stale_evaluation()
     if operation.requires_worker_grant:
         recorded = await ReadinessRepository(session).load_ready_gate(snapshot.worker_run_id, evaluation_id)
         if recorded is None or not revalidate_snapshot(recorded.evaluation, current):
@@ -311,14 +368,24 @@ async def issue_dispatch_lease(
         context = await ContextRepository(session).load(
             snapshot.organization_id, snapshot.project_id, snapshot.task.context_package_version_id,
         )
+        guarded_context = operation.requires_worker_grant or current_gate.coordination_run
+        if guarded_context and not await context_resources_current(session, context, lock=True):
+            raise _stale_evaluation()
         if operation.requires_worker_grant:
             evidence = {item.ref.version_id for item in context.manifest.items}
-            if manager is None or not set(manager.evidence_refs) <= evidence or not await context_resources_current(session, context, lock=True):
+            if manager is None or not set(manager.evidence_refs) <= evidence:
                 raise _stale_evaluation()
             if current_gate.primary_run or operation.requires_signed_manager:
                 recorded_manager = await load_primary_manager_assessment(session, snapshot, required=operation.requires_signed_manager)
                 if recorded_manager is not None and (
                     recorded_manager.outcome != manager.outcome or set(recorded_manager.evidence_refs) != set(manager.evidence_refs)
+                ):
+                    raise _stale_evaluation()
+                if operation.requires_signed_manager and current_gate.derivation_reason == "REWORK" and (
+                    recorded_manager is None or await load_plan_rework_preparation_event(
+                        session, organization_id=snapshot.organization_id, project_id=snapshot.project_id,
+                        worker_run_id=snapshot.worker_run_id, decision_id=recorded_manager.id,
+                    ) is None
                 ):
                     raise _stale_evaluation()
     except ProblemError as error:
@@ -398,11 +465,126 @@ async def _assigned_workflow(
     return row.workflow_id, row.workflow_run_id
 
 
+async def _lock_coordination_start(
+    session: AsyncSession, scheduled: DispatchLease, snapshot: GateSnapshot, *, allow_handoff: bool,
+) -> datetime | None:
+    """Pin source authority before taking the child Operation and Run locks."""
+    params = {"org": snapshot.organization_id, "project": snapshot.project_id, "run": snapshot.worker_run_id,
+              "evaluation": scheduled.evaluation_id, "lease": scheduled.id}
+    binding = (await session.execute(text("""
+        SELECT b.policy_expires_at, b.parent_worker_run_id, b.child_grant_id, b.child_grant_scope_hash, b.run_purpose, b.handoff_disposition_ref,
+               r.source_grant_id, source.operation_id, m.manager_id
+        FROM agents.worker_coordination_executions b
+        JOIN agents.worker_coordination_requests r
+          ON (r.organization_id,r.project_id,r.source_worker_run_id,r.id)=
+             (b.organization_id,b.project_id,b.parent_worker_run_id,b.coordination_request_id)
+        JOIN agents.worker_coordination_manager_decisions m ON m.id=b.manager_decision_id
+        JOIN agents.worker_runs source ON source.id=b.parent_worker_run_id
+        WHERE (b.organization_id,b.project_id,b.child_worker_run_id,b.child_evaluation_id,b.child_lease_id)=
+              (:org,:project,:run,:evaluation,:lease)
+    """), params)).one_or_none()
+    if binding is None:
+        return None
+    grant = snapshot.worker_grant
+    denied = ProblemError(ErrorCode.ACCESS_DENIED, "Current coordination execution authority required.")
+    if binding.run_purpose == "HANDOFF" and (
+        not allow_handoff or snapshot.handoff_decision_id is None or snapshot.handoff_decision_id != binding.handoff_disposition_ref
+        or snapshot.operation_id != binding.operation_id
+    ):
+        raise denied
+    if grant is None or (grant.id, grant.scope_hash) != (binding.child_grant_id, bytes(binding.child_grant_scope_hash).hex()):
+        raise denied
+    source = params | {"source": binding.parent_worker_run_id, "source_grant": binding.source_grant_id,
+                       "operation": binding.operation_id, "manager": binding.manager_id}
+    assignment = await session.scalar(text("""
+        SELECT p.id
+        FROM platform.operation_execution_assignments p
+        JOIN agents.worker_runs w ON (w.organization_id,w.project_id,w.operation_id,w.workflow_id,w.workflow_run_id)=
+            (p.organization_id,p.project_id,p.operation_id,p.workflow_id,p.workflow_run_id::text)
+        JOIN platform.worker_dispatch_assignments d ON
+            (d.operation_assignment_id,d.worker_run_id,d.evaluation_id,d.grant_id)=
+            (p.id,w.id,w.started_with_readiness_evaluation_id,:source_grant)
+        WHERE (p.organization_id,p.project_id,p.operation_id,p.id,w.id)=(:org,:project,:operation,:manager,:source)
+          AND (p.workflow_type,p.workflow_contract_version,p.task_queue)=(:workflow_type,:major,:queue)
+          AND p.start_admitted AND p.revoked_at IS NULL AND :decision_action=ANY(p.allowed_actions)
+        FOR SHARE OF p
+    """), source | {"workflow_type": PLAN_EXECUTION_WORKFLOW, "major": PLAN_WORKFLOW_CONTRACT_VERSION,
+                    "queue": MANAGER_TASK_QUEUE, "decision_action": PlatformAction.RECORD_COORDINATION_DECISION.value})
+    if assignment is None:
+        raise denied
+    # Acquire both Operation locks before either Run. A concurrent binder
+    # can already hold a source-side lock, so contention defers this start.
+    operation_ids = {binding.operation_id, snapshot.operation_id}
+    try:
+        operations = (await session.scalars(text("""
+            SELECT id FROM operations.operations
+            WHERE (organization_id,project_id)=(:org,:project) AND id=ANY(CAST(:operations AS uuid[])) AND status='RUNNING'
+            ORDER BY id FOR NO KEY UPDATE NOWAIT
+        """), source | {"operations": sorted(operation_ids)})).all()
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "The coordination Operation is busy.") from None
+    if set(operations) != operation_ids or not isinstance(binding.policy_expires_at, datetime):
+        raise denied
+    _, source_expires = await lock_coordination_source(session, CoordinationRunScope(
+        snapshot.organization_id, snapshot.project_id, binding.operation_id, binding.parent_worker_run_id, binding.source_grant_id,
+    ))
+    return min(binding.policy_expires_at, source_expires)
+
+
+async def _check_coordination_start(
+    session: AsyncSession, snapshot: GateSnapshot, expires_at: datetime | None, *, has_native_input: bool,
+) -> None:
+    """Check reservations after locking the child so a concurrent approval cannot be missed."""
+    live = await session.scalar(text("""
+        SELECT CASE WHEN CAST(:expires AS timestamptz) IS NULL THEN NOT EXISTS (
+            SELECT 1 FROM agents.worker_coordination_manager_decisions m
+            WHERE (m.organization_id,m.project_id,m.approved_child_run_id)=(:org,:project,:run)
+        ) ELSE NOT :has_native_input AND EXISTS (
+            SELECT 1 FROM execution.worker_run_grants g
+            WHERE (g.organization_id,g.project_id,g.worker_run_id,g.id)=(:org,:project,:run,:grant)
+              AND g.revoked_at IS NULL AND encode(g.scope_hash,'hex')=:grant_hash
+              AND least(g.expires_at,CAST(:expires AS timestamptz))>clock_timestamp()
+            FOR SHARE OF g
+        ) END
+    """), {"org": snapshot.organization_id, "project": snapshot.project_id, "run": snapshot.worker_run_id,
+           "grant": snapshot.worker_grant.id if snapshot.worker_grant else None,
+           "grant_hash": snapshot.worker_grant.scope_hash if snapshot.worker_grant else None,
+           "expires": expires_at, "has_native_input": has_native_input})
+    if not live:
+        raise ProblemError(ErrorCode.ACCESS_DENIED, "Current coordination execution authority required.")
+
+
+async def revalidate_worker_start_lease(
+    session: AsyncSession, scheduled: DispatchLease, *, snapshot: GateSnapshot, checks: Iterable[CheckResult],
+    manager: ManagerAssessment | None, output_contracts: WorkerOutputContracts, lifetime: timedelta, authority_expires_at: datetime,
+    runtime_managed_versions: ManagedVersions | None, has_native_input: bool, coordinated_input: bool,
+) -> tuple[DispatchLease, datetime | None]:
+    if scheduled.worker_run_id != snapshot.worker_run_id:
+        raise _stale_evaluation()
+    current = _evaluate_dispatch(snapshot, checks, manager, lifetime, authority_expires_at)
+    runtime_purpose = await _lock_current_worker_runtime(session, snapshot, runtime_managed_versions)
+    coordination_expires = await _lock_coordination_start(
+        session, scheduled, snapshot, allow_handoff=has_native_input and coordinated_input,
+    )
+    revalidated = await _issue_dispatch_lease(
+        session, scheduled.evaluation_id, snapshot=snapshot, manager=manager, output_contracts=output_contracts,
+        lifetime=lifetime, authority_expires_at=authority_expires_at, current=current, runtime_purpose=runtime_purpose,
+    )
+    if revalidated != scheduled:
+        raise _stale_evaluation()
+    if coordinated_input and coordination_expires is None:
+        raise ProblemError(ErrorCode.ACCESS_DENIED, "Current coordination execution authority required.")
+    await _check_coordination_start(session, snapshot, coordination_expires, has_native_input=has_native_input and not coordinated_input)
+    return revalidated, coordination_expires
+
+
 async def start_worker_run(
     session: AsyncSession, scheduled: DispatchLease, *, snapshot: GateSnapshot, checks: Iterable[CheckResult],
     manager: ManagerAssessment | None, output_contracts: WorkerOutputContracts, lifetime: timedelta,
     authority_expires_at: datetime, correlation_id: UUID, issuance: WorkerStartProof | None = None,
-    worker_input: WorkerInputForAdmission | PrimaryWorkerInputForAdmission | None = None,
+    worker_input: WorkerInputForAdmission | PrimaryWorkerInputForAdmission | CoordinationWorkerInputForAdmission | None = None,
     runtime_managed_versions: ManagedVersions | None = None,
 ) -> dict[str, Any] | None:
     """Bind the first start to fresh checks. The admitted input is usable only after commit."""
@@ -415,13 +597,12 @@ async def start_worker_run(
         ))
         if admission is not None:
             raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Start one WorkerRun per transaction.")
-        revalidated = await issue_dispatch_lease(
-            session, scheduled.evaluation_id, snapshot=snapshot, checks=checks, manager=manager,
-            output_contracts=output_contracts, lifetime=lifetime, authority_expires_at=authority_expires_at,
-            runtime_managed_versions=runtime_managed_versions,
+        revalidated, _ = await revalidate_worker_start_lease(
+            session, scheduled, snapshot=snapshot, checks=checks, manager=manager, output_contracts=output_contracts,
+            lifetime=lifetime, authority_expires_at=authority_expires_at, runtime_managed_versions=runtime_managed_versions,
+            has_native_input=worker_input is not None or issuance is not None,
+            coordinated_input=isinstance(worker_input, CoordinationWorkerInputForAdmission),
         )
-        if revalidated != scheduled:
-            raise _stale_evaluation()
         if worker_input is not None:
             dispatch = worker_input.dispatch
             if issuance is None or (dispatch.worker_run_id, dispatch.readiness_evaluation_id, dispatch.assignment_id) != (
@@ -431,6 +612,8 @@ async def start_worker_run(
             envelope: Mapping[str, Any] | None
             if isinstance(worker_input, PrimaryWorkerInputForAdmission):
                 envelope = await build_primary_worker_envelope(session, worker_input, snapshot)
+            elif isinstance(worker_input, CoordinationWorkerInputForAdmission):
+                envelope = await build_coordination_worker_envelope(session, worker_input, snapshot)
             else:
                 envelope = worker_input.envelope
                 if envelope is None or envelope.get("runPurpose") == "INDEPENDENT_QA":
@@ -469,13 +652,18 @@ async def start_worker_run(
                     "workflowId": workflow_id, "workflowRunId": str(workflow_run_id),
                     "workerDefinitionVersionId": str(run.worker_definition_version_id),
                 }
-                await runs.confirm_first_execution(
-                    run, revalidated.evaluation_id, EventSpec(
-                        "worker_run.started", 1, "SYSTEM", correlation_id, (DOMAIN_DESTINATION,),
-                        from_status=run.status, to_status="RUNNING", data=confirmed_details,
-                    ),
-                    workflow_id=workflow_id, workflow_run_id=workflow_run_id,
+                start = EventSpec(
+                    "worker_run.started", 1, "SYSTEM", correlation_id, (DOMAIN_DESTINATION,),
+                    from_status=run.status, to_status="RUNNING", data=confirmed_details,
                 )
+                if snapshot.coordination_run_purpose == "HANDOFF":
+                    await confirm_handoff_execution(
+                        session, run, worker_input.dispatch, start, workflow_id=workflow_id, workflow_run_id=workflow_run_id,
+                    )
+                else:
+                    await runs.confirm_first_execution(
+                        run, revalidated.evaluation_id, start, workflow_id=workflow_id, workflow_run_id=workflow_run_id,
+                    )
                 details = confirmed_details
         except IntegrityError as error:
             constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.application.context import context_resources_current, worker_context_resources
 from ai_res.application.plan_execution import is_plan_materialization_wait, lock_plan_worker_assignment
+from ai_res.application.plan_primary_preparation import load_plan_rework_preparation_event
 from ai_res.application.readiness import record_current_evaluation
 from ai_res.application.readiness_dispatch import (
     DispatchLease,
@@ -21,6 +22,7 @@ from ai_res.application.readiness_dispatch import (
     load_primary_manager_assessment,
     locked_task_predecessors_complete,
 )
+from ai_res.application.worker_coordination_authority import coordination_run_purpose
 from ai_res.db.cas import canonical_json
 from ai_res.llm.observed_identity import ManagedVersions
 from ai_res.modules.audit.writer import SqlAuditWriter
@@ -223,6 +225,7 @@ async def record_plan_worker_dispatch(
     lifetime: timedelta, authority_expires_at: datetime, correlation_id: UUID, requested_at: datetime,
     previous_blocked_evaluation_id: UUID | None = None,
     previous_prepared_error_evaluation_id: UUID | None = None,
+    previous_expired_evaluation_id: UUID | None = None,
     runtime_managed_versions: ManagedVersions | None = None,
 ) -> tuple[UUID, WorkerDispatch | None]:
     """Record an initial or retried Plan PRIMARY/assigned independent-QA Gate.
@@ -234,11 +237,12 @@ async def record_plan_worker_dispatch(
     """
     retry = previous_blocked_evaluation_id is not None
     retry_error = previous_prepared_error_evaluation_id is not None
-    if (retry and retry_error or ((retry or retry_error) and evaluation.evaluation_number < 2)
-            or (not retry and not retry_error and evaluation.evaluation_number != 1)):
+    refresh = previous_expired_evaluation_id is not None
+    retries = sum((retry, retry_error, refresh))
+    if retries > 1 or (evaluation.evaluation_number < 2 if retries else evaluation.evaluation_number != 1):
         raise ProblemError(ErrorCode.AGGREGATE_VERSION_CONFLICT, "The readiness evaluation number does not match the command.")
-    if retry and evaluation.evaluation_status != "COMPLETED":
-        raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Reopening a blocked WorkerRun requires a completed assessment.")
+    if (retry or refresh) and evaluation.evaluation_status != "COMPLETED":
+        raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Replacing a blocked or expired evaluation requires a completed assessment.")
     async with session.begin_nested():
         operations = OperationRepository(session)
         operation = await operations.get(snapshot.operation_id)
@@ -267,7 +271,7 @@ async def record_plan_worker_dispatch(
             SELECT pg_advisory_xact_lock_shared(hashtextextended('ai_res.worker_definition_lifecycle:' || CAST(:definition AS text),0))
         """), {"definition": snapshot.definition_version_id})
         primary = (await session.execute(text("""
-            SELECT w.status,t.epic_id,t.title,t.description,t.task_type,t.acceptance_criteria,
+            SELECT w.status,w.derivation_reason,t.epic_id,t.title,t.description,t.task_type,t.acceptance_criteria,t.derived_from_task_id,
                 (definition.status='ACTIVE' AND definition.input_contract_version=w.input_contract_version
                     AND definition.output_contract_version=w.output_contract_version) AS definition_available,
                 definition.acceptance_schema <> '{}'::jsonb AS acceptance_schema_available
@@ -291,7 +295,8 @@ async def record_plan_worker_dispatch(
               AND ((w.derivation_reason IS NULL AND w.derived_from_worker_run_id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM agents.worker_coordination_executions binding
                     WHERE (binding.organization_id,binding.project_id,binding.child_worker_run_id)=(w.organization_id,w.project_id,w.id)))
-                OR (w.derivation_reason='INDEPENDENT_REVIEW' AND EXISTS (
+                OR (w.derivation_reason='REWORK' AND :running AND (w.status='PREPARING' OR :retry))
+                OR (NOT :refresh AND w.derivation_reason='INDEPENDENT_REVIEW' AND EXISTS (
                     SELECT 1 FROM governance.worker_result_reviews review
                     JOIN agents.worker_runs source ON (source.organization_id,source.project_id,source.id)=
                         (review.organization_id,review.project_id,review.source_worker_run_id)
@@ -313,23 +318,69 @@ async def record_plan_worker_dispatch(
             "run": snapshot.worker_run_id, "task": task.task_id, "task_version": task.task_version,
             "context": task.context_package_version_id, "definition": snapshot.definition_version_id,
             "plan": task.plan_version_id, "plan_hash": bytes.fromhex(task.plan_hash) if task.plan_hash is not None else None,
-            "item": task.plan_item_id, "status": "BLOCKED" if retry else "WAITING_FOR_GATE", "initial": not (retry or retry_error),
+            "item": task.plan_item_id, "status": "BLOCKED" if retry else "WAITING_FOR_GATE", "initial": not retries,
+            "running": not waiting, "retry": bool(retries), "refresh": refresh,
         })).one_or_none()
         if primary is None:
             raise ProblemError(ErrorCode.VERSION_CONFLICT, "The primary Worker readiness scope changed.")
+        plan_item = await load_bound_gate_plan_item(
+            session, snapshot, epic_id=primary.epic_id, operation_type=operation.operation_type,
+        )
+        if plan_item is None:
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The primary Worker requires an approved PlanItem.")
+        origin = plan_item.delegated_coordination if primary.derivation_reason is None else None
+        if origin is not None and (origin.source_task_id is None or origin.source_task_id != primary.derived_from_task_id):
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The approved delegated task lineage changed.")
+        coordination_purpose = await coordination_run_purpose(
+            session, organization_id=snapshot.organization_id, project_id=snapshot.project_id, worker_run_id=snapshot.worker_run_id,
+            handoff_decision_id=snapshot.handoff_decision_id, delegated_origin=origin,
+        )
+        if coordination_purpose != snapshot.coordination_run_purpose or (
+            coordination_purpose is not None and (
+                primary.derivation_reason is not None or (waiting and origin is None and coordination_purpose != "CONSULTATION")
+            )
+        ) or (primary.derivation_reason is None and primary.derived_from_task_id is not None and origin is None):
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The Worker coordination reservation changed.")
         from_preparation = primary.status == "PREPARING" or retry_error
         manager = await load_primary_manager_assessment(
             session, snapshot, required=True, operation_assignment_id=operation_assignment_id,
         )
         if manager is None:
             raise ProblemError(ErrorCode.VERSION_CONFLICT, "The signed Manager readiness decision is unavailable.")
+        if primary.derivation_reason == "REWORK" and await load_plan_rework_preparation_event(
+            session, organization_id=snapshot.organization_id, project_id=snapshot.project_id, worker_run_id=snapshot.worker_run_id,
+            decision_id=manager.id, require_current=not retries,
+        ) is None:
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The prepared rework authority is unavailable.")
         snapshot = replace(snapshot, manager_assessment_id=manager.id)
+        if refresh and (waiting or not await session.scalar(text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM agents.worker_runs w
+                    JOIN execution.readiness_evaluations e ON (e.worker_run_id,e.id)=(w.id,w.latest_readiness_evaluation_id)
+                    JOIN execution.readiness_dispatch_leases lease ON (lease.worker_run_id,lease.evaluation_id)=(w.id,e.id)
+                    LEFT JOIN platform.worker_dispatch_assignments a ON (a.worker_run_id,a.evaluation_id)=(w.id,e.id)
+                    WHERE w.id=:run AND e.id=:previous AND (
+                        (NOT :handoff AND a.operation_assignment_id=:assignment)
+                        OR (:handoff AND a.id IS NULL AND e.ready_snapshot#>>'{snapshot,handoff_decision_id}'=:decision
+                            AND e.ready_snapshot#>>'{snapshot,coordination_run_purpose}'='HANDOFF')
+                    )
+                      AND (e.evaluation_status,e.gate_outcome)=('COMPLETED','READY') AND lease.expires_at<=clock_timestamp()
+                      AND (e.task_version,e.plan_version_id,e.worker_definition_version_id,e.context_package_version_id)=
+                          (:task_version,:plan,:definition,:context)
+                      AND (e.output_contract_version,e.budget_profile_version,e.grant_snapshot_ref)=
+                          (:output,:budget,CAST(:grant AS jsonb))
+                      AND e.output_contract_hash=:output_hash AND e.evaluation_number=:number
+                )
+            """), {"run": snapshot.worker_run_id, "previous": previous_expired_evaluation_id,
+                   "handoff": coordination_purpose == "HANDOFF",
+                   "decision": None if snapshot.handoff_decision_id is None else str(snapshot.handoff_decision_id),
+                   "assignment": operation_assignment_id, "task_version": task.task_version, "plan": task.plan_version_id,
+                   "definition": snapshot.definition_version_id, "context": task.context_package_version_id,
+                   "output": evaluation.output_contract_version, "budget": evaluation.budget_profile_version,
+                   "grant": canonical_json(evaluation.grant_snapshot_ref), "output_hash": bytes.fromhex(snapshot.output_contract_hash),
+                   "number": evaluation.evaluation_number - 1})):
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The expired evaluation or WorkerRun intent changed.")
         if evaluation.evaluation_status == "COMPLETED":
-            plan_item = await load_bound_gate_plan_item(
-                session, snapshot, epic_id=primary.epic_id, operation_type=operation.operation_type,
-            )
-            if plan_item is None:
-                raise ProblemError(ErrorCode.VERSION_CONFLICT, "The primary Worker requires an approved PlanItem.")
             task_matches_plan = (primary.title, primary.description, primary.task_type, primary.acceptance_criteria) == (
                 plan_item.title, plan_item.description, plan_item.task_type, list(plan_item.acceptance_criteria),
             )
@@ -348,6 +399,8 @@ async def record_plan_worker_dispatch(
             if authority_veto is not None:
                 if retry:
                     raise ProblemError(ErrorCode.VERSION_CONFLICT, "The blocked WorkerRun's grant or budget is unavailable.")
+                if refresh:
+                    raise ProblemError(ErrorCode.VERSION_CONFLICT, "The WorkerRun's existing grant or budget is unavailable.")
                 if from_preparation:
                     raise ProblemError(ErrorCode.VERSION_CONFLICT, "The preparing WorkerRun's grant or budget is unavailable.")
                 vetoes.append(authority_veto)
@@ -359,6 +412,7 @@ async def record_plan_worker_dispatch(
             requested_at=requested_at, previous_blocked_evaluation_id=previous_blocked_evaluation_id,
             preparing_plan_assignment_id=operation_assignment_id if from_preparation else None,
             previous_prepared_error_evaluation_id=previous_prepared_error_evaluation_id,
+            stale_evaluation_id=previous_expired_evaluation_id,
         )
         outcome = await ReadinessRepository(session).outcome(evaluation_id)
         if outcome is None:
@@ -377,15 +431,20 @@ async def record_plan_worker_dispatch(
             output_contracts=output_contracts, lifetime=lifetime, authority_expires_at=authority_expires_at,
             runtime_managed_versions=runtime_managed_versions,
         )
-        dispatch = await prepare_worker_dispatch(
-            session, operation_assignment_id=operation_assignment_id, operation_id=operation.id, lease=lease, grant_id=grant.id,
-        )
+        # Coordination Policy and publication run after this Gate.
+        dispatch = None
+        if coordination_purpose is None:
+            dispatch = await prepare_worker_dispatch(
+                session, operation_assignment_id=operation_assignment_id, operation_id=operation.id, lease=lease, grant_id=grant.id,
+            )
         if waiting:
+            details = {"readinessEvaluationId": str(evaluation_id)}
+            if dispatch is not None:
+                details["dispatchAssignmentId"] = str(dispatch.assignment_id)
             await SqlAuditWriter(session).write(AuditRecord(
                 action="PLAN_EXECUTION_RESUMED", outcome=AuditOutcome.SUCCEEDED, actor_type="SERVICE",
                 resource_type="OPERATION", resource_id=str(operation.id), organization_id=str(operation.organization_id),
-                project_id=str(operation.project_id), request_id=str(correlation_id),
-                details={"readinessEvaluationId": str(evaluation_id), "dispatchAssignmentId": str(dispatch.assignment_id)},
+                project_id=str(operation.project_id), request_id=str(correlation_id), details=details,
             ))
         return evaluation_id, dispatch
 

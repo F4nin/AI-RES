@@ -2,12 +2,12 @@
 import json
 from asyncio import timeout
 from math import isfinite
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
 from fastapi import FastAPI, Request, Response
 from opentelemetry.sdk.trace import TracerProvider
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 from ai_res.application.manager_coordination_control import AssignedCoordinationCommand, CoordinationDecisionInput
@@ -26,6 +26,7 @@ from ai_res.platform.correlation import CorrelationMiddleware, current_request_i
 from ai_res.platform.plan_worker_readiness_contract import PlanWorkerReadinessDecision
 from ai_res.platform.problems import ErrorCode, ProblemError, install_problem_handlers
 from ai_res.platform.telemetry import TelemetryMiddleware
+from ai_res.worker_contracts.coordination import HandoffSourceDisposition
 
 
 class _ExecutionBody(BaseModel):
@@ -38,19 +39,42 @@ class _PlanDispatchBody(_ExecutionBody):
     workflow_id: str = Field(pattern=r"^operation-[0-9a-f-]{36}$")
 
 
+class _WorkerDispatchBody(_PlanDispatchBody):
+    wake_event_id: UUID | None = None
+    source_worker_run_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def exact_handoff_pair(self) -> Self:
+        if self.model_fields_set & {"wake_event_id", "source_worker_run_id"} and (
+            self.wake_event_id is None or self.source_worker_run_id is None
+        ):
+            raise ValueError("active HANDOFF requires both references")
+        return self
+
+
 class _ReadinessBody(_PlanDispatchBody):
     decision: PlanWorkerReadinessDecision
+    input_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class _WorkerReceiptBody(_PlanDispatchBody):
     worker_run_id: UUID
     worker_dispatch_assignment_id: UUID
     readiness_evaluation_id: UUID
+    include_terminal: bool = Field(default=False, strict=True)
 
 
 class _WorkerReviewReadBody(_PlanDispatchBody):
     worker_run_id: UUID
     worker_result_id: UUID
+    include_consultation: bool = Field(default=False, strict=True)
+    receipt_decision_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def exact_receipt_mode(self) -> Self:
+        if "receipt_decision_id" in self.model_fields_set and (self.receipt_decision_id is None or self.include_consultation):
+            raise ValueError("Receipt mode requires a decision ID without consultation context")
+        return self
 
 
 class _WorkerReviewDecisionBody(_PlanDispatchBody):
@@ -62,10 +86,15 @@ class _CoordinationBody(_PlanDispatchBody):
     coordination_request_id: UUID
 
 
+class _CoordinationEventBody(_PlanDispatchBody):
+    event_id: UUID
+
+
 class _CoordinationDecisionBody(_CoordinationBody):
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     outcome: ManagerCoordinationOutcome
     rationale: str = Field(min_length=1, max_length=4000)
+    source_run_disposition: HandoffSourceDisposition | None = None
 
     @field_validator("rationale")
     @classmethod
@@ -99,13 +128,16 @@ class _ContextDraftBody(_DraftBody):
 _BODY_MODELS: dict[PlatformAction, type[_ExecutionBody]] = {
     PlatformAction.RECORD_FAILURE: _FailureBody,
     PlatformAction.RECORD_MANAGER_DRAFT: _DraftBody,
-    PlatformAction.READ_WORKER_DISPATCH: _PlanDispatchBody,
+    PlatformAction.READ_WORKER_DISPATCH: _WorkerDispatchBody,
     PlatformAction.RECORD_WORKER_READINESS: _ReadinessBody,
+    PlatformAction.READ_WORKER_READINESS_INPUT: _PlanDispatchBody,
     PlatformAction.READ_COORDINATION_REQUEST: _CoordinationBody,
     PlatformAction.RECORD_COORDINATION_DECISION: _CoordinationDecisionBody,
+    PlatformAction.READ_COORDINATION_EVENT: _CoordinationEventBody,
     PlatformAction.READ_WORKER_RESULT_RECEIPT: _WorkerReceiptBody,
     PlatformAction.READ_WORKER_RESULT_REVIEW: _WorkerReviewReadBody,
     PlatformAction.RECORD_WORKER_RESULT_REVIEW: _WorkerReviewDecisionBody,
+    PlatformAction.RECORD_QA_RESULT_REVIEW: _WorkerReviewDecisionBody,
 }
 
 
@@ -166,7 +198,7 @@ def create_platform_v2_app(
         if isinstance(body, _WorkerReceiptBody):
             worker_receipt = AssignedWorkerResultReceiptCommand(
                 operation_id, body.workflow_id, body.workflow_run_id, action,
-                body.worker_run_id, body.worker_dispatch_assignment_id, body.readiness_evaluation_id,
+                body.worker_run_id, body.worker_dispatch_assignment_id, body.readiness_evaluation_id, body.include_terminal,
             )
         if isinstance(body, (_WorkerReviewReadBody, _WorkerReviewDecisionBody)):
             review_decision = body.decision if isinstance(body, _WorkerReviewDecisionBody) else None
@@ -174,12 +206,15 @@ def create_platform_v2_app(
                 operation_id, body.workflow_id, body.workflow_run_id, action,
                 body.worker_run_id if isinstance(body, _WorkerReviewReadBody) else body.decision.worker_run_id,
                 body.worker_result_id if isinstance(body, _WorkerReviewReadBody) else body.decision.worker_result_id,
-                review_decision,
+                review_decision, isinstance(body, _WorkerReviewReadBody) and body.include_consultation,
+                body.receipt_decision_id if isinstance(body, _WorkerReviewReadBody) else None,
             )
         if isinstance(body, _CoordinationBody):
             decision = None
             if isinstance(body, _CoordinationDecisionBody):
-                decision = CoordinationDecisionInput(bytes.fromhex(body.request_sha256), body.outcome, body.rationale)
+                decision = CoordinationDecisionInput(
+                    bytes.fromhex(body.request_sha256), body.outcome, body.rationale, body.source_run_disposition,
+                )
             coordination = AssignedCoordinationCommand(
                 operation_id, body.workflow_id, body.workflow_run_id, action, body.source_worker_run_id, body.coordination_request_id, decision,
             )
@@ -187,7 +222,11 @@ def create_platform_v2_app(
                                            body.code if isinstance(body, _FailureBody) else None, proposal, epic_context=epic_context,
                                            coordination=coordination,
                                            readiness=body.decision if isinstance(body, _ReadinessBody) else None,
-                                           worker_review=worker_review, worker_receipt=worker_receipt)
+                                           worker_review=worker_review, worker_receipt=worker_receipt,
+                                           coordination_event_id=body.event_id if isinstance(body, _CoordinationEventBody) else None,
+                                           readiness_input_hash=body.input_sha256 if isinstance(body, _ReadinessBody) else None,
+                                           wake_event_id=body.wake_event_id if isinstance(body, _WorkerDispatchBody) else None,
+                                           source_worker_run_id=body.source_worker_run_id if isinstance(body, _WorkerDispatchBody) else None)
         state = await control.execute(credential, command, request_id)
         if isinstance(state, dict):
             return state
@@ -267,10 +306,20 @@ def create_platform_v2_app(
         response.headers["Cache-Control"] = "no-store"
         return await execute(request, operationId, PlatformAction.RECORD_WORKER_READINESS)
 
+    @app.post("/internal/v4/operations/{operationId}/worker-readiness-input")
+    async def worker_readiness_input(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return await execute(request, operationId, PlatformAction.READ_WORKER_READINESS_INPUT)
+
     @app.post("/internal/v4/operations/{operationId}/worker-coordination-request")
     async def read_coordination_request(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         return await execute(request, operationId, PlatformAction.READ_COORDINATION_REQUEST)
+
+    @app.post("/internal/v4/operations/{operationId}/worker-coordination-event")
+    async def coordination_event(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return await execute(request, operationId, PlatformAction.READ_COORDINATION_EVENT)
 
     @app.post("/internal/v4/operations/{operationId}/worker-coordination-decision")
     async def record_coordination_decision(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
@@ -291,6 +340,11 @@ def create_platform_v2_app(
     async def record_worker_result_review(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         return await execute(request, operationId, PlatformAction.RECORD_WORKER_RESULT_REVIEW)
+
+    @app.post("/internal/v4/operations/{operationId}/qa-result-review-decision")
+    async def record_qa_result_review(request: Request, response: Response, operationId: UUID) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return await execute(request, operationId, PlatformAction.RECORD_QA_RESULT_REVIEW)
 
     app.add_middleware(ErrorBoundaryMiddleware)
     app.add_middleware(CorrelationMiddleware)

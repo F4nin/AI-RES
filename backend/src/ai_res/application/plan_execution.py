@@ -69,8 +69,11 @@ async def is_plan_materialization_wait(session: AsyncSession, operation_id: UUID
 async def prepare_plan_execution(
     session: AsyncSession, organization_id: UUID, project_id: UUID, version_id: UUID, decision_id: UUID, correlation_id: UUID,
     *, dispatch_namespace: str | None = None, causation_id: UUID | None = None, workflow_contract_version: int = CONTRACT_VERSION,
+    enable_qa_result_review: bool = False, enable_manager_assigned_inputs: bool = False, require_independent_qa: bool = False,
 ) -> UUID:
     """Uses a current authorized tenant context. The dispatcher is attached after transport admission."""
+    if require_independent_qa and (not dispatch_namespace or workflow_contract_version != PLAN_WORKFLOW_CONTRACT_VERSION):
+        raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Independent QA requires an assigned Plan v2 execution.")
     approved = (await session.execute(text("""
         SELECT d.approved_items,v.version_number,p.last_version
         FROM governance.plan_version_decisions d
@@ -86,6 +89,17 @@ async def prepare_plan_execution(
         SELECT operation_id FROM work.plan_executions WHERE decision_id=:decision
     """), {"decision": decision_id})).scalar_one_or_none()
     if exists is not None:
+        if require_independent_qa and not await session.scalar(text("""
+            SELECT EXISTS (
+                SELECT 1 FROM platform.operation_execution_assignments
+                WHERE (organization_id,project_id,operation_id,namespace,workflow_type,workflow_contract_version)=
+                      (:org,:project,:operation,:namespace,:workflow_type,:major)
+                  AND revoked_at IS NULL AND :action=ANY(allowed_actions)
+            )
+        """), {"org": organization_id, "project": project_id, "operation": exists, "namespace": dispatch_namespace,
+               "workflow_type": PLAN_EXECUTION_WORKFLOW, "major": PLAN_WORKFLOW_CONTRACT_VERSION,
+               "action": PlatformAction.RECORD_QA_RESULT_REVIEW.value}):
+            raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Existing Plan execution has no independent QA review assignment.")
         return UUID(str(exists))
     if approved.version_number != approved.last_version:
         raise ProblemError(ErrorCode.VERSION_CONFLICT, "A current approved PlanVersion is required.")
@@ -114,6 +128,10 @@ async def prepare_plan_execution(
                 PlatformAction.READ_COORDINATION_REQUEST, PlatformAction.RECORD_COORDINATION_DECISION,
                 PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW, PlatformAction.READ_WORKER_RESULT_RECEIPT,
             })
+            if require_independent_qa or enable_qa_result_review:
+                actions.add(PlatformAction.RECORD_QA_RESULT_REVIEW)
+            if enable_manager_assigned_inputs:
+                actions.update({PlatformAction.READ_WORKER_READINESS_INPUT, PlatformAction.READ_COORDINATION_EVENT})
         await OperationAssignments(session).register(
             operation_id, namespace=dispatch_namespace, assignment_id=assignment,
             contract_version=workflow_contract_version, actions=frozenset(actions),
@@ -157,10 +175,16 @@ async def create_approved_task(
     item = next((item for item in snapshot.items if item.id == item_id), None)
     if item is None or any(p not in mapping for p in item.predecessors):
         raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "The PlanItem predecessors have not been materialized.")
+    source_task_id = None
+    if item.delegated_coordination is not None:
+        source_task_id = item.delegated_coordination.source_task_id
+        if source_task_id is None:
+            raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Delegated task provenance is unavailable.")
     tasks = TaskRepository(session)
     task = await tasks.create_task(NewTask(
         bound.organization_id, bound.project_id, operation_id, bound.epic_id, item.task_type, item.title, "PROPOSED", "MANAGER",
         description=item.description, acceptance_criteria=item.acceptance_criteria,
+        derived_from_task_id=source_task_id,
     ))
     for predecessor in item.predecessors:
         await tasks.add_dependency(bound.organization_id, bound.project_id, task.id, mapping[predecessor])
@@ -207,7 +231,8 @@ async def create_matching_approved_task(
         snapshot = PlanSnapshot.model_validate(candidate.snapshot)
         approved = frozenset(candidate.approved_items)
         for item in snapshot.items:
-            if item.id in approved and RequestedTask(item.title, item.task_type, item.description, item.acceptance_criteria) == requested:
+            if (item.id in approved and item.delegated_coordination is None
+                    and RequestedTask(item.title, item.task_type, item.description, item.acceptance_criteria) == requested):
                 matches.append((candidate.operation_id, item.id))
     if not matches:
         raise ProblemError(ErrorCode.OPERATION_NOT_READY, "No active approved plan item matches the request.")
@@ -219,6 +244,7 @@ async def create_matching_approved_task(
 
 async def prepare_approved_plan_event(
     session: AsyncSession, event_id: UUID, *, dispatch_namespace: str, workflow_contract_version: int = CONTRACT_VERSION,
+    require_independent_qa: bool = False,
 ) -> UUID:
     """Prepare one execution from a committed PlanVersionApproved event in the current tenant UoW."""
     approved = (await session.execute(text("""
@@ -234,12 +260,13 @@ async def prepare_approved_plan_event(
     return await prepare_plan_execution(
         session, approved.organization_id, approved.project_id, approved.plan_version_id, approved.decision_id, approved.correlation_id,
         dispatch_namespace=dispatch_namespace, causation_id=event_id, workflow_contract_version=workflow_contract_version,
+        require_independent_qa=require_independent_qa,
     )
 
 
 async def prepare_approved_plan_page(
     factory: async_sessionmaker[AsyncSession], organization_id: UUID, project_id: UUID, *, dispatch_namespace: str, page_size: int,
-    workflow_contract_version: int = CONTRACT_VERSION,
+    workflow_contract_version: int = CONTRACT_VERSION, require_independent_qa: bool = False,
 ) -> int:
     """Consume committed approvals within a trusted project using the existing decision-to-execution marker."""
     if page_size < 1:
@@ -273,6 +300,7 @@ async def prepare_approved_plan_page(
                 continue
             await prepare_approved_plan_event(
                 uow.session, candidate.event_id, dispatch_namespace=dispatch_namespace, workflow_contract_version=workflow_contract_version,
+                require_independent_qa=require_independent_qa,
             )
         _APPROVALS_PREPARED.add(1)
         prepared += 1

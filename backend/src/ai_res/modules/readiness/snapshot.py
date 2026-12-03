@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import TypeAdapter
@@ -36,6 +36,9 @@ class WorkerGrantRef:
         return {"id": str(self.id), "scopeHash": self.scope_hash}
 
 
+CoordinationRunPurpose = Literal["CONSULTATION", "DELEGATED_SUBTASK", "HANDOFF"]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GateSnapshot:
     organization_id: UUID
@@ -60,6 +63,8 @@ class GateSnapshot:
     completeness_hash: str | None = None
     verification_plan_hash: str | None = None
     runtime_readiness_hash: str | None = None
+    coordination_run_purpose: CoordinationRunPurpose | None = None
+    handoff_decision_id: UUID | None = None
 
     def digest(self) -> bytes:
         data = asdict(self)
@@ -72,6 +77,10 @@ class GateSnapshot:
             data.pop("verification_plan_hash")
         if self.runtime_readiness_hash is None:
             data.pop("runtime_readiness_hash")
+        if self.coordination_run_purpose is None:
+            data.pop("coordination_run_purpose")
+        if self.handoff_decision_id is None:
+            data.pop("handoff_decision_id")
         task = data["task"]
         data["task"] = {key: str(value) if isinstance(value, UUID) else value for key, value in task.items()}
         payload = {key: str(value) if isinstance(value, UUID) else value for key, value in data.items()}
@@ -103,6 +112,10 @@ def ready_snapshot_document(snapshot: GateSnapshot) -> dict[str, Any]:
         digests.append(snapshot.verification_plan_hash)
     if snapshot.runtime_readiness_hash is not None:
         digests.append(snapshot.runtime_readiness_hash)
+    if snapshot.coordination_run_purpose is not None and snapshot.runtime_readiness_hash is None:
+        raise ValueError("A coordination Gate requires runtime readiness evidence.")
+    if (snapshot.coordination_run_purpose == "HANDOFF") != (snapshot.handoff_decision_id is not None):
+        raise ValueError("A HANDOFF Gate requires the exact disposition decision.")
     if any(_SHA256_HEX.fullmatch(digest) is None for digest in digests):
         raise ValueError("Readiness hashes must be lowercase SHA-256 hex.")
     if any(scan_secrets(version).found for version in (snapshot.policy_engine_version, snapshot.semantic_policy_version)):
@@ -116,6 +129,10 @@ def ready_snapshot_document(snapshot: GateSnapshot) -> dict[str, Any]:
         document.pop("verification_plan_hash")
     if snapshot.runtime_readiness_hash is None:
         document.pop("runtime_readiness_hash")
+    if snapshot.coordination_run_purpose is None:
+        document.pop("coordination_run_purpose")
+    if snapshot.handoff_decision_id is None:
+        document.pop("handoff_decision_id")
     return {"version": 1, "snapshot": document}
 
 

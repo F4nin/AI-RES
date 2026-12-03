@@ -24,6 +24,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/authorization"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
@@ -202,6 +203,9 @@ type nativeAuthorizationClient struct {
 	key                ed25519.PrivateKey
 	http               *http.Client
 	observedWorkflowID string
+	consultationKey    ed25519.PublicKey
+	workerTerminalKey  ed25519.PublicKey
+	checkIssuedStart   func(context.Context, []byte, activityissuance.Start) bool
 }
 
 func newNativeAuthorizationClient(origin string, caPEM, seed []byte) (*nativeAuthorizationClient, error) {
@@ -244,15 +248,19 @@ func (c *nativeAuthorizationClient) authorize(ctx context.Context, action string
 }
 
 func (c *nativeAuthorizationClient) post(ctx context.Context, action string, parameters any) *http.Response {
+	nonce, err := freshNonce()
+	if err != nil {
+		return nil
+	}
+	return c.postWithNonce(ctx, action, parameters, nonce)
+}
+
+func (c *nativeAuthorizationClient) postWithNonce(ctx context.Context, action string, parameters any, nonce string) *http.Response {
 	raw, err := json.Marshal(parameters)
 	if err != nil {
 		return nil
 	}
 	digest := sha256.Sum256(raw)
-	nonce, err := freshNonce()
-	if err != nil {
-		return nil
-	}
 	path := "/internal/auth-control/v1/" + action
 	now := time.Now().Unix()
 	claims, err := json.Marshal(map[string]any{

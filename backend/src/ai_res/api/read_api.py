@@ -65,12 +65,15 @@ def task_dto(r: Row) -> dict[str, Any]:
 
 def plan_version_dto(r: Row) -> dict[str, Any]:
     snapshot = r["snapshot"]
-    items = [
-        {"id": item["id"], "title": item["title"], "taskType": item["task_type"], "predecessors": item["predecessors"],
-         "description": item["description"], "rationale": item["rationale"], "expectedOutput": item["expected_output"],
-         "acceptanceCriteria": item["acceptance_criteria"]}
-        for item in snapshot["items"]
-    ]
+    items = []
+    for item in snapshot["items"]:
+        rendered = {"id": item["id"], "title": item["title"], "taskType": item["task_type"], "predecessors": item["predecessors"],
+                    "description": item["description"], "rationale": item["rationale"], "expectedOutput": item["expected_output"],
+                    "acceptanceCriteria": item["acceptance_criteria"]}
+        if (origin := item.get("delegated_coordination")) is not None:
+            rendered["delegatedCoordination"] = {"sourceWorkerRunId": origin["source_worker_run_id"],
+                                                 "coordinationRequestId": origin["coordination_request_id"]}
+        items.append(rendered)
     return {"id": str(r["id"]), "planId": str(r["plan_id"]), "epicId": str(r["epic_id"]), "versionNumber": r["row_version"],
             "contentHash": bytes(r["content_hash"]).hex(), "goal": snapshot["goal"], "scope": snapshot["scope"],
             "rationale": snapshot["rationale"], "entries": snapshot["entries"], "items": items}
@@ -338,7 +341,28 @@ def register_read_api(app: FastAPI, services: IdentityServices) -> None:
 
     single("/epics/{object_id}", "getEpic", "work.epics", "epic.read", "EPIC", lambda q, i: q.get_epic(i), epic_dto, False)
     single("/tasks/{object_id}", "getTask", "work.tasks", "task.read", "TASK", lambda q, i: q.get_task(i), task_dto, True)
-    single("/plan-versions/{object_id}", "getPlanVersion", "work.plan_versions", "plan.read", "PLAN_VERSION", ReadQueries.get_plan_version, plan_version_dto, True)
+    @router.get("/plan-versions/{object_id}", name="getPlanVersion")
+    async def get_plan_version(object_id: UUID, response: Response, s: Session) -> dict[str, Any]:
+        async def read(q: ReadQueries, project: UUID) -> Row:
+            row = await q.get_plan_version(object_id)
+            if row is None or row["project_id"] != project:
+                raise _not_found()
+            return row
+
+        row = await by_id(s, "work.plan_versions", object_id, "plan.read", "PLAN_VERSION", read)
+        source_runs = dict.fromkeys(UUID(item["delegated_coordination"]["source_worker_run_id"])
+                                   for item in row["snapshot"]["items"] if "delegated_coordination" in item)
+        for source_run in source_runs:
+            async def read_source(q: ReadQueries, run_id: UUID = source_run) -> Row | None:
+                return await q.get_worker_run(run_id)
+
+            visible = await in_project(s, row["project_id"], "worker_run.read", "WORKER_RUN", source_run, read_source)
+            if visible is None:
+                raise _not_found()
+        response.headers["ETag"] = format_etag(row["row_version"])
+        no_store(response)
+        return plan_version_dto(row)
+
     single("/manager-proposal-versions/{object_id}", "getManagerProposalVersion", "work.manager_proposal_versions", "manager.proposal.read",
            "MANAGER_PROPOSAL_VERSION", ReadQueries.get_manager_proposal, manager_proposal_dto, True)
     single("/worker-runs/{object_id}", "getWorkerRun", "agents.worker_runs", "worker_run.read", "WORKER_RUN", lambda q, i: q.get_worker_run(i), worker_run_dto, False)

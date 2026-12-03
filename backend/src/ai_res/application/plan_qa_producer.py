@@ -100,12 +100,12 @@ class PlanQAProducer:
             if task_version is None:
                 raise _unavailable()
             source = (await session.execute(text("""
-                SELECT w.context_package_version_id,w.attempt_number,r.payload,r.payload_hash,event.event_id
+                SELECT w.context_package_version_id,w.attempt_number,r.payload,r.payload_hash,event.event_id,event.occurred_at
                 FROM agents.worker_runs w
                 JOIN agents.worker_results r ON (r.organization_id,r.project_id,r.worker_run_id,r.id)=
                     (w.organization_id,w.project_id,w.id,:result)
                 JOIN LATERAL (
-                    SELECT event_id FROM agents.worker_run_events
+                    SELECT event_id,occurred_at FROM agents.worker_run_events
                     WHERE worker_run_id=w.id AND event_type='worker_run.result_submitted' ORDER BY aggregate_sequence DESC LIMIT 1
                 ) event ON true
                 WHERE (w.organization_id,w.project_id,w.operation_id,w.id)=(:org,:project,:operation,:source)
@@ -135,14 +135,16 @@ class PlanQAProducer:
                     or not await _qa_available(session, author, config)):
                 raise _unavailable()
             raw = (await session.execute(text("""
-                SELECT evidence.decision,evidence.assignment_id,evidence.workflow_run_id,evidence.policy_version,parent.workflow_run_id AS current_run
+                SELECT evidence.decision,evidence.assignment_id,evidence.workflow_run_id,evidence.policy_version,
+                       evidence.recorded_at,parent.workflow_run_id AS current_run,
+                       'plan.read_worker_readiness_input'=ANY(parent.allowed_actions) AS assigned_input
                 FROM governance.plan_worker_readiness_decisions evidence
                 JOIN platform.operation_execution_assignments parent ON parent.id=:assignment
                 WHERE (evidence.organization_id,evidence.project_id,evidence.operation_id,evidence.plan_item_id)=(:org,:project,:operation,:item)
                 ORDER BY evidence.ordinal DESC LIMIT 1
             """), params | {"item": acceptance.binding.plan_item_id})).one_or_none()
             if (raw is None or raw.assignment_id != assignment_id or raw.workflow_run_id != raw.current_run
-                    or raw.policy_version != self._policy_version):
+                    or raw.policy_version != self._policy_version or (raw.assigned_input and raw.recorded_at <= source.occurred_at)):
                 raise _unavailable()
             try:
                 decision = PlanWorkerReadinessDecision.model_validate(raw.decision)

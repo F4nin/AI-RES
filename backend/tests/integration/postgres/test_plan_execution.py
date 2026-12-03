@@ -293,12 +293,15 @@ async def test_committed_approval_page_is_scoped_and_idempotent(world, engine_fo
     monkeypatch.setattr(plan_execution, "_APPROVALS_PREPARED", committed)
     called = []
 
-    async def block_second(session, event_id, *, dispatch_namespace, workflow_contract_version):
+    async def block_second(session, event_id, *, dispatch_namespace, workflow_contract_version, require_independent_qa):
         called.append(event_id)
         if len(called) == 2:
             second_started.set()
             await asyncio.Future()
-        return await original(session, event_id, dispatch_namespace=dispatch_namespace, workflow_contract_version=workflow_contract_version)
+        return await original(
+            session, event_id, dispatch_namespace=dispatch_namespace, workflow_contract_version=workflow_contract_version,
+            require_independent_qa=require_independent_qa,
+        )
 
     with monkeypatch.context() as patch:
         patch.setattr(plan_execution, "prepare_approved_plan_event", block_second)
@@ -346,11 +349,12 @@ async def test_committed_approval_page_is_scoped_and_idempotent(world, engine_fo
         """).fetchone() == (3, 3)
 
 
-@pytest.mark.parametrize(("configured_major", "expected_major"), [
-    (None, CONTRACT_VERSION), (PLAN_WORKFLOW_CONTRACT_VERSION, PLAN_WORKFLOW_CONTRACT_VERSION),
-    (3, None), ("2", None), (True, None), (2.0, None), ("duplicate", None),
-], ids=["default", "plan-v2", "unknown-major", "string", "boolean", "float", "duplicate"])
-async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_world, tmp_path, configured_major, expected_major):
+@pytest.mark.parametrize(("configured_major", "require_qa", "expected_major"), [
+    (None, False, CONTRACT_VERSION), (PLAN_WORKFLOW_CONTRACT_VERSION, False, PLAN_WORKFLOW_CONTRACT_VERSION),
+    (PLAN_WORKFLOW_CONTRACT_VERSION, True, PLAN_WORKFLOW_CONTRACT_VERSION), (None, True, None),
+    (3, False, None), ("2", False, None), (True, False, None), (2.0, False, None), ("duplicate", False, None),
+], ids=["default", "plan-v2", "qa-required", "qa-requires-v2", "unknown-major", "string", "boolean", "float", "duplicate"])
+async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_world, tmp_path, configured_major, require_qa, expected_major):
     fixture = World(iam_world, tmp_path)
     org, project = iam_world.org_a, fixture.p1
     actor = Principal(user_id=str(fixture.u["analyst"]), session_id=str(uuid4()), mfa_verified=True, expires_at=utc_now() + timedelta(minutes=2))
@@ -368,7 +372,7 @@ async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_
     config = tmp_path / "plan-approval.json"
     config_data = {
         "scopes": [{"organization_id": str(org), "project_id": str(project)}],
-        "interval_seconds": 0.05, "page_timeout_seconds": 2.0, "page_size": 1,
+        "interval_seconds": 0.05, "page_timeout_seconds": 2.0, "page_size": 1, "require_independent_qa": require_qa,
     }
     if configured_major == "duplicate":
         config.write_text(json.dumps(config_data)[:-1] + ', "workflow_contract_version": 1, "workflow_contract_version": 2}')
@@ -401,6 +405,7 @@ async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_
     """, decision)
     assert major == expected_major
     assert (PlatformAction.RECORD_WORKER_READINESS.value in actions) == (expected_major == PLAN_WORKFLOW_CONTRACT_VERSION)
+    assert (PlatformAction.RECORD_QA_RESULT_REVIEW.value in actions) == require_qa
     [row] = fixture.rows("""
         SELECT id,event_id,destination,aggregate_type,aggregate_id,aggregate_sequence,event_type,schema_version,
                envelope,attempt_count,replay_count
@@ -415,8 +420,32 @@ async def test_backend_starts_approval_consumer_only_with_admitted_dispatch(iam_
         assert await prepare_approved_plan_event(
             uow.session, event[0], dispatch_namespace="fixture", workflow_contract_version=alternate,
         ) == operation
+        if require_qa:
+            assert await prepare_approved_plan_event(
+                uow.session, event[0], dispatch_namespace="fixture", workflow_contract_version=expected_major, require_independent_qa=True,
+            ) == operation
+        else:
+            with pytest.raises(ProblemError) as incompatible:
+                await prepare_approved_plan_event(
+                    uow.session, event[0], dispatch_namespace="fixture", workflow_contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
+                    require_independent_qa=True,
+                )
+            assert incompatible.value.code is ErrorCode.OPERATION_NOT_READY
+            assert incompatible.value.detail == "Existing Plan execution has no independent QA review assignment."
         request = await OperationAssignments(uow.session).start_input(locator, namespace="fixture", operation_type=kind)
         assert request is not None and request.contract_version == expected_major
         assert assigned_input_digest(request) == bytes(input_digest)
     assert fixture.count("audit.outbox_events", "aggregate_id=%s AND destination='orchestration.operation-start'", operation) == 1
     assert fixture.count("audit.audit_events", "object_id=%s AND action='PLAN_EXECUTION_PREPARED'", operation) == 1
+
+    if require_qa:
+        with iam_world.pg.connect() as connection:
+            connection.execute("UPDATE platform.operation_execution_assignments SET revoked_at=clock_timestamp() WHERE id=%s", (assignment,))
+        async with UnitOfWork(fixture.services.factory) as uow:
+            await uow.with_tenant(org, project)
+            with pytest.raises(ProblemError) as revoked:
+                await prepare_approved_plan_event(
+                    uow.session, event[0], dispatch_namespace="fixture", workflow_contract_version=expected_major, require_independent_qa=True,
+                )
+            assert revoked.value.code is ErrorCode.OPERATION_NOT_READY
+        assert fixture.count("work.plan_executions") == 1

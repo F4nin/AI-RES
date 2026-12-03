@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/config"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite"
 	"go.temporal.io/server/temporal"
@@ -38,10 +41,11 @@ func main() {
 }
 
 func serveNativeProbe(cfg *config.Config, root string, requireNative bool) error {
-	return serveNativeProbeWith(cfg, root, requireNative, "")
+	return serveNativeProbeWith(cfg, root, requireNative, "", nil)
 }
 
-func serveNativeProbeWith(cfg *config.Config, root string, requireNative bool, platformOrigin string, options ...temporal.ServerOption) error {
+func serveNativeProbeWith(cfg *config.Config, root string, requireNative bool, platformOrigin string,
+	checkIssuedStart func(context.Context, []byte, activityissuance.Start) bool, options ...temporal.ServerOption) error {
 	receipts, err := newReceiptClient(root)
 	if err != nil {
 		return fmt.Errorf("invalid fixture receipt configuration")
@@ -49,6 +53,23 @@ func serveNativeProbeWith(cfg *config.Config, root string, requireNative bool, p
 	native, err := loadNativeAuthorization(root, platformOrigin)
 	if err != nil || (requireNative && native == nil) {
 		return fmt.Errorf("invalid loopback authorization configuration")
+	}
+	if native != nil {
+		if os.Getenv("G02_PROBE_CONSULTATION") == "1" {
+			key, err := os.ReadFile(filepath.Join(root, "worker-terminal-observer.pub"))
+			if err != nil || len(key) != ed25519.PublicKeySize {
+				return fmt.Errorf("invalid fixture Worker terminal verification key")
+			}
+			native.workerTerminalKey = ed25519.PublicKey(key)
+		}
+		native.checkIssuedStart = checkIssuedStart
+		if checkIssuedStart != nil {
+			key, err := os.ReadFile(filepath.Join(root, "consultation-observer.pub"))
+			if err != nil || len(key) != ed25519.PublicKeySize {
+				return fmt.Errorf("invalid fixture consultation verification key")
+			}
+			native.consultationKey = ed25519.PublicKey(key)
+		}
 	}
 	return serveNativeTemporal(cfg, verifiedSAN{}, receipts, native, options...)
 }

@@ -26,11 +26,35 @@ import (
 
 const managerRPCIdentity = "ai-res-manager-runtime"
 const planDispatchReadActivity = "read_plan_worker_dispatch"
+const managerCoordinationActivity = "resolve_plan_coordination_event"
+const managerCoordinationPrefix = "manager-coordination/"
+const managerCoordinationPatch = "g03-plan-coordination-notice-v1"
+const managerCoordinationReviewActivity = "review_plan_coordination_request"
+const managerCoordinationReviewPrefix = "manager-coordination-review/"
+const managerCoordinationReviewPatch = "g03-plan-coordination-review-v1"
+const activeCoordinationReadinessPatch = "g03-active-coordination-readiness-v1"
+const activeCoordinationTimerPatch = "g03-active-coordination-timer-v1"
+const activeReadinessLookupPrefix = "manager-active-readiness/"
+const activeHandoffLookupPrefix = "manager-active-handoff/"
+const activeHandoffDispatchPatch = "g03-active-handoff-dispatch-v1"
+const activeHandoffRetryPatch = "g03-active-handoff-retry-v1"
+const handoffSuccessorRecoveryPatch = "g03-handoff-successor-recovery-v1"
+const managerReadinessActivity = "assess_plan_worker_readiness"
+const managerReadinessPrefix = "manager-readiness/"
+const managerReadinessPatch = "g03-plan-assigned-readiness-v1"
+const managerReviewTerminalRecheckPatch = "g03-review-terminal-recheck-v1"
 const managerReviewActivity = "review_plan_worker_result"
 const managerReviewActivityPrefix = "manager-review/"
 const managerReviewPatch = "g03-manager-worker-result-review-v1"
+const managerQARecoveryActivity = "recover_plan_qa_decision"
+const managerQARecoveryPrefix = "manager-qa-recovery/"
+const managerQARecoveryPatch = "g03-qa-decision-recovery-v1"
+const planIdleStatusPatch = "g03-plan-idle-status-recheck-v1"
+const planDispatchWakeTimerPatch = "g03-plan-dispatch-wake-timer-v1"
+const replacementDispatchPatch = "g03-replacement-worker-dispatch-v1"
 const managerReceiptActivity = "recover_plan_worker_result"
 const managerReceiptActivityPrefix = "manager-receipt/"
+const workerTerminalReceiptPatch = "g03-worker-terminal-receipt-v1"
 
 type workflowTaskContext struct {
 	AssignmentID            string `json:"assignmentId"`
@@ -50,6 +74,110 @@ type boundActivityInput struct {
 type planDispatchLookup struct {
 	Dispatch    *workerDispatch `json:"dispatch"`
 	OperationID string          `json:"operation_id"`
+}
+
+type planDispatchReadinessLookup struct {
+	planDispatchLookup
+	ReadinessInputHash *string `json:"readiness_input_hash"`
+}
+
+type managerCoordinationInput struct {
+	EventID   string             `json:"event_id"`
+	Reference boundActivityInput `json:"reference"`
+}
+
+type managerCoordinationResult struct {
+	CoordinationRequestID *string `json:"coordination_request_id"`
+	EventID               string  `json:"event_id"`
+	OperationID           string  `json:"operation_id"`
+	SourceWorkerRunID     *string `json:"source_worker_run_id"`
+	Status                string  `json:"status"`
+}
+
+func coordinationEventID(activityID, prefix string) (string, bool) {
+	suffix, exact := strings.CutPrefix(activityID, prefix)
+	id, attempt, split := strings.Cut(suffix, "/")
+	number, err := strconv.Atoi(attempt)
+	return id, exact && split && uuidForm.MatchString(id) && err == nil && number > 0 && strconv.Itoa(number) == attempt
+}
+
+func exactManagerCoordinationResult(input *commonpb.Payloads, operationID, activityID string) bool {
+	id, exact := coordinationEventID(activityID, managerCoordinationPrefix)
+	var result managerCoordinationResult
+	if !exact || !exactTaskPayload(input, &result) || result.EventID != id || result.OperationID != operationID {
+		return false
+	}
+	switch result.Status {
+	case "UNAVAILABLE":
+		return result.CoordinationRequestID == nil && result.SourceWorkerRunID == nil
+	case "PENDING", "RESOLVED":
+		return result.CoordinationRequestID != nil && uuidForm.MatchString(*result.CoordinationRequestID) &&
+			result.SourceWorkerRunID != nil && uuidForm.MatchString(*result.SourceWorkerRunID)
+	}
+	return false
+}
+
+func exactManagerCoordinationDecision(input *commonpb.Payloads, operationID, activityID string) bool {
+	id, exact := coordinationEventID(activityID, managerCoordinationReviewPrefix)
+	var receipt struct {
+		DecisionID  *string `json:"decision_id"`
+		EventID     string  `json:"event_id"`
+		OperationID string  `json:"operation_id"`
+		Status      string  `json:"status"`
+	}
+	if !exact || !exactTaskPayload(input, &receipt) || receipt.EventID != id || receipt.OperationID != operationID {
+		return false
+	}
+	switch receipt.Status {
+	case "SKIPPED", "PREFLIGHT_WAITING":
+		return receipt.DecisionID == nil
+	case "RECORDED":
+		return receipt.DecisionID != nil && uuidForm.MatchString(*receipt.DecisionID)
+	}
+	return false
+}
+
+type managerReadinessInput struct {
+	DecisionID string             `json:"decision_id"`
+	InputHash  string             `json:"input_hash"`
+	Reference  boundActivityInput `json:"reference"`
+}
+
+func exactReadinessHash(value string) bool {
+	if len(value) != 2*sha256.Size || value != strings.ToLower(value) {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func readinessDecisionID(activityID string) (string, bool) {
+	id, exact := strings.CutPrefix(activityID, managerReadinessPrefix)
+	return id, exact && uuidForm.MatchString(id)
+}
+
+func exactActiveReadinessLookupID(activityID string) bool {
+	_, exact := coordinationEventID(activityID, activeReadinessLookupPrefix)
+	return exact && (strings.HasSuffix(activityID, "/1") || strings.HasSuffix(activityID, "/2"))
+}
+
+func activeHandoffLookupBinding(activityID string) (wake, source string, exact bool) {
+	pair, prefixed := strings.CutPrefix(activityID, activeHandoffLookupPrefix)
+	wake, source, paired := strings.Cut(strings.TrimSuffix(pair, "/2"), "/")
+	return wake, source, prefixed && paired && uuidForm.MatchString(wake) && uuidForm.MatchString(source)
+}
+
+func validActiveHandoffLookupID(activityID string) bool {
+	_, _, exact := activeHandoffLookupBinding(activityID)
+	return exact
+}
+
+func exactManagerReadinessResult(payloads *commonpb.Payloads, activityID string) bool {
+	id, exact := readinessDecisionID(activityID)
+	var result struct {
+		DecisionID *string `json:"decision_id"`
+	}
+	return exact && exactTaskPayload(payloads, &result) && (result.DecisionID == nil || *result.DecisionID == id)
 }
 
 type operationState struct {
@@ -85,6 +213,7 @@ type managerReceiptResult struct {
 	Dispatch       workerDispatch `json:"dispatch"`
 	OperationID    string         `json:"operation_id"`
 	Status         string         `json:"status"`
+	Terminal       bool           `json:"terminal,omitempty"`
 	WorkerResultID *string        `json:"worker_result_id"`
 }
 
@@ -110,13 +239,17 @@ func exactManagerReceiptResult(input *commonpb.Payloads, operationID, activityID
 	case "WAITING":
 		return result.WorkerResultID == nil
 	case "FOUND":
-		return result.WorkerResultID != nil && uuidForm.MatchString(*result.WorkerResultID)
+		return !result.Terminal && result.WorkerResultID != nil && uuidForm.MatchString(*result.WorkerResultID)
 	}
 	return false
 }
 
 func managerReviewActivityBinding(activityID string) (run, result, decision string, exact bool) {
-	value, prefixed := strings.CutPrefix(activityID, managerReviewActivityPrefix)
+	return exactReviewActivityBinding(activityID, managerReviewActivityPrefix)
+}
+
+func exactReviewActivityBinding(activityID, prefix string) (run, result, decision string, exact bool) {
+	value, prefixed := strings.CutPrefix(activityID, prefix)
 	parts := strings.Split(value, "/")
 	if !prefixed || len(parts) != 4 || !uuidForm.MatchString(parts[0]) || !uuidForm.MatchString(parts[1]) || !uuidForm.MatchString(parts[2]) {
 		return "", "", "", false
@@ -126,8 +259,12 @@ func managerReviewActivityBinding(activityID string) (run, result, decision stri
 }
 
 func exactManagerReviewResult(input *commonpb.Payloads, operationID, activityID string) bool {
+	return exactReviewResult(input, operationID, activityID, managerReviewActivityPrefix)
+}
+
+func exactReviewResult(input *commonpb.Payloads, operationID, activityID, prefix string) bool {
 	var receipt managerReviewResult
-	run, result, decision, exact := managerReviewActivityBinding(activityID)
+	run, result, decision, exact := exactReviewActivityBinding(activityID, prefix)
 	if !exact || !exactTaskPayload(input, &receipt) || receipt.OperationID != operationID || receipt.WorkerRunID != run || receipt.WorkerResultID != result {
 		return false
 	}
@@ -198,7 +335,16 @@ func (c *nativeAuthorizationClient) allowPlanDispatchResult(
 	ctx context.Context, request *workflowservice.RespondActivityTaskCompletedRequest, receipt nativeTaskReceipt,
 ) (accepted, available bool) {
 	var lookup planDispatchLookup
-	if !exactTaskPayload(request.GetResult(), &lookup) || lookup.OperationID != receipt.OperationID {
+	var withReadiness planDispatchReadinessLookup
+	if exactTaskPayload(request.GetResult(), &withReadiness) {
+		lookup = withReadiness.planDispatchLookup
+		if digest := withReadiness.ReadinessInputHash; digest != nil && (lookup.Dispatch != nil || !exactReadinessHash(*digest)) {
+			return false, true
+		}
+	} else if !exactTaskPayload(request.GetResult(), &lookup) {
+		return false, true
+	}
+	if lookup.OperationID != receipt.OperationID {
 		return false, true
 	}
 	if lookup.Dispatch == nil {
@@ -217,9 +363,12 @@ func (c *nativeAuthorizationClient) allowPlanDispatchResult(
 	if !available || accepted {
 		return accepted, available
 	}
-	// The ready result was never written to history. Record only the same no-assignment outcome
-	// the exact private reader would return now. Malformed payloads and unissued tasks still fail closed.
-	waiting, err := json.Marshal(planDispatchLookup{OperationID: receipt.OperationID})
+	// Preserve the same no-assignment outcome when authority disappears after lookup.
+	return emptyPlanDispatchResult(request, receipt.OperationID)
+}
+
+func emptyPlanDispatchResult(request *workflowservice.RespondActivityTaskCompletedRequest, operationID string) (bool, bool) {
+	waiting, err := json.Marshal(planDispatchLookup{OperationID: operationID})
 	if err != nil {
 		return false, false
 	}
@@ -330,7 +479,7 @@ func exactActivity(
 		!allowedFields(attributes.ProtoReflect(), "activity_id", "activity_type", "task_queue", "input", "header",
 			"schedule_to_close_timeout", "start_to_close_timeout", "retry_policy", "use_workflow_build_id", "priority") ||
 		!permittedManagerActivity(scope.WorkflowType, attributes.GetActivityType().GetName()) ||
-		(slices.Contains([]string{planDispatchReadActivity, managerReviewActivity, managerReceiptActivity}, attributes.GetActivityType().GetName()) &&
+		(slices.Contains([]string{planDispatchReadActivity, managerReviewActivity, managerReceiptActivity, managerQARecoveryActivity, managerReadinessActivity, managerCoordinationActivity, managerCoordinationReviewActivity}, attributes.GetActivityType().GetName()) &&
 			scope.WorkflowContractVersion != planWorkerWorkflowMajor) {
 		return false
 	}
@@ -340,6 +489,10 @@ func exactActivity(
 		(attributes.GetPriority() != nil && !allowedFields(attributes.GetPriority().ProtoReflect())) ||
 		!allowedFields(attributes.GetTaskQueue().ProtoReflect(), "name", "kind") ||
 		!allowedFields(attributes.GetActivityType().ProtoReflect(), "name") {
+		return false
+	}
+	if name := attributes.GetActivityType().GetName(); (name == managerCoordinationActivity || name == managerCoordinationReviewActivity) &&
+		!boundedDuration(attributes.GetScheduleToCloseTimeout(), 30*time.Second) {
 		return false
 	}
 	retry := attributes.GetRetryPolicy()
@@ -355,7 +508,7 @@ func exactActivity(
 		(retry.GetBackoffCoefficient() != 0 && retry.GetBackoffCoefficient() != 2) {
 		return false
 	}
-	if attributes.GetActivityType().GetName() == "complete_manager_intake" || attributes.GetActivityType().GetName() == managerReviewActivity {
+	if slices.Contains([]string{"complete_manager_intake", managerReviewActivity, managerReadinessActivity, managerCoordinationReviewActivity}, attributes.GetActivityType().GetName()) {
 		if retry.GetMaximumAttempts() != 1 || len(retry.GetNonRetryableErrorTypes()) != 0 {
 			return false
 		}
@@ -370,14 +523,45 @@ func exactActivity(
 			return false
 		}
 		input = recovery.Reference
-	} else if attributes.GetActivityType().GetName() == managerReviewActivity {
+	} else if name := attributes.GetActivityType().GetName(); name == managerReviewActivity || name == managerQARecoveryActivity {
 		var review managerReviewInput
-		run, result, decision, exact := managerReviewActivityBinding(attributes.GetActivityId())
+		prefix := managerReviewActivityPrefix
+		if name == managerQARecoveryActivity {
+			prefix = managerQARecoveryPrefix
+		}
+		run, result, decision, exact := exactReviewActivityBinding(attributes.GetActivityId(), prefix)
 		if !exact || !exactTaskPayloadLimit(attributes.GetInput(), &review, 1024) || review.DecisionID != decision ||
 			review.Receipt.WorkerRunID != run || review.Receipt.WorkerResultID != result {
 			return false
 		}
 		input = review.Reference
+	} else if attributes.GetActivityType().GetName() == managerReadinessActivity {
+		var assessment managerReadinessInput
+		decision, exact := readinessDecisionID(attributes.GetActivityId())
+		if !exact || !exactTaskPayload(attributes.GetInput(), &assessment) || assessment.DecisionID != decision ||
+			!exactReadinessHash(assessment.InputHash) {
+			return false
+		}
+		input = assessment.Reference
+	} else if attributes.GetActivityType().GetName() == managerCoordinationActivity {
+		var notice managerCoordinationInput
+		event, exact := coordinationEventID(attributes.GetActivityId(), managerCoordinationPrefix)
+		if !exact || !exactTaskPayload(attributes.GetInput(), &notice) || notice.EventID != event {
+			return false
+		}
+		input = notice.Reference
+	} else if attributes.GetActivityType().GetName() == managerCoordinationReviewActivity {
+		var notice managerCoordinationInput
+		event, exact := coordinationEventID(attributes.GetActivityId(), managerCoordinationReviewPrefix)
+		if !exact || !exactTaskPayload(attributes.GetInput(), &notice) || notice.EventID != event {
+			return false
+		}
+		input = notice.Reference
+	} else if attributes.GetActivityType().GetName() == planDispatchReadActivity &&
+		(exactActiveReadinessLookupID(attributes.GetActivityId()) || validActiveHandoffLookupID(attributes.GetActivityId())) {
+		if !boundedDuration(attributes.GetScheduleToCloseTimeout(), 30*time.Second) || !exactTaskPayload(attributes.GetInput(), &input) {
+			return false
+		}
 	} else {
 		activityID, err := strconv.Atoi(attributes.GetActivityId())
 		if err != nil || activityID < 1 || strconv.Itoa(activityID) != attributes.GetActivityId() || !exactTaskPayload(attributes.GetInput(), &input) {
@@ -394,22 +578,69 @@ func exactActivity(
 	return err == nil && hex.EncodeToString(digest[:]) == scope.InputSha256
 }
 
-func exactManagerReviewPatch(attributes *commandpb.RecordMarkerCommandAttributes, scope workflowTaskContext) bool {
+func knownPlanPatch(id string) bool {
+	switch id {
+	case managerReviewPatch, managerQARecoveryPatch, planIdleStatusPatch, planDispatchWakeTimerPatch, managerReadinessPatch,
+		managerReviewTerminalRecheckPatch, replacementDispatchPatch, managerCoordinationPatch, managerCoordinationReviewPatch,
+		activeCoordinationReadinessPatch, activeCoordinationTimerPatch, activeHandoffDispatchPatch, activeHandoffRetryPatch,
+		handoffSuccessorRecoveryPatch, handoffStopPatch, workerTerminalReceiptPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func managerReviewPatchID(attributes *commandpb.RecordMarkerCommandAttributes, scope workflowTaskContext) string {
 	if scope.WorkflowType != "PlanExecutionWorkflow" || scope.WorkflowContractVersion != planWorkerWorkflowMajor ||
 		attributes == nil || attributes.GetMarkerName() != "core_patch" || len(attributes.GetDetails()) != 1 ||
 		!allowedFields(attributes.ProtoReflect(), "marker_name", "details") {
-		return false
+		return ""
 	}
 	var data struct {
 		ID         string `json:"id"`
 		Deprecated bool   `json:"deprecated"`
 	}
-	return exactTaskPayload(attributes.GetDetails()["patch-data"], &data) && data.ID == managerReviewPatch && !data.Deprecated
+	if !exactTaskPayload(attributes.GetDetails()["patch-data"], &data) || data.Deprecated || !knownPlanPatch(data.ID) {
+		return ""
+	}
+	return data.ID
+}
+
+func exactPatchSearchAttributes(attributes *commandpb.UpsertWorkflowSearchAttributesCommandAttributes, patchID string) bool {
+	if patchID == "" || attributes == nil || !allowedFields(attributes.ProtoReflect(), "search_attributes") {
+		return false
+	}
+	search := attributes.GetSearchAttributes()
+	if search == nil || !allowedFields(search.ProtoReflect(), "indexed_fields") || len(search.GetIndexedFields()) != 1 {
+		return false
+	}
+	payload := search.GetIndexedFields()["TemporalChangeVersion"]
+	if payload == nil || !allowedFields(payload.ProtoReflect(), "metadata", "data") || len(payload.GetMetadata()) != 2 ||
+		string(payload.GetMetadata()["encoding"]) != "json/plain" || string(payload.GetMetadata()["type"]) != "KeywordList" ||
+		len(payload.GetData()) > 1024 {
+		return false
+	}
+	var ids []string
+	if json.Unmarshal(payload.GetData(), &ids) != nil || !slices.Contains(ids, patchID) {
+		return false
+	}
+	canonical, err := json.Marshal(ids)
+	if err != nil || !bytes.Equal(canonical, payload.GetData()) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, duplicate := seen[id]; duplicate || !knownPlanPatch(id) {
+			return false
+		}
+		seen[id] = struct{}{}
+	}
+	return true
 }
 
 func (c *nativeAuthorizationClient) allowWorkflowCompletion(ctx context.Context, request *workflowservice.RespondWorkflowTaskCompletedRequest) (accepted, available bool) {
 	if request == nil || request.GetReturnNewWorkflowTask() || request.GetForceCreateNewWorkflowTask() ||
-		request.GetStickyAttributes() != nil || len(request.GetCommands()) > 2 || request.GetIdentity() != managerRPCIdentity ||
+		request.GetStickyAttributes() != nil || len(request.GetCommands()) > 3 || request.GetIdentity() != managerRPCIdentity ||
 		!discardWorkerInstanceKey(request.ProtoReflect(), 19) || !allowedFields(
 		request.ProtoReflect(), "task_token", "commands", "identity", "namespace", "worker_version_stamp", "sdk_metadata", "metering_metadata", "capabilities",
 	) {
@@ -428,17 +659,24 @@ func (c *nativeAuthorizationClient) allowWorkflowCompletion(ctx context.Context,
 	if !authorized {
 		return false, available
 	}
-	markers, actions := 0, 0
+	patchID := ""
+	actions := 0
 	for index, command := range request.GetCommands() {
 		if !allowedFields(command.ProtoReflect(), "command_type", "schedule_activity_task_command_attributes",
 			"complete_workflow_execution_command_attributes", "fail_workflow_execution_command_attributes", "start_timer_command_attributes",
-			"record_marker_command_attributes") {
+			"record_marker_command_attributes", "upsert_workflow_search_attributes_command_attributes",
+			"request_cancel_activity_task_command_attributes") {
 			return false, true
 		}
 		switch command.GetCommandType() {
 		case enumspb.COMMAND_TYPE_RECORD_MARKER:
-			markers++
-			if index != 0 || markers > 1 || !exactManagerReviewPatch(command.GetRecordMarkerCommandAttributes(), scope) {
+			patchID = managerReviewPatchID(command.GetRecordMarkerCommandAttributes(), scope)
+			if index != 0 || patchID == "" {
+				return false, true
+			}
+		case enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES:
+			// Pinned SDK emits only system patch bookkeeping immediately after the marker.
+			if index != 1 || !exactPatchSearchAttributes(command.GetUpsertWorkflowSearchAttributesCommandAttributes(), patchID) {
 				return false, true
 			}
 		case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
@@ -455,6 +693,18 @@ func (c *nativeAuthorizationClient) allowWorkflowCompletion(ctx context.Context,
 				}
 			} else if !exactActivity(scheduled, receipt, scope) {
 				return false, true
+			}
+		case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
+			actions++
+			target := command.GetRequestCancelActivityTaskCommandAttributes()
+			if scope.WorkflowType != "PlanExecutionWorkflow" || scope.WorkflowContractVersion != planWorkerWorkflowMajor ||
+				target.GetScheduledEventId() < 1 || !allowedFields(target.ProtoReflect(), "scheduled_event_id") {
+				return false, true
+			}
+			accepted, available := c.checkExecutionAuthority(ctx, "check-task",
+				handoffStopReceipt(request.GetTaskToken(), receipt, target.GetScheduledEventId()))
+			if !accepted {
+				return false, available
 			}
 		case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 			actions++
@@ -509,14 +759,66 @@ func (c *nativeAuthorizationClient) allowActivityCompletion(
 		return false, true
 	}
 	if facts.GetActivityType() == planDispatchReadActivity {
+		if exactActiveReadinessLookupID(facts.GetActivityId()) {
+			var result planDispatchReadinessLookup
+			if !exactTaskPayload(request.GetResult(), &result) || result.OperationID != receipt.OperationID ||
+				result.Dispatch != nil || (result.ReadinessInputHash != nil && !exactReadinessHash(*result.ReadinessInputHash)) {
+				return false, true
+			}
+			return c.checkExecutionAuthority(ctx, "check-task", receipt)
+		}
 		accepted, available := c.checkExecutionAuthority(ctx, "check-task", receipt)
 		if !accepted {
 			return false, available
 		}
+		if strings.HasPrefix(facts.GetActivityId(), activeHandoffLookupPrefix) {
+			wake, source, exact := activeHandoffLookupBinding(facts.GetActivityId())
+			if !exact {
+				return false, true
+			}
+			var result planDispatchReadinessLookup
+			if !exactTaskPayload(request.GetResult(), &result) || result.OperationID != receipt.OperationID ||
+				result.ReadinessInputHash != nil || (result.Dispatch != nil && result.Dispatch.WorkerRunID == source) {
+				return false, true
+			}
+			if result.Dispatch == nil {
+				return true, true
+			}
+			if _, valid := result.Dispatch.bind(receipt.OperationID, workerActivityPrefix+result.Dispatch.WorkerRunID); !valid {
+				return false, true
+			}
+			intent := struct {
+				planDispatchWakeIntent
+				ExpectedDispatchID string `json:"expectedDispatchId"`
+				SourceWorkerRunID  string `json:"sourceWorkerRunId"`
+			}{
+				planDispatchWakeIntent{wake, "", receipt.OperationID, receipt.WorkflowRunID, receipt.Namespace},
+				result.Dispatch.AssignmentID, source,
+			}
+			accepted, available = c.checkExecutionAuthority(ctx, "authorize-plan-dispatch-wake", intent)
+			if !available {
+				return false, false
+			}
+			if !accepted {
+				return emptyPlanDispatchResult(request, receipt.OperationID)
+			}
+		}
 		return c.allowPlanDispatchResult(ctx, request, receipt)
+	}
+	if facts.GetActivityType() == managerCoordinationReviewActivity {
+		return exactManagerCoordinationDecision(request.GetResult(), receipt.OperationID, facts.GetActivityId()) && c.authorize(ctx, "check-task", receipt), true
+	}
+	if facts.GetActivityType() == managerCoordinationActivity {
+		return exactManagerCoordinationResult(request.GetResult(), receipt.OperationID, facts.GetActivityId()) && c.authorize(ctx, "check-task", receipt), true
+	}
+	if facts.GetActivityType() == managerReadinessActivity {
+		return exactManagerReadinessResult(request.GetResult(), facts.GetActivityId()) && c.authorize(ctx, "check-task", receipt), true
 	}
 	if facts.GetActivityType() == managerReviewActivity {
 		return exactManagerReviewResult(request.GetResult(), receipt.OperationID, facts.GetActivityId()) && c.authorize(ctx, "check-task", receipt), true
+	}
+	if facts.GetActivityType() == managerQARecoveryActivity {
+		return exactReviewResult(request.GetResult(), receipt.OperationID, facts.GetActivityId(), managerQARecoveryPrefix) && c.authorize(ctx, "check-task", receipt), true
 	}
 	if facts.GetActivityType() == managerReceiptActivity {
 		return exactManagerReceiptResult(request.GetResult(), receipt.OperationID, facts.GetActivityId()) && c.authorize(ctx, "check-task", receipt), true

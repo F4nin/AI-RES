@@ -158,9 +158,26 @@ def assert_compact(payload: Any) -> None:
 START_DESTINATION = "orchestration.operation-start"
 # Outbox destination of the cancellation command (S12): the Workflow gets a signal; the domain decides CANCELLED only after reconciliation (Decision v1.6 §2.4).
 CANCEL_DESTINATION = "orchestration.operation-cancel"
+HANDOFF_CANCEL_DESTINATION = "orchestration.worker-handoff-cancel"
 CANCEL_SIGNAL = "request_cancel"
 PLAN_DISPATCH_WAKE_SIGNAL = "refresh_plan_dispatch"
 PLAN_COORDINATION_NOTICE_SIGNAL = "notify_worker_coordination_v1"
+PLAN_HANDOFF_CANCEL_SIGNAL = "cancel_handoff_source_v1"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanHandoffCancellation:
+    """References to a committed cancellation and its Backend-selected source."""
+
+    event_id: str
+    source_dispatch_id: str
+    source_worker_run_id: str
+
+    def __post_init__(self) -> None:
+        _uuid_text("event_id", self.event_id)
+        _uuid_text("source_dispatch_id", self.source_dispatch_id)
+        _uuid_text("source_worker_run_id", self.source_worker_run_id)
+
 
 
 @dataclass(frozen=True, slots=True)

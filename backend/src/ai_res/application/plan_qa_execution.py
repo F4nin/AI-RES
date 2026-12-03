@@ -29,6 +29,7 @@ from ai_res.application.plan_qa_producer import PlanQAProducer
 from ai_res.application.plan_verification_plan import PlanVerificationConfig
 from ai_res.application.plan_worker_grant_policy import PlanWorkerGrantPolicy
 from ai_res.application.plan_worker_result_consumer import (
+    PENDING_DECISION_SQL,
     PlanWorkerResultConsumer,
     WorkerResultConsumerBinding,
     WorkerResultConsumerGrant,
@@ -61,7 +62,7 @@ from ai_res.worker_contracts.output import OutputContractRef, WorkerOutputContra
 log = logging.getLogger(__name__)
 _PROCESSED = metrics.get_meter(__name__).create_counter("ai_res.plan.qa_execution.processed")
 _DEFER = frozenset({ErrorCode.ACCESS_DENIED, ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.VERSION_CONFLICT,
-                    ErrorCode.STATE_TRANSITION_NOT_ALLOWED, ErrorCode.VALIDATION_ERROR,
+                    ErrorCode.STATE_TRANSITION_NOT_ALLOWED, ErrorCode.VALIDATION_ERROR, ErrorCode.OPERATION_NOT_READY,
                     ErrorCode.POLICY_ENGINE_UNAVAILABLE, ErrorCode.DEPENDENCY_UNAVAILABLE})
 _PURPOSE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
 
@@ -329,7 +330,8 @@ class PlanQAExecution:
             async with UnitOfWork(self._factory) as uow:
                 await uow.with_tenant(cfg.organization_id, cfg.project_id)
                 source_row = (await uow.session.execute(text("""
-                    SELECT w.id,r.id AS result_id,w.operation_id,p.id AS assignment_id
+                    SELECT w.id,r.id AS result_id,w.operation_id,p.id AS assignment_id,
+                           'manager.record_qa_result_review'=ANY(p.allowed_actions) AS qa_review_enabled
                     FROM agents.worker_run_events event JOIN agents.worker_runs w ON w.id=event.worker_run_id
                     JOIN agents.worker_results r ON (r.worker_run_id,r.id)=(w.id,(event.data->>'resultRef')::uuid)
                     JOIN platform.worker_dispatch_assignments a ON (a.worker_run_id,a.evaluation_id)=(w.id,w.started_with_readiness_evaluation_id)
@@ -348,6 +350,8 @@ class PlanQAExecution:
                        "item": cfg.acceptance.binding.plan_item_id, "config": canonical_json(self._qa.metadata()), "namespace": cfg.namespace})).one_or_none()
             if source_row is None:
                 return None
+            if not source_row.qa_review_enabled:
+                raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Independent QA requires the Manager QA review action.")
             source = _SourceSubmission(source_row.id, source_row.result_id, source_row.operation_id, source_row.assignment_id)
             prior = await self._existing(event_id, source.id, source.result_id)
             if prior is not None:
@@ -502,23 +506,23 @@ class PlanQAExecution:
             raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "Plan QA consumer is not active.")
         async with asyncio.timeout(cfg.processing_timeout_seconds), UnitOfWork(self._factory) as uow:
             await uow.with_tenant(cfg.organization_id, cfg.project_id)
-            decisions = list((await uow.session.scalars(text("""
-                SELECT decision.id FROM governance.manager_worker_result_decisions decision
-                JOIN agents.worker_runs w ON w.id=decision.worker_run_id
+            decisions = list((await uow.session.scalars(text(f"""
+                SELECT c.id FROM governance.manager_worker_result_decisions c
+                JOIN agents.worker_runs w ON w.id=c.worker_run_id
                 JOIN work.plan_item_tasks item ON (item.organization_id,item.project_id,item.operation_id,item.task_id)=
                     (w.organization_id,w.project_id,w.operation_id,w.task_id)
-                JOIN platform.operation_execution_assignments p ON p.id=decision.assignment_id
+                JOIN platform.operation_execution_assignments p ON p.id=c.assignment_id
                 JOIN work.plan_executions execution ON (execution.organization_id,execution.project_id,execution.operation_id)=
                     (w.organization_id,w.project_id,w.operation_id)
                 JOIN work.plan_versions version ON version.id=execution.plan_version_id
                 WHERE (w.organization_id,w.project_id,item.item_id,version.id)=(:org,:project,:item,:plan)
                   AND encode(version.content_hash,'hex')=:hash AND p.namespace=:namespace
                   AND p.workflow_type='PlanExecutionWorkflow' AND p.workflow_contract_version=2
-                  AND p.start_admitted AND p.revoked_at IS NULL AND p.workflow_run_id=decision.workflow_run_id
-                  AND w.status IN ('REVIEW_PENDING','QA_PENDING')
-                  AND (CAST(:after AS uuid) IS NULL OR decision.id>:after)
-                ORDER BY decision.id LIMIT :limit
-            """), {"org": cfg.organization_id, "project": cfg.project_id, "item": cfg.acceptance.binding.plan_item_id,
+                  AND p.start_admitted AND p.revoked_at IS NULL AND p.workflow_run_id=c.workflow_run_id
+                  AND {PENDING_DECISION_SQL}
+                  AND (CAST(:after AS uuid) IS NULL OR c.id>:after)
+                ORDER BY c.id LIMIT :limit
+            """), {"org": cfg.organization_id, "project": cfg.project_id, "item": cfg.acceptance.binding.plan_item_id,  # noqa: S608
                    "plan": cfg.acceptance.binding.plan_version_id, "hash": cfg.acceptance.binding.plan_hash,
                    "namespace": cfg.namespace, "after": after, "limit": page_size + 1})).all())
         for decision in decisions[:page_size]:

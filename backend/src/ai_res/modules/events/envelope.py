@@ -40,7 +40,7 @@ DOMAIN_EVENT_TYPES: Mapping[str, frozenset[str]] = {
     "PROJECT": frozenset({"project.created"}), "EPIC": frozenset({"epic.created"}), "REQUIREMENT": frozenset({"requirement.version.created"}),
     "MANAGER_INTERACTION": frozenset({"manager.interaction.received", "manager.question.proposed"}),
     "PLAN_VERSION": frozenset({"plan.version.proposed", "plan.version.approved", "plan.version.rejected"}),
-    "TASK": frozenset({"task.created", "task.state.changed", "task.ready"}),
+    "TASK": frozenset({"task.created", "task.state.changed", "task.ready", "task.started", "task.completed"}),
 }
 DOMAIN_DESTINATION = "aires.project.events"  # AsyncAPI v1.6 channel address
 COORDINATION_REQUEST_KIND = "WORKER_COORDINATION_REQUEST"

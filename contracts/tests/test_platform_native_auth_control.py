@@ -77,6 +77,10 @@ def test_worker_routes_accept_only_exact_schedule_issuance_and_reply_metadata():
         assert not validator.is_valid(example | {"payload": {}})
         assert not validator.is_valid(example | {"taskQueue": "ai-res-manager"})
         assert "content" not in operation["responses"]["204"]
+        proof = {"requestId": ref, "stamp": 0}
+        assert validator.is_valid(example | {"nativeStart": proof}) is (action == "register-worker-activity")
+        for invalid in (None, {}, {"requestId": ref}, proof | {"stamp": -1}, proof | {"stamp": True}, proof | {"payload": {}}):
+            assert not validator.is_valid(example | {"nativeStart": invalid})
     reply.pop("workerResultId")
     assert validator.is_valid(reply | {"outcome": "CANCELLED"})
     assert validator.is_valid(reply | {"outcome": "HEARTBEAT"})
@@ -97,3 +101,26 @@ def test_coordination_notice_accepts_only_persisted_event_and_run_metadata():
     assert not validator.is_valid(intent | {"proposal": {"id": ref}})
     for key in intent:
         assert not validator.is_valid({field: value for field, value in intent.items() if field != key})
+
+
+def test_handoff_stop_separates_signal_and_command_from_empty_heartbeat():
+    document = L.load(NATIVE)
+    operation = document["paths"]["/internal/auth-control/v1/authorize-handoff-source-stop"]["post"]
+    schema = L.deref(operation["requestBody"]["content"]["application/json"]["schema"], document)
+    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    ref = "9b8d71d6-49c1-4307-aefe-d91ee4b037b9"
+    base = {"operationId": ref, "workflowRunId": ref, "namespace": "default"}
+    intent = base | dict.fromkeys(("eventId", "sourceDispatchId", "sourceWorkerRunId"), ref)
+    heartbeat = base | {
+        "activityId": f"worker-run-{ref}", "activityType": "execute_worker_run", "taskQueue": "ai-res-workers",
+        "principal": "WORKER_RUNTIME", "identity": "ai-res-worker-runtime", "tokenSha256": "a" * 64,
+        "scheduledEventId": 20, "attempt": 2,
+    }
+    assert validator.is_valid(intent)
+    assert validator.is_valid(intent | {"scheduledEventId": 20})
+    assert validator.is_valid(heartbeat)
+    assert not validator.is_valid(intent | {"scheduledEventId": None})
+    assert not validator.is_valid(intent | {"attempt": 2})
+    assert not validator.is_valid(heartbeat | {"outcome": "COMPLETED"})
+    assert not validator.is_valid(heartbeat | {"eventId": ref})
+    assert "content" not in operation["responses"]["204"]

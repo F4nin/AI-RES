@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from temporalio.exceptions import ApplicationError
 
+from ai_res.orchestration.contracts import OperationState
 from ai_res.orchestration.manager_workflows import ManagerReviewCall
 from ai_res.orchestration.platform_port import PlatformPermanentError
 from ai_res.orchestration.worker_execution import WorkerExecutionReceipt
@@ -110,3 +111,61 @@ async def test_review_binding_failures_are_history_safe_without_paid_retry(revie
 def test_review_composition_must_supply_all_authority_or_none(reasoning_input):
     with pytest.raises(ValueError):
         ManagerActivities(AsyncMock(), None, review_reasoning=AsyncMock(), review_max_bytes=1000)
+
+
+@pytest.mark.parametrize("kind", ["pending", "wrong_operation", "terminal"])
+async def test_review_recovery_checks_only_the_bound_operation_when_no_exact_qa_decision(review, reasoning_input, kind):
+    actions, platform, reasoning, builder = _actions(reasoning_input)
+    call = _call(review, reasoning_input)
+    platform.read_worker_result_review.side_effect = PlatformWorkerReviewPending("internal details")
+    operation_id = str(uuid4()) if kind == "wrong_operation" else call.reference.operation.operation_id
+    platform.acknowledge_manager_start.return_value = OperationState(operation_id, "RUNNING" if kind == "pending" else "SUCCEEDED")
+
+    if kind == "terminal":
+        receipt = await actions.recover_qa_decision(call)
+        assert (receipt.operation_id, receipt.worker_run_id, receipt.worker_result_id, receipt.status, receipt.decision_id) == (
+            operation_id, call.receipt.worker_run_id, call.receipt.worker_result_id, "WAITING", None,
+        )
+    else:
+        with pytest.raises(ApplicationError) as error:
+            await actions.recover_qa_decision(call)
+        assert error.value.non_retryable is (kind == "wrong_operation")
+        assert error.value.type == ("PermanentPlatformError" if kind == "wrong_operation" else "PlatformTransientError")
+        assert not error.value.details and "internal details" not in error.value.message
+
+    platform.acknowledge_manager_start.assert_awaited_once_with(call.reference)
+    platform.record_worker_result_review.assert_not_awaited()
+    platform.record_qa_result_review.assert_not_awaited()
+    reasoning.review.assert_not_awaited()
+    builder.assert_not_awaited()
+
+
+@pytest.mark.parametrize("qa_result", [False, True])
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_review_recovery_confirms_cancellation_with_the_assigned_reference(review, reasoning_input, qa_result, confirmed):
+    issued = reasoning_input
+    if qa_result:
+        raw = issued.snapshot.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        raw["qaRunReviewId"] = str(uuid4())
+        raw["reviewInput"]["sourceResult"].update(workerRole="QUALITY_ASSURANCE", outcome="FAIL")
+        raw["reviewInput"]["verificationPlan"]["verificationPlanHash"] = None
+        raw["reviewInput"]["qa"] = None
+        raw["qaReviewId"] = None
+        issued = snapshot(issued, raw)
+    actions, platform, reasoning, _ = _actions(issued)
+    call = _call(review, issued)
+    operation_id = call.reference.operation.operation_id
+    platform.acknowledge_manager_start.return_value = OperationState(operation_id, "CANCEL_REQUESTED")
+    platform.confirm_cancellation.return_value = OperationState(operation_id, "CANCELLED" if confirmed else "CANCEL_REQUESTED")
+
+    if confirmed:
+        receipt = await actions.recover_qa_decision(call)
+        assert receipt.status == "WAITING" and receipt.decision_id is None
+    else:
+        with pytest.raises(ApplicationError) as error:
+            await actions.recover_qa_decision(call)
+        assert error.value.type == "PlatformTransientError" and not error.value.non_retryable
+    platform.confirm_cancellation.assert_awaited_once_with(call.reference)
+    platform.record_worker_result_review.assert_not_awaited()
+    platform.record_qa_result_review.assert_not_awaited()
+    reasoning.review.assert_not_awaited()
