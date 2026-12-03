@@ -68,6 +68,7 @@ jobs:
         with: { version: "${{ env.UV_VERSION }}" }
       - run: make backend-install
       - name: Build isolated G02 Temporal and test runner
+        id: native-build
         shell: bash
         run: |
           docker build --target postgres-test -t ai-res/temporal-auth-poc-postgres:test infra/temporal_auth_poc
@@ -99,14 +100,20 @@ jobs:
           backend/.venv/bin/python -B -m infra.temporal_auth_poc.protected_candidate
           backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_cutover
       - name: G03 native CONSULTATION
+        # Each scenario creates its own isolated stack. Collect every result after a successful build.
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --consultation
       - name: G03 protected Worker model call
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --worker-model
       - name: G03 native HANDOFF and independent QA
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --handoff
       - name: G03 native HANDOFF with terminal source timeout
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --handoff-timeout
       - name: SBOM and blocking scan for the native Temporal image
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: infra/scripts/supply_chain.sh --g02-native-only
 
   infra-static:

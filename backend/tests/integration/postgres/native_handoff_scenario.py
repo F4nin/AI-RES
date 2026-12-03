@@ -980,16 +980,17 @@ async def exercise_native_handoff(
             assert w.rows("SELECT status FROM work.tasks WHERE id=%s", task_id) == [("READY",)], name
             assert w.rows("SELECT count(*) FROM work.task_events WHERE task_id=%s AND event_type='task.completed'", task_id) == [(0,)], name
 
-        # The real Manager Activities review the QA result and then the author's result; nothing is consumed yet.
-        await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=4, timeout_seconds=6)
         reference = BoundWorkflowCall(
             OperationRef(str(qa_dispatch.operation_id), str(ORG_A), str(PRJ_A)),
             str(probe.assignment), workflow_id_for(qa_dispatch.operation_id), str(probe.workflow_run),
         )
-        qa_snapshot = await control.read_worker_result_review(
-            reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
-        )
-        assert qa_snapshot.qa_run_review_id is not None
+        # A submitted QA Result is hidden until the Backend has projected its independent review.
+        with pytest.raises(PlatformWorkerReviewPending):
+            await control.read_worker_result_review(
+                reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
+            )
+        # The real Manager Activities review the QA result and then the author's result; nothing is consumed yet.
+        await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=4, timeout_seconds=6)
         try:
             async with asyncio.timeout(120):
                 while not (w.rows("SELECT 1 FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)
@@ -1020,6 +1021,15 @@ async def exercise_native_handoff(
         decision_id, = w.rows("SELECT id FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)[0]
         assert review_gateway.chat.await_count == 2, review_gateway.chat.await_count
         assert w.rows("SELECT status FROM agents.worker_runs WHERE id=%s", qa_dispatch.worker_run_id) == [("COMPLETED",)]
+        [(qa_decision_id, qa_review_id)] = w.rows("""
+            SELECT id, review_id FROM governance.manager_qa_result_decisions
+            WHERE assignment_id=%s AND workflow_run_id=%s AND worker_run_id=%s AND worker_result_id=%s
+        """, probe.assignment, probe.workflow_run, qa_dispatch.worker_run_id, qa_receipt.worker_result_id)
+        # Wait for the committed opinion above so this extra HTTP read cannot race its second Policy binding check.
+        qa_snapshot = await control.read_worker_result_review(
+            reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
+        )
+        assert (qa_snapshot.qa_run_decision_id, qa_snapshot.qa_run_review_id) == (qa_decision_id, qa_review_id)
         assert_task_open("before_consumption")
         # A live candidate keeps the Task open although the successor's Run completes.
         with broken("sibling_unstarted_candidate"):
