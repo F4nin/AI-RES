@@ -116,6 +116,21 @@ MinIO-подготовки сохранились. Независимый securi
 пины для amd64/arm64 и сохранение file capabilities и Compose hardening.
 Журнал runtime `/tmp/g03-package-check-runtime.log`.
 
+На SHA `0f4368e5209` в [PR #40](https://github.com/F4nin/AI-RES/pull/40)
+Linux infra-runtime повторно подтвердил 148 passed, 19 проверок LLM PoC и
+0 HIGH/CRITICAL с исправлением в каждом обновлённом образе. Контракты и
+infra-static прошли. Три G02 native сценария завершились успешно.
+Следующий protected Compose запуск остановился на bind отсутствующего
+манифеста сверки. Изолированная конфигурация теперь формируется самим
+тестовым запуском с временным scope. Фикстура G02 читает только свои
+секреты, Worker PostgreSQL-доступ туда не добавлен.
+`backend/.venv/bin/python -B -m infra.temporal_auth_poc.protected_candidate`
+прошёл локально на PostgreSQL/native Temporal: 1 passed за 17.31 с,
+exit 0, 58.75 с со стеком. `compose_cutover` прошёл все три фазы stock,
+native и rollback за 86.41 с, exit 0. Журналы
+`/tmp/g03-pr40-protected-fixture-final.log` и `/tmp/g03-pr40-cutover_fixture-retry.log`.
+[Linux infra-runtime](https://github.com/F4nin/AI-RES/actions/runs/47193378331/job/144564683258).
+
 Доставка ускоренного CI включена в `feat/g03-worker-execution` по поручению
 владельца. Исходный замер разбиения выполнен в [ветке ускорения](CI_2026_12_03_TEST_FEEDBACK.md).
 Для следующих локальных прогонов `pre-pr` запускает `infra-test-static`

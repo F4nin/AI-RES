@@ -656,6 +656,7 @@ async def exercise_worker_transport(
 
 COMPOSE_CANDIDATE = os.environ.get("G02_NATIVE_COMPOSE_CANDIDATE") == "1"
 COMPOSE_NETWORK = COMPOSE_CANDIDATE and os.environ.get("G02_NATIVE_COMPOSE_NETWORK") == "1"
+PROTECTED_ENTRYPOINTS = COMPOSE_NETWORK and os.environ.get("G02_PROTECTED_ENTRYPOINTS") == "1"
 COMPOSE_SECRETS = Path("/run/secrets")
 
 
@@ -677,6 +678,7 @@ class ComposePg(Pg):
         }
         if COMPOSE_NETWORK:
             self.passwords["ai_res_outbox_dispatcher"] = (COMPOSE_SECRETS / "outbox_db_password").read_text()
+        if COMPOSE_NETWORK and not PROTECTED_ENTRYPOINTS:
             self.passwords["ai_res_worker_platform_api"] = (COMPOSE_SECRETS / "worker_platform_api_db_password").read_text()
             self.passwords["ai_res_checkpointer"] = (COMPOSE_SECRETS / "checkpointer_db_password").read_text()
 
@@ -1776,7 +1778,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                            "history_sha256": hashlib.sha256(wire).hexdigest()}, manifest)
 
 
-@pytest.mark.skipif(os.environ.get("G02_PROTECTED_ENTRYPOINTS") != "1", reason="requires the protected Compose services")
+@pytest.mark.skipif(not PROTECTED_ENTRYPOINTS, reason="requires the protected Compose services")
 async def test_standalone_compose_protected_entrypoints(iam_world, tmp_path):
     from check import client
 
