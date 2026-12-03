@@ -1,5 +1,32 @@
 # G03 — Выполнение и независимый QA
 
+## Техническое закрытие · PR #40 · 2026-12-03
+
+**G03 DONE.** S22–S25 **VERIFIED / DONE** в согласованном техническом
+объёме. [PR #40](https://github.com/F4nin/AI-RES/pull/40) влит в `main` коммитом `7796e2e540c19931fefbb0f57aeb804664b257d4`.
+Git-дерево проверенного SHA `20693d6594278c5f4f6233cfd814e6952cc3d383` и merge-коммита
+совпадает (`ac58d0c83a54a0009a3f597b29198570cd4444c6`).
+
+| Gate | Результат |
+|---|---|
+| G1, G2, G4 | Ruff, mypy и import-linter прошли. Contracts 82 passed, Renovate 10 passed. Локальный `pre-pr` прошёл по совокупности проверок после продолжения с места падения. |
+| G3, G6 | Linux Core 4 434 passed и 4 skipped, Bifrost 80 passed. Два Compose-сценария проверены в отдельном native job на том же SHA. Два локальных варианта стенда с SQLite и PostgreSQL не запускались на этом SHA. Infra static 248 passed, runtime 148 passed, synthetic LLM PoC 19 passed. PostgreSQL-история миграций, drift, grants и RLS проверены. |
+| G5 | Native Temporal подтвердил mTLS, ограниченные credentials, replay, CONSULTATION, синтетический Worker Gateway и два HANDOFF с QA. Аудит 112 runtime-зависимостей прошёл, scanner не нашёл секретов. У четырёх собственных runtime-образов и native Temporal 0 исправляемых HIGH/CRITICAL. |
+| G7 | Независимые code, coordination, database и security reviews выполнены. Блокирующие замечания исправлены и перепроверены. |
+| G8, G9 | Обновлены статусы, roadmap, индекс промптов и отчёты S22–S25. [Отчёт и локальные журналы](../reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md). |
+
+[Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47195686508) и [Contracts](https://github.com/F4nin/AI-RES/actions/runs/47195686760) успешны на точном SHA PR. Core занял 29:36,
+Bifrost 13:28, Native 13:45. Все три задания запущены параллельно.
+Проверки общего runtime и скана также завершены успешно. В `pre-pr`
+каждый инфраструктурный тест теперь запускается один раз.
+Дополнительные прогоны после слияния: [CI merge-коммита](https://github.com/F4nin/AI-RES/actions/runs/47201267196) · [Contracts merge-коммита](https://github.com/F4nin/AI-RES/actions/runs/47201267009).
+
+В G03 использован синтетический профиль OD-21. Допуск реального профиля
+и включение CONSULTATION в целевом окружении остаются отдельными
+решениями по OD-21 и NCP-35. Миграции до 0144 прошли в проверенной
+изолированной среде. Статусы переносимых сценариев и правила доступа
+зафиксированы в [traceability](../REQUIREMENTS_TRACEABILITY.md).
+
 ## 2026-12-03 · защищённый Worker и сквозной CONSULTATION
 
 G03 IN_PROGRESS. NCP-38 проверен с отдельным Worker и синтетическим
@@ -950,10 +977,10 @@ admission и авторитетными источниками Gate.
 
 | Этап | Зависимости | Состояние |
 |---|---|---|
-| S22 · Readiness Gate | S14, S17, S18, S19, S21 VERIFIED/DONE | IN_PROGRESS. Назначенная оценка Manager, текущие факты Plan v2 и отдельный детерминированный Gate проверены в настроенной композиции. Проверены финальная revalidation и замена истёкшего lease. [Отчёт](../increments/S22_readiness_gate_REPORT.md) |
-| S23 · WorkerRun и LangGraph | S15 VERIFIED/DONE, далее интеграция Gate S22 | IN_PROGRESS. Подписанный вход авторизует первый старт и сохраняет scope, неизменяемый результат и idempotency receipt. Native Temporal проверен с приватными ролями и защищённым синтетическим Gateway. Реальный профиль и egress требуют отдельного допуска OD-21. [Отчёт](../increments/S23_worker_run_lifecycle_langgraph_REPORT.md) |
-| S24 · Координация | S23 | IN_PROGRESS. Изолированный native Temporal подтвердил HANDOFF и выдачу CONSULTATION по действующей ACL живой попытке. PostgreSQL подтвердил штатную материализацию делегированной Task из одобренного PlanItem. Открыты целевое включение CONSULTATION и общая приёмка. [Отчёт](../increments/S24_manager_worker_coordination_REPORT.md) |
-| S25 · Независимый QA | S24 | IN_PROGRESS. Native HANDOFF прошёл до независимого QA и решения Manager. PostgreSQL покрыл новый Gate доработки и завершение Task/Plan после цепочки QA. PRIMARY-квитанция восстановлена после потери ответа в нетерминальной Operation. Общая приёмка открыта. [Отчёт](../increments/S25_independent_qa_rework_REPORT.md) |
+| S22 · Readiness Gate | S14, S17, S18, S19, S21 VERIFIED/DONE | VERIFIED / DONE. Назначенная оценка Manager, текущие факты Plan v2, финальная revalidation и замена истёкшего lease проверены. [Отчёт](../increments/S22_readiness_gate_REPORT.md) |
+| S23 · WorkerRun и LangGraph | S15 VERIFIED/DONE, далее интеграция Gate S22 | VERIFIED / DONE. Подписанный вход, неизменяемый Result, synthetic Gateway и точное terminal восстановление проверены в защищённой композиции. Реальный профиль требует OD-21. [Отчёт](../increments/S23_worker_run_lifecycle_langgraph_REPORT.md) |
+| S24 · Координация | S23 | VERIFIED / DONE. Native HANDOFF и CONSULTATION проверены с отдельными назначениями и Policy. PostgreSQL подтвердил материализацию делегированной Task из одобренного PlanItem. Целевое включение CONSULTATION следует NCP-35. [Отчёт](../increments/S24_manager_worker_coordination_REPORT.md) |
+| S25 · Независимый QA | S24 | VERIFIED / DONE. Независимый QA, новый Gate доработки и восстановление PRIMARY проверены на PostgreSQL и Temporal. [Отчёт](../increments/S25_independent_qa_rework_REPORT.md) |
 
 Владелец 2026-11-24 утвердил новые события с сохранением legacy (NCP-20),
 nullable outcome/time только для `EVALUATOR_ERROR` с проверкой совместимости,

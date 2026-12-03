@@ -1,5 +1,10 @@
 # IMPLEMENTATION_STATUS
 
+**G03 DONE · 2026-12-03.** S22–S25 **VERIFIED / DONE** в синтетическом
+техническом объёме. [PR #40](https://github.com/F4nin/AI-RES/pull/40) влит в `main`. Локальный `pre-pr` после
+продолжения и обязательный [Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47195686508) прошли. Ускорение CI включено в поставку.
+[Паспорт группы и evidence](groups/G03_WORK.md).
+
 **G03 · ADR-340–342 · 2026-12-03.** Изолированный Protected Compose с
 синтетической моделью и два native назначения CONSULTATION/QA прошли
 целевые проверки. HANDOFF после DENY и гонка Result покрыты PostgreSQL.
@@ -1183,11 +1188,11 @@ Commit/push/PR/newCI нет. Ниже исторические checkpoints, ак
 | S19 | ContextPackageVersion (минимальный Context Builder) | VERIFIED: local pre-pr exit0 (backend1565,infra369,runtime148,contracts22,Renovate10,PoC19); targeted107; 3 independent reviews APPROVE; exact-head и post-merge Linux success | DONE (ADR-032), PR31 MERGED99e5ec1; G01: S18 отдельной строкой | [report](increments/S19_context_package_versioning_REPORT.md) |
 | S20 | Project/Epic intake и Manager interaction | VERIFIED в техническом объёме: защищённый Manager, G-107, pre-pr и Linux CI | DONE, PR #36. Штатный MANAGER_INTAKE ждёт отдельного допуска | [Отчёт](increments/S20_project_epic_intake_manager_REPORT.md) |
 | S21 | Plan & Task orchestration | VERIFIED: PlanVersion, createTask, Cancel/replay, G-107, pre-pr и Linux CI | DONE, PR #36 | [Отчёт](increments/S21_plan_task_orchestration_REPORT.md) |
-| S22 | Readiness Gate | IN_PROGRESS | Полный этап IMPLEMENTATION NOT VERIFIED | [Отчёт](increments/S22_readiness_gate_REPORT.md) |
-| S23 | WorkerRun lifecycle и LangGraph runtime | IN_PROGRESS, технический срез | Защищённая композиция и полный этап IMPLEMENTATION NOT VERIFIED | [Отчёт](increments/S23_worker_run_lifecycle_langgraph_REPORT.md) |
-| S24 | Manager–Worker coordination | IN_PROGRESS | Технический срез G03 | [Отчёт](increments/S24_manager_worker_coordination_REPORT.md) |
-| S25 | Independent QA и rework | IN_PROGRESS | Технический срез G03 | [Отчёт](increments/S25_independent_qa_rework_REPORT.md) |
-| S26 | Requirements lifecycle, approvals, decisions & uncertainty | NOT_STARTED | PENDING_DEPS | — |
+| S22 | Readiness Gate | VERIFIED / DONE | Readiness Gate, текущий Plan и финальная revalidation, G03 PR #40 | [Отчёт](increments/S22_readiness_gate_REPORT.md) |
+| S23 | WorkerRun lifecycle и LangGraph runtime | VERIFIED / DONE | Защищённый WorkerRun, synthetic Gateway и восстановление, G03 PR #40 | [Отчёт](increments/S23_worker_run_lifecycle_langgraph_REPORT.md) |
+| S24 | Manager–Worker coordination | VERIFIED / DONE | Native CONSULTATION, HANDOFF и scoped coordination, G03 PR #40 | [Отчёт](increments/S24_manager_worker_coordination_REPORT.md) |
+| S25 | Independent QA и rework | VERIFIED / DONE | Независимый QA, rework и восстановление PRIMARY, G03 PR #40 | [Отчёт](increments/S25_independent_qa_rework_REPORT.md) |
+| S26 | Requirements lifecycle, approvals, decisions & uncertainty | NOT_STARTED | READY | — |
 | S27 | Knowledge ingestion и indexing | NOT_STARTED | READY (embeddings — после OD-01) | — |
 | S28 | Retrieval API и полный Context Builder | NOT_STARTED | PENDING_DEPS | — |
 | S29 | Connector MVP (read-only) | NOT_STARTED | PENDING_DEPS | — |

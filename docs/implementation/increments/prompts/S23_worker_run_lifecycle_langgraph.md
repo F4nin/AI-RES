@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Inc. 7 (LangGraph), Add. v1.1 Inc. 14, Add. v1.15 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: IN_PROGRESS, технический срез.** Подключение защищённого runtime ожидает интеграции S22. [Отчёт](../S23_worker_run_lifecycle_langgraph_REPORT.md).
+> **СТАТУС ПРОМПТА: DONE.** [Приёмка G03](../../groups/G03_WORK.md).
 
 ## 1. Роль и полномочия
 

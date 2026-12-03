@@ -1,5 +1,11 @@
 # S22 — Readiness Gate
 
+## Техническая приёмка G03 · 2026-12-03
+
+**VERIFIED / DONE.** Readiness Gate, текущий Plan и финальная revalidation. Локальная приёмка и Linux-проверки
+завершены в согласованном синтетическом объёме G03. [PR #40](https://github.com/F4nin/AI-RES/pull/40) влит в `main`.
+[Общий отчёт о проверках](../groups/G03_WORK.md).
+
 ## ADR-342 · Gate дочерней CONSULTATION · 2026-12-03
 
 Точный PlanItem проходит Gate из `WAITING_FOR_DEPENDENCY`. Записаны
