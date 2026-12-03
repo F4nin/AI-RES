@@ -72,6 +72,7 @@ def main() -> None:
         project = "aires-g02-cutover-" + token_hex(6)
         env = {
             **os.environ, "G02_PROTECTED_DIR": str(root / "g02"), "G02_TEST_ROOT": str(root),
+            "G02_RECONCILIATION_FILE": str(root / "reconciliation.json"),
             "G02_REQUEST_MAX_BYTES": "4096", "G02_CREDENTIAL_MAX_BYTES": "2048", "G02_MAX_CONNECTIONS": "32",
             "G02_CREDENTIAL_TTL_SECONDS": "30", "G02_NAMESPACE_RETENTION_SECONDS": "86400",
         }

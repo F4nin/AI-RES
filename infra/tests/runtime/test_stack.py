@@ -8,7 +8,7 @@ import ssl
 
 import pytest
 
-from tests.runtime.helpers import LONG_RUNNING, ONE_SHOT, compose, exec_in, image_secret_hits, inspect, sh
+from tests.runtime.helpers import LONG_RUNNING, ONE_SHOT, PROJECT_NAME, compose, exec_in, image_secret_hits, inspect, sh
 
 pytestmark = pytest.mark.runtime
 PRIVATE_PROBE = "import socket,sys\ns=socket.socket();s.settimeout(3)\ntry:\n    s.connect((sys.argv[1],int(sys.argv[2])));print('CONNECTED')\nexcept Exception as e:\n    print('FAILED',type(e).__name__)\n"
@@ -81,7 +81,7 @@ def test_persist_023_network_part_only_allowlisted_services_on_data_network():
     assert not {"manager-runtime", "worker-runtime"} & allowed
     for svc in LONG_RUNNING + ONE_SHOT:
         nets = set(inspect(svc)["NetworkSettings"]["Networks"])
-        assert ("ai-res_data" in nets) == (svc in allowed), (svc, nets)
+        assert (f"{PROJECT_NAME}_data" in nets) == (svc in allowed), (svc, nets)
 
 
 # --- egress ------------------------------------------------------------------------------------------------------------------
@@ -231,7 +231,12 @@ def test_secret_values_are_not_in_logs(secret_values):
         assert value not in logs, f"secret {name} found in container logs"
 
 
-IMAGES = ["ai-res/api:dev", "ai-res/minio:RELEASE.2025-10-15T17-29-55Z", "ai-res/minio-mc:RELEASE.2025-08-13T08-35-41Z", "ai-res/caddy:2.11.9"]
+IMAGES = {
+    "api": "ai-res/api:dev",
+    "minio": "ai-res/minio:RELEASE.2025-10-15T17-29-55Z",
+    "minio-init": "ai-res/minio-mc:RELEASE.2025-08-13T08-35-41Z",
+    "reverse-proxy": "ai-res/caddy:2.11.9",
+}
 
 
 def test_image_layer_scan_detects_a_planted_canary(tmp_path):
@@ -246,11 +251,13 @@ def test_image_layer_scan_detects_a_planted_canary(tmp_path):
     assert hits, "scan is blind: a planted canary was not found"
 
 
-@pytest.mark.parametrize("image", IMAGES)
-def test_secret_values_are_not_in_image_layers(image, tmp_path, secret_values):
+@pytest.mark.parametrize(("service", "reference"), IMAGES.items())
+def test_secret_values_are_not_in_image_layers(service, reference, tmp_path, secret_values):
     needles = [v.strip().encode() for v in secret_values.values() if len(v.strip()) >= 12]
     assert len(needles) == len(secret_values)  # every secret (including minio_root_user) is searched for
-    assert not image_secret_hits(image, needles, tmp_path), f"secret value(s) found in {image}"
+    container = inspect(service)
+    assert container["Config"]["Image"] == reference
+    assert not image_secret_hits(container["Image"], needles, tmp_path), f"secret value(s) found in {service} image"
 
 
 def test_secrets_mounted_only_into_services_that_need_them():

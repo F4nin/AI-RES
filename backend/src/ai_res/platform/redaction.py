@@ -74,6 +74,7 @@ _LABELED_PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     ("assignment", re.compile(r"(?i)(?<![A-Za-z0-9])[\"']?[A-Za-z0-9_-]{0,32}(password|passwd|secret|token|api[-_]?key|authorization)"
                               r"[A-Za-z0-9_-]{0,32}[\"']?\s*[=:]\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)"), False),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), True),  # JWT-like
+    ("platform_credential", re.compile(r"(?<![A-Za-z0-9_-])ar[12]\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{86}(?![A-Za-z0-9_-])"), True),
     ("url_credentials", re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,15}://[^\s/@:]+:[^\s/@]+@[^\s]+"), True),  # URL with embedded credentials
     ("connection_string", re.compile(r"(?i)\b(postgres(?:ql)?|redis|amqp|mongodb)://[^\s]+"), True),
     ("known_key_prefix", _KNOWN_KEY, True),

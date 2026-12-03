@@ -11,10 +11,11 @@ import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
 from itertools import count
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from ai_res.llm.errors import BudgetExhausted, BudgetNotEstablished, BudgetUnenforceable
-from ai_res.llm.registry import CostRates
+from ai_res.llm.registry import CostRates, ModelProfile
+from ai_res.llm.types import LLMRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,20 @@ class BudgetLedgerPort(Protocol):
 
     async def release(self, reservation: Reservation) -> None:
         """Give a reservation back when no usage is known to have occurred."""
+
+
+@runtime_checkable
+class RequestBoundBudgetLedgerPort(BudgetLedgerPort, Protocol):
+    async def reserve_model_request(
+        self, request: LLMRequest, profile: ModelProfile, *, tokens: int, cost: Decimal | None, currency: str | None,
+    ) -> Reservation:
+        """Authorize and hold the quote for the actual request and selected profile."""
+
+
+@runtime_checkable
+class DispatchCheckedBudgetLedgerPort(RequestBoundBudgetLedgerPort, Protocol):
+    async def verify_model_dispatch(self, request: LLMRequest, profile: ModelProfile, reservation: Reservation) -> None:
+        """Revalidate the live authority and the open hold immediately before calling the transport."""
 
 
 @dataclass(slots=True)

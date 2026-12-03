@@ -1,0 +1,189 @@
+--- a/service/frontend/workflow_handler.go
++++ b/service/frontend/workflow_handler.go
+@@ -70,6 +70,7 @@
+ 	"go.temporal.io/server/common/util"
+ 	"go.temporal.io/server/common/worker_versioning"
+ 	"go.temporal.io/server/service/history/api"
++	"go.temporal.io/server/service/history/api/consultationactivity"
+ 	"go.temporal.io/server/service/worker/batcher"
+ 	"go.temporal.io/server/service/worker/deployment"
+ 	"go.temporal.io/server/service/worker/scheduler"
+@@ -2831,6 +2832,10 @@
+ 		return nil, err
+ 	}
+ 
++	if result, requested, err := consultationactivity.ForwardFrontendObservation(ctx, wh.historyClient, namespaceID.String(), request); requested {
++		return result, err
++	}
++
+ 	response, err := wh.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+ 		NamespaceId: namespaceID.String(),
+ 		Request:     request,
+--- a/client/history/client.go
++++ b/client/history/client.go
+@@ -7,6 +7,7 @@
+ 	"context"
+ 	"math/rand"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"go.temporal.io/api/serviceerror"
+@@ -266,10 +267,34 @@
+ 	return nil
+ }
+ 
++type consultationObservationKey struct{}
++
++// WithSingleConsultationAttempt scopes private observation to one dispatch.
++// Preserve the same guard if the Frontend retries its handler.
++func WithSingleConsultationAttempt(ctx context.Context) context.Context {
++	if consultationDispatch(ctx) != nil {
++		return ctx
++	}
++	return context.WithValue(ctx, consultationObservationKey{}, &atomic.Bool{})
++}
++
++func consultationDispatch(ctx context.Context) *atomic.Bool {
++	dispatch, _ := ctx.Value(consultationObservationKey{}).(*atomic.Bool)
++	return dispatch
++}
++
+ func (c *clientImpl) executeWithRedirect(
+ 	ctx context.Context,
+ 	shardID int32,
+ 	op clientOperation,
+ ) error {
++	if dispatch := consultationDispatch(ctx); dispatch != nil {
++		return c.redirector.execute(ctx, shardID, func(ctx context.Context, client historyservice.HistoryServiceClient) error {
++			if !dispatch.CompareAndSwap(false, true) {
++				return serviceerror.NewUnavailable("Activity observation unavailable")
++			}
++			return op(ctx, client)
++		})
++	}
+ 	return c.redirector.execute(ctx, shardID, op)
+ }
+--- a/client/history/retryable_client_gen.go
++++ b/client/history/retryable_client_gen.go
+@@ -151,6 +151,9 @@
+ 	request *historyservice.DescribeWorkflowExecutionRequest,
+ 	opts ...grpc.CallOption,
+ ) (*historyservice.DescribeWorkflowExecutionResponse, error) {
++	if consultationDispatch(ctx) != nil {
++		return c.client.DescribeWorkflowExecution(ctx, request, opts...)
++	}
+ 	var resp *historyservice.DescribeWorkflowExecutionResponse
+ 	op := func(ctx context.Context) error {
+ 		var err error
+--- /dev/null
++++ b/client/history/consultation_observation_test.go
+@@ -0,0 +1,64 @@
++package history
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"go.temporal.io/api/serviceerror"
++	"go.temporal.io/server/api/historyservice/v1"
++	"go.temporal.io/server/common/backoff"
++	"google.golang.org/grpc"
++)
++
++type consultationTestClient struct {
++	historyservice.HistoryServiceClient
++	dispatches int
++}
++
++func (c *consultationTestClient) DescribeWorkflowExecution(context.Context, *historyservice.DescribeWorkflowExecutionRequest, ...grpc.CallOption) (*historyservice.DescribeWorkflowExecutionResponse, error) {
++	c.dispatches++
++	return nil, serviceerror.NewUnavailable("ambiguous response")
++}
++
++type consultationTestRedirector struct {
++	redirector
++	stub *consultationTestClient
++}
++
++func (r *consultationTestRedirector) execute(ctx context.Context, _ int32, op clientOperation) error {
++	// The operation provided to a redirector can be called for each owner.
++	_ = op(ctx, r.stub)
++	return op(ctx, r.stub)
++}
++
++func TestConsultationSingleHistoryDispatch(t *testing.T) {
++	ctx := WithSingleConsultationAttempt(t.Context())
++	request := &historyservice.DescribeWorkflowExecutionRequest{}
++	stub := &consultationTestClient{}
++	policy := backoff.NewExponentialRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
++	retryable := NewRetryableClient(stub, policy, func(error) bool { return true })
++	if _, err := retryable.DescribeWorkflowExecution(ctx, request); err == nil || stub.dispatches != 1 {
++		t.Fatalf("private observation: got %d attempts, error %v", stub.dispatches, err)
++	}
++	stub.dispatches = 0
++	if _, err := retryable.DescribeWorkflowExecution(t.Context(), request); err == nil || stub.dispatches != 2 {
++		t.Fatalf("ordinary describe: got %d attempts, error %v", stub.dispatches, err)
++	}
++
++	stub.dispatches = 0
++	r := &consultationTestRedirector{stub: stub}
++	client := &clientImpl{redirector: r, numberOfShards: 4, timeout: time.Second}
++	if _, err := client.DescribeWorkflowExecution(ctx, request); err == nil || stub.dispatches != 1 {
++		t.Fatalf("private redirect: got %d attempts, error %v", stub.dispatches, err)
++	}
++	// A Frontend server retry enters the handler with the same parent guard.
++	reentry := WithSingleConsultationAttempt(ctx)
++	if _, err := client.DescribeWorkflowExecution(reentry, request); err == nil || stub.dispatches != 1 {
++		t.Fatalf("private handler retry: got %d attempts, error %v", stub.dispatches, err)
++	}
++	stub.dispatches = 0
++	if _, err := client.DescribeWorkflowExecution(t.Context(), request); err == nil || stub.dispatches != 2 {
++		t.Fatalf("ordinary redirect: got %d attempts, error %v", stub.dispatches, err)
++	}
++}
+--- a/common/membership/static/monitor.go
++++ b/common/membership/static/monitor.go
+@@ -19,6 +19,8 @@
+ 		All []string
+ 		// Address of this host. May be empty if this host is not running this service.
+ 		Self string
++		// ProbeLookup is set by the isolated native test binary only.
++		ProbeLookup func() membership.HostInfo
+ 	}
+ )
+ 
+@@ -29,7 +31,9 @@
+ func newStaticMonitor(hosts map[primitives.ServiceName]Hosts) membership.Monitor {
+ 	resolvers := make(map[primitives.ServiceName]*staticResolver, len(hosts))
+ 	for service, hostList := range hosts {
+-		resolvers[service] = newStaticResolver(hostList.All)
++		resolver := newStaticResolver(hostList.All)
++		resolver.probeLookup = hostList.ProbeLookup
++		resolvers[service] = resolver
+ 	}
+ 
+ 	return &staticMonitor{
+--- a/common/membership/static/service_resolver.go
++++ b/common/membership/static/service_resolver.go
+@@ -13,7 +13,8 @@
+ 	hostInfos []membership.HostInfo
+ 	listeners map[string]chan<- *membership.ChangedEvent
+ 
+-	hashfunc func([]byte) uint32
++	hashfunc    func([]byte) uint32
++	probeLookup func() membership.HostInfo
+ }
+ 
+ func newStaticResolver(hosts []string) *staticResolver {
+@@ -51,6 +52,9 @@
+ }
+ 
+ func (s *staticResolver) Lookup(key string) (membership.HostInfo, error) {
++	if s.probeLookup != nil {
++		return s.probeLookup(), nil
++	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	if len(s.hostInfos) == 0 {

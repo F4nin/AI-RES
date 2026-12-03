@@ -1,4 +1,5 @@
 """Architecture tests (ADR-008/009, Spec §9): import-linter contracts must hold and must be able to fail."""
+import ast
 import subprocess
 import sys
 import textwrap
@@ -58,3 +59,19 @@ def test_no_endpoints_without_contract_in_s02():
 
     app = create_app(Settings(environment="test"))
     assert [r.path for r in app.routes if hasattr(r, "methods")] == []  # contract-first: no routes in S02
+
+
+def test_only_the_worker_result_validator_uses_the_private_repository_write():
+    from ai_res.modules.worker_runs.repository import WorkerRunRepository
+
+    assert not hasattr(WorkerRunRepository, "store_result")
+    source = BACKEND / "src" / "ai_res"
+    validator = source / "modules" / "worker_runs" / "results.py"
+    unexpected_accesses = [
+        f"{path.relative_to(source)}:{node.lineno}"
+        for path in sorted(source.rglob("*.py"))
+        if path != validator
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Attribute) and node.attr == "_store_validated_result"
+    ]
+    assert not unexpected_accesses, unexpected_accesses

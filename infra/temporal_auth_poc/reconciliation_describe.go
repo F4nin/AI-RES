@@ -34,6 +34,69 @@ func (c *nativeAuthorizationClient) checkExecutionAuthority(ctx context.Context,
 	}
 }
 
+type planDispatchWakePayload struct {
+	EventID                 string `json:"event_id"`
+	InvalidatedAssignmentID string `json:"invalidated_assignment_id"`
+}
+
+type planDispatchWakeIntent struct {
+	EventID                 string `json:"eventId"`
+	InvalidatedAssignmentID string `json:"invalidatedAssignmentId"`
+	OperationID             string `json:"operationId"`
+	WorkflowRunID           string `json:"workflowRunId"`
+	Namespace               string `json:"namespace"`
+}
+
+func exactPlanDispatchWake(request *workflowservice.SignalWorkflowExecutionRequest, expectedNamespace string) (planDispatchWakeIntent, bool) {
+	if request == nil || expectedNamespace == "" || request.GetNamespace() != expectedNamespace ||
+		request.GetSignalName() != "refresh_plan_dispatch" ||
+		!allowedFields(request.ProtoReflect(), "namespace", "workflow_execution", "signal_name", "request_id", "input") {
+		return planDispatchWakeIntent{}, false
+	}
+	execution := request.GetWorkflowExecution()
+	if execution == nil || !allowedFields(execution.ProtoReflect(), "workflow_id", "run_id") {
+		return planDispatchWakeIntent{}, false
+	}
+	operation, assigned := strings.CutPrefix(execution.GetWorkflowId(), "operation-")
+	var payload planDispatchWakePayload
+	if !assigned || !uuidForm.MatchString(operation) || !uuidForm.MatchString(execution.GetRunId()) ||
+		!exactTaskPayload(request.GetInput(), &payload) || payload.EventID != request.GetRequestId() ||
+		!uuidForm.MatchString(payload.EventID) ||
+		(payload.InvalidatedAssignmentID != "" && !uuidForm.MatchString(payload.InvalidatedAssignmentID)) {
+		return planDispatchWakeIntent{}, false
+	}
+	return planDispatchWakeIntent{payload.EventID, payload.InvalidatedAssignmentID, operation, execution.GetRunId(), expectedNamespace}, true
+}
+
+type planCoordinationNoticeIntent struct {
+	EventID       string `json:"eventId"`
+	OperationID   string `json:"operationId"`
+	WorkflowRunID string `json:"workflowRunId"`
+	Namespace     string `json:"namespace"`
+}
+
+func exactPlanCoordinationNotice(request *workflowservice.SignalWorkflowExecutionRequest, expectedNamespace string) (planCoordinationNoticeIntent, bool) {
+	if request == nil || expectedNamespace == "" || request.GetNamespace() != expectedNamespace ||
+		request.GetSignalName() != "notify_worker_coordination_v1" ||
+		!allowedFields(request.ProtoReflect(), "namespace", "workflow_execution", "signal_name", "request_id", "input") {
+		return planCoordinationNoticeIntent{}, false
+	}
+	execution := request.GetWorkflowExecution()
+	if execution == nil || !allowedFields(execution.ProtoReflect(), "workflow_id", "run_id") {
+		return planCoordinationNoticeIntent{}, false
+	}
+	operation, assigned := strings.CutPrefix(execution.GetWorkflowId(), "operation-")
+	var payload struct {
+		EventID string `json:"event_id"`
+	}
+	if !assigned || !uuidForm.MatchString(operation) || !uuidForm.MatchString(execution.GetRunId()) ||
+		!exactTaskPayload(request.GetInput(), &payload) || payload.EventID != request.GetRequestId() ||
+		!uuidForm.MatchString(payload.EventID) {
+		return planCoordinationNoticeIntent{}, false
+	}
+	return planCoordinationNoticeIntent{payload.EventID, operation, execution.GetRunId(), expectedNamespace}, true
+}
+
 type boundCancellation struct {
 	AssignmentID  string `json:"assignmentId"`
 	OperationID   string `json:"operationId"`

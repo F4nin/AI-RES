@@ -27,7 +27,7 @@ from ai_res.platform.pagination import KeyRing, encode_cursor
 from ai_res.platform.ports import Effect, PolicyRequest
 from ai_res.policy.engine import PolicyEngine
 
-from .test_agents_execution_schema import new_run
+from .test_agents_execution_schema import new_check, new_eval, new_run
 from .test_operations_work_schema import new_epic, new_op, new_task
 
 pytestmark = pytest.mark.postgres
@@ -134,7 +134,49 @@ async def test_org_auditor_sees_every_project_of_its_own_organization_and_nothin
 
 
 GETS = [("projects/{p}", "p"), ("projects/{p}/epics", "p"), ("projects/{p}/requirements", "p"), ("projects/{p}/sources", "p"), ("projects/{p}/artifacts", "p"),
-        ("epics/{e}", "epic"), ("epics/{e}/tasks", "epic"), ("tasks/{e}", "task"), ("requirements/{e}/versions", "req"), ("artifacts/{e}/versions", "art"), ("worker-runs/{e}", "run"), ("operations/{e}", "op")]
+        ("epics/{e}", "epic"), ("epics/{e}/tasks", "epic"), ("tasks/{e}", "task"), ("requirements/{e}/versions", "req"), ("artifacts/{e}/versions", "art"),
+        ("worker-runs/{e}", "run"), ("worker-runs/{e}/readiness-evaluations", "run"), ("operations/{e}", "op")]
+
+
+async def test_readiness_history_preserves_legacy_schema_and_paginates_with_evaluator_errors(w: World) -> None:
+    run = w.ids["run1"]
+    with w.iam.pg.connect() as connection:
+        with connection.transaction():
+            ready = new_eval(connection, run)
+            new_check(connection, run, ready, "TASK")
+            new_check(connection, run, ready, "PRIVATE_DIAGNOSTIC")
+        failure = new_eval(connection, run, number=2, status="EVALUATOR_ERROR", outcome=None, without_time=True)
+        connection.execute(
+            "UPDATE agents.worker_runs SET latest_readiness_evaluation_id = %s, row_version = row_version + 1 WHERE id = %s",
+            [failure, run],
+        )
+    path = f"/api/v1/worker-runs/{run}/readiness-evaluations"
+    media = "application/vnd.aires.readiness-history.v1+json"
+    async with await w.client(w.viewer) as client:
+        legacy = await client.get(path, params={"limit": 1})
+        assert legacy.status_code == 200
+        assert legacy.headers["content-type"] == "application/json"
+        first = legacy.json()
+        conforms(first["items"][0], "ReadinessEvaluationSummary")
+        assert first["items"][0]["id"] == str(ready)
+        assert first["items"][0]["supersededBy"] == str(failure)
+        assert first["items"][0]["checkSummaries"] == [{"checkCode": "TASK", "result": "PASS"}]
+        cursor = first["page"]["nextCursor"]
+        assert (await client.get(path, params={"cursor": cursor}, headers={"Accept": "application/json"})).status_code == 406
+        preferred = await client.get(path, params={"limit": 1}, headers={"Accept": "application/json;q=1, " + media + ";q=0.1"})
+        assert preferred.status_code == 200 and preferred.headers["content-type"] == "application/json"
+        default_error = await client.get(path, params={"cursor": cursor})
+        assert default_error.status_code == 200 and default_error.headers["content-type"] == media
+        disabled = await client.get(path, headers={"Accept": media + ";q=0"})
+        assert disabled.status_code == 406
+        result = await client.get(path, params={"cursor": cursor}, headers={"Accept": media})
+        assert result.status_code == 200 and result.headers["content-type"] == media
+        current = yaml.safe_load((CONTRACTS / "openapi/AI_RES_Public_API_v1.4.yaml").read_text())
+        definition = current["paths"]["/worker-runs/{workerRunId}/readiness-evaluations"]["get"]["responses"]["200"]["content"][media]["schema"]
+        jsonschema.validate(result.json(), {**definition, "components": current["components"]}, format_checker=jsonschema.FormatChecker())
+        item, = result.json()["items"]
+        assert item["id"] == str(failure) and item["outcome"] is None and item["evaluatedAt"] is None and item["isCurrent"]
+        assert result.json()["page"] == {"nextCursor": None, "hasMore": False}
 
 
 @pytest.mark.parametrize(("template", "kind"), GETS)

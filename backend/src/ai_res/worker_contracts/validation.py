@@ -1,4 +1,4 @@
-"""Fail-closed validation of Worker contracts in four points (S14, DOC-007 v1.1 WORKING, ADR-021).
+"""Fail-closed validation of Worker contracts in four points (S14, DOC-007 v1.1 BASELINED, NCP-04).
 
 Points: ENQUEUE and PRE_EXECUTION check the Envelope; RESULT_RECEIPT and DOWNSTREAM check the Result and the Notice. The order is fixed: an independent JSON
 snapshot of the payload (so what is validated is exactly what a caller may store; NaN, lone surrogates and oversize payloads are refused), `contractVersion`
@@ -19,12 +19,12 @@ from pydantic import BaseModel
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
-from ai_res.platform.redaction import redact_text
-from ai_res.worker_contracts.models import WorkerNoticeModel, WorkerResultModel, WorkerRunEnvelopeModel
+from ai_res.platform.redaction import scan_secrets
+from ai_res.worker_contracts.models import QAOutcome, WorkerNoticeModel, WorkerResultModel, WorkerRunEnvelopeModel
 
 CONTRACT_VERSION: Final = "1.1"
-CONTRACT_STATUS: Final = "WORKING"  # DOC-007 is not BASELINED (Registry v4.1); never present these fields as final
-# WORKING (ADR-101): claims that must cite evidence; hypotheses, assumptions and unknowns may stand without it.
+CONTRACT_STATUS: Final = "BASELINED"  # Registry v4.1, NCP-04
+# ADR-191: claims that must cite evidence. The array may be empty for uncertain classifications.
 EVIDENCE_REQUIRED: Final = frozenset({"FACT", "SOURCE_ASSERTION", "CONCLUSION"})
 MAX_ERRORS: Final = 20
 MAX_PAYLOAD_BYTES: Final = 1_048_576  # WORKING (ADR-101): a bound against unbounded scanning, not a product limit; large data travels by reference
@@ -74,12 +74,9 @@ def _leaves(value: Any, path: str = "$") -> Iterator[tuple[str, str]]:
             yield from _leaves(inner, f"{path}/{i}")
 
 
-_WINDOW, _STEP = 8000, 7680  # below redact_text's 8192 cut-off (which would truncate and so always "differ"); 320 chars of overlap
-
-
 # OD-20 / ADR-104 (owner decision): a secret word followed by a separator and ONE short plain word is prose about a rule ("Password: min 15 characters"), not a
 # credential. Anything else after the separator (digits, symbols, quotes, a long or compound token) still counts as a value. The separator of such a descriptive
-# pair is neutralised before the shared `redact_text` patterns run, so every other pattern (Bearer, JWT, PEM, URLs with credentials, known token formats) keeps
+# pair is neutralised before the shared secret scanner runs, so every other pattern (Bearer, JWT, PEM, URLs with credentials, known token formats) keeps
 # working on the rest of the text. Accepted risk (G-140): `password: tiger` is indistinguishable from prose.
 _DESCRIPTIVE_PAIR = re.compile(
     r"(?i)(?<![A-Za-z0-9])[\"']?[A-Za-z0-9_-]{0,32}(?:password|passwd|secret|token|api[-_]?key|authorization)[A-Za-z0-9_-]{0,32}[\"']?\s*([=:])\s*"
@@ -91,11 +88,9 @@ def _neutralise_descriptive_pairs(text: str) -> str:
 
 
 def _looks_secret(text: str) -> bool:
-    """Every part of a long string is scanned, in windows that `redact_text` does not truncate: a long benign text is not a false positive and a secret after
-    the first 8192 characters is not missed. The text is NFKC-normalised and stripped of format characters (zero-width, bidi) first, so full-width or invisible
-    characters do not hide a pattern. Pattern-based and best effort (G-138); descriptive pairs are allowed by the OD-20 compromise (see above)."""
+    """Scan whole bounded fields after normalisation and the OD-20 prose allowance."""
     plain = _neutralise_descriptive_pairs("".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf"))
-    return any(redact_text(window) != window for window in (plain[i:i + _WINDOW] for i in range(0, max(len(plain), 1), _STEP)))
+    return scan_secrets(plain).found
 
 
 def _snapshot(payload: Any) -> Any:
@@ -150,6 +145,8 @@ class WorkerContracts:
             raise ContractViolation(kind, point, Reason.SCHEMA_REJECTED,
                                     [f"{'/'.join(str(p) for p in e.absolute_path) or '$'}: {e.validator}" for e in errors[:MAX_ERRORS]])
         if kind == "result":
+            if data["workerRole"] == "QUALITY_ASSURANCE" and data.get("outcome") == QAOutcome.PASS and data["blockers"]:
+                raise ContractViolation(kind, point, Reason.SCHEMA_REJECTED, ["blockers: QA_PASS_REQUIRES_EMPTY"])
             self._require_evidence(data, point)
         secret_paths = [f"{path}: forbidden_content" for path, text in _leaves(data) if _looks_secret(text)]
         if secret_paths:

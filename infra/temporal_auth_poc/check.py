@@ -192,7 +192,12 @@ async def check(root: Path, port: int, process: subprocess.Popen[bytes] | None, 
         raise AssertionError("unexpected namespace response")
     print("PASS verified operator SAN and native namespace RPC")
     await asyncio.to_thread(check_frontend_certificate_required, root, host, port)
-    denied_identities = ("worker", "unregistered") if assigned else ("manager", "worker", "unregistered")
+    denied_identities = ("unregistered",) if assigned else ("manager", "worker", "unregistered")
+    if assigned:
+        worker = await client(root, port, "worker", host=host)
+        worker_scope = await worker.workflow_service.describe_namespace(request, timeout=dt.timedelta(seconds=2))
+        if worker_scope.namespace_info.name != "auth-poc":
+            raise AssertionError("unexpected Worker namespace response")
     for identity in denied_identities:
         other = await client(root, port, identity, host=host)
         try:

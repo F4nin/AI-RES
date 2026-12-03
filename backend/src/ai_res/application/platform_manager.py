@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
-from ai_res.application.plan_execution import create_approved_task
+from ai_res.application.plan_execution import PLAN_TASKS_MATERIALIZED, create_approved_task
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter
 from ai_res.modules.epics.manager_proposals import ManagerProposalRepository, ProposalContent
@@ -73,9 +73,11 @@ async def execute_manager_command(
                 await create_approved_task(uow.session, oid, item, correlation_id=execution.correlation_id)
         await repo.transition(row, "WAITING_FOR_DEPENDENCY", EventSpec(
             "operation.waiting_for_dependency", 1, "MANAGER", execution.correlation_id, (DOMAIN_DESTINATION,),
-            from_status="RUNNING", to_status="WAITING_FOR_DEPENDENCY",
+            reason_code=PLAN_TASKS_MATERIALIZED, from_status="RUNNING", to_status="WAITING_FOR_DEPENDENCY",
         ))
-        await _audit(uow, execution, "PLAN_TASKS_MATERIALIZED")
+        await _audit(uow, execution, PLAN_TASKS_MATERIALIZED)
+        if expires_at <= utc_now():
+            raise ManagerCredentialExpired
         return OperationState(operation.operation_id, "WAITING_FOR_DEPENDENCY")
 
     if action is PlatformAction.RECORD_MANAGER_DRAFT and row.status not in {"RUNNING", "SUCCEEDED"}:

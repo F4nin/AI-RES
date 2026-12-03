@@ -78,8 +78,10 @@ class OperationRepository:
             raise ProblemError(ErrorCode.INTERNAL_ERROR, "Created resource is not visible.")
         return row, appended
 
-    async def get(self, operation_id: UUID) -> OperationRow | None:
-        r = (await self._s.execute(text(f"SELECT {_COLUMNS} FROM operations.operations WHERE id = :id"), {"id": operation_id})).mappings().first()  # noqa: S608
+    async def get(self, operation_id: UUID, *, lock: bool = False) -> OperationRow | None:
+        lock_clause = " FOR NO KEY UPDATE" if lock else ""
+        r = (await self._s.execute(text(f"SELECT {_COLUMNS} FROM operations.operations WHERE id = :id{lock_clause}"),  # noqa: S608
+                                   {"id": operation_id})).mappings().first()
         return None if r is None else OperationRow(**r)
 
     async def lock_open_for_tool(self, operation_id: UUID) -> bool:

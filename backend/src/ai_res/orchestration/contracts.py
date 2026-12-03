@@ -11,6 +11,7 @@ from uuid import UUID
 from ai_res.platform.redaction import assert_no_sensitive_keys
 
 CONTRACT_VERSION = 1
+PLAN_WORKFLOW_CONTRACT_VERSION = 2
 SUPPORTED_CONTRACT_MAJORS = frozenset({1})
 MANAGER_TASK_QUEUE = "ai-res-manager"
 WORKER_TASK_QUEUE = "ai-res-workers"
@@ -28,6 +29,13 @@ SKELETON_FAILURE_CODE = "ORCHESTRATION_NOT_IMPLEMENTED"
 
 class ContractError(ValueError):
     """A payload that is not a valid compact reference. Permanent: retrying the same input cannot succeed."""
+
+
+def supports_assigned_workflow_major(workflow_type: str | None, major: int) -> bool:
+    return type(major) is int and (
+        workflow_type in {MANAGER_INTAKE_WORKFLOW, PLAN_EXECUTION_WORKFLOW} and major == CONTRACT_VERSION
+        or workflow_type == PLAN_EXECUTION_WORKFLOW and major == PLAN_WORKFLOW_CONTRACT_VERSION
+    )
 
 
 def workflow_id_for(operation_id: UUID) -> str:
@@ -91,7 +99,7 @@ class AssignedWorkflowInput:
     assignment_id: str
 
     def __post_init__(self) -> None:
-        if type(self.contract_version) is not int or self.contract_version not in SUPPORTED_CONTRACT_MAJORS:
+        if not supports_assigned_workflow_major(PLAN_EXECUTION_WORKFLOW, self.contract_version):
             raise ContractError("unsupported assigned workflow contract major version")
         if not isinstance(self.operation, OperationRef):
             raise ContractError("operation must be an OperationRef")
@@ -150,7 +158,40 @@ def assert_compact(payload: Any) -> None:
 START_DESTINATION = "orchestration.operation-start"
 # Outbox destination of the cancellation command (S12): the Workflow gets a signal; the domain decides CANCELLED only after reconciliation (Decision v1.6 §2.4).
 CANCEL_DESTINATION = "orchestration.operation-cancel"
+HANDOFF_CANCEL_DESTINATION = "orchestration.worker-handoff-cancel"
 CANCEL_SIGNAL = "request_cancel"
+PLAN_DISPATCH_WAKE_SIGNAL = "refresh_plan_dispatch"
+PLAN_COORDINATION_NOTICE_SIGNAL = "notify_worker_coordination_v1"
+PLAN_HANDOFF_CANCEL_SIGNAL = "cancel_handoff_source_v1"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanHandoffCancellation:
+    """References to a committed cancellation and its Backend-selected source."""
+
+    event_id: str
+    source_dispatch_id: str
+    source_worker_run_id: str
+
+    def __post_init__(self) -> None:
+        _uuid_text("event_id", self.event_id)
+        _uuid_text("source_dispatch_id", self.source_dispatch_id)
+        _uuid_text("source_worker_run_id", self.source_worker_run_id)
+
+
+
+@dataclass(frozen=True, slots=True)
+class PlanDispatchWake:
+    """An admitted Backend event asking one Plan v2 Run to read dispatch again."""
+
+    event_id: str
+    invalidated_assignment_id: str = ""
+
+    def __post_init__(self) -> None:
+        if str(UUID(self.event_id)) != self.event_id or (
+            self.invalidated_assignment_id and str(UUID(self.invalidated_assignment_id)) != self.invalidated_assignment_id
+        ):
+            raise ValueError("dispatch wake requires canonical references")
 
 
 @dataclass(frozen=True, slots=True)

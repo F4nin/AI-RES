@@ -149,6 +149,8 @@ forbidden_modules = ["sqlalchemy", "psycopg", "alembic", "ai_res.db", "ai_res.po
 ignore_imports = [
     "ai_res.runtime.manager -> ai_res.modules.iam.service_tokens",
     "ai_res.runtime.platform_control_client -> ai_res.modules.iam.platform_credentials",
+    "ai_res.runtime.worker_platform_client -> ai_res.modules.iam.platform_credentials",
+    "ai_res.runtime.worker_platform_client -> ai_res.modules.iam.service_tokens",
 ]
 
 [[tool.importlinter.contracts]]
@@ -164,7 +166,7 @@ name = "Domain module layers (ARCH-01)"
 type = "layers"
 containers = ["ai_res.modules"]
 layers = [
-  "artifacts:context:epics:model_registry:projects:readiness:readmodel:requirements:rules:sources:tasks:tools:worker_runs",
+  "artifacts:context:epics:model_registry:projects:readiness:readmodel:requirements:rules:sources:tasks:tools:worker_coordination:worker_runs:worker_verification",
   "idempotency:iam:operations",
   "events:audit",
 ]
@@ -186,7 +188,9 @@ modules = [
   "ai_res.modules.sources",
   "ai_res.modules.tasks",
   "ai_res.modules.tools",
+  "ai_res.modules.worker_coordination",
   "ai_res.modules.worker_runs",
+  "ai_res.modules.worker_verification",
 ]
 
 [[tool.importlinter.contracts]]

@@ -30,10 +30,10 @@
 | S19 | ContextPackageVersion (минимальный Context Builder) | [`S19_context_package_versioning.md`](S19_context_package_versioning.md) | S06, S07 | DONE | VERIFIED; PR31 MERGED99e5ec1, local/Linux/post-merge PASS; G01 далее S18 |
 | S20 | Project/Epic intake и Manager interaction | [`S20_project_epic_intake_manager.md`](S20_project_epic_intake_manager.md) | S12, S15, S19 | DONE в техническом объёме | VERIFIED, G02 PR #36. [Отчёт](../S20_project_epic_intake_manager_REPORT.md) |
 | S21 | Plan & Task orchestration | [`S21_plan_task_orchestration.md`](S21_plan_task_orchestration.md) | S20 | DONE | VERIFIED, G02 PR #36. [Отчёт](../S21_plan_task_orchestration_REPORT.md) |
-| S22 | Readiness Gate | [`S22_readiness_gate.md`](S22_readiness_gate.md) | S14, S17, S18, S19, S21 | PENDING_DEPS | Нет (после DONE зависимостей) |
-| S23 | WorkerRun lifecycle и LangGraph runtime | [`S23_worker_run_lifecycle_langgraph.md`](S23_worker_run_lifecycle_langgraph.md) | S22, S15 | PENDING_DEPS | Нет (после DONE зависимостей) |
-| S24 | Manager–Worker coordination | [`S24_manager_worker_coordination.md`](S24_manager_worker_coordination.md) | S23 | PENDING_DEPS | Нет (после DONE зависимостей) |
-| S25 | Independent QA и rework | [`S25_independent_qa_rework.md`](S25_independent_qa_rework.md) | S24 | PENDING_DEPS | Нет (после DONE зависимостей) |
+| S22 | Readiness Gate | [`S22_readiness_gate.md`](S22_readiness_gate.md) | S14, S17, S18, S19, S21 | IN_PROGRESS | NCP-20 и OD-22 утверждены |
+| S23 | WorkerRun lifecycle и LangGraph runtime | [`S23_worker_run_lifecycle_langgraph.md`](S23_worker_run_lifecycle_langgraph.md) | S22, S15 | IN_PROGRESS, технический срез | NCP-04 и scope DOC-088 утверждены |
+| S24 | Manager–Worker coordination | [`S24_manager_worker_coordination.md`](S24_manager_worker_coordination.md) | S23 | IN_PROGRESS в составе G03 | Групповая приёмка по §11 AGENTS.md |
+| S25 | Independent QA и rework | [`S25_independent_qa_rework.md`](S25_independent_qa_rework.md) | S24 | IN_PROGRESS в составе G03 | Групповая приёмка по §11 AGENTS.md |
 | S26 | Requirements lifecycle, approvals, decisions & uncertainty | [`S26_requirements_lifecycle_approvals_decisions.md`](S26_requirements_lifecycle_approvals_decisions.md) | S25 | PENDING_DEPS | Нет (после DONE зависимостей) |
 | S27 | Knowledge ingestion и indexing | [`S27_knowledge_ingestion_indexing.md`](S27_knowledge_ingestion_indexing.md) | S12, S15 | READY (embeddings — после OD-01) | После поручения владельца |
 | S28 | Retrieval API и полный Context Builder | [`S28_retrieval_api_context_builder.md`](S28_retrieval_api_context_builder.md) | S27, S19 | PENDING_DEPS | Нет (после DONE зависимостей) |

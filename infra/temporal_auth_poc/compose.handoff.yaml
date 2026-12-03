@@ -1,0 +1,8 @@
+# The native fixture reports process exit before the Backend tests the outage.
+services:
+  candidate-native:
+    volumes:
+      - "${G02_CANDIDATE_DIR:?}/history-control:/history-control"
+  candidate-probe:
+    volumes:
+      - "${G02_CANDIDATE_DIR:?}/history-control:/history-control:ro"

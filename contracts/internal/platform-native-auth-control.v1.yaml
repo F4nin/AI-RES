@@ -1,13 +1,153 @@
 openapi: 3.1.0
 info:
   title: AI RES private native authorization metadata
-  version: 1.2.0
+  version: 1.9.0
   description: Metadata-only authorization and durable issuance receipts for the native frontend.
 x-status: WORKING
-x-source: ADR-129 sections 2 and 3.2, ADR-160 and DOC-068 v1.5
+x-source: ADR-129 sections 2 and 3.2, ADR-160, NCP-22, NCP-26, NCP-29, NCP-34 and ADR-333
 security:
   - authControlAr2: []
 paths:
+  /internal/auth-control/v1/authorize-plan-dispatch-wake:
+    post:
+      operationId: authorizeNativePlanDispatchWake
+      description: >
+        Authorizes only refresh_plan_dispatch from the trusted Backend dispatcher, after mTLS ingress checks.
+        The Temporal request ID is the staged event ID. The signal carries only that event ID and the exact
+        invalidated assignment ID, with the empty symbol denoting a wake for ready work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [eventId, invalidatedAssignmentId, operationId, workflowRunId, namespace]
+              properties:
+                eventId: {type: string, format: uuid}
+                invalidatedAssignmentId:
+                  oneOf:
+                    - {type: string, format: uuid, minLength: 36}
+                    - {const: ''}
+                operationId: {type: string, format: uuid}
+                workflowRunId: {type: string, format: uuid}
+                namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
+      responses:
+        '204':
+          description: The staged event still matches the exact active Plan v2 Run and executable or invalidated dispatch.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+        default:
+          $ref: '#/components/responses/Problem'
+  /internal/auth-control/v1/authorize-plan-coordination-notice:
+    post:
+      operationId: authorizeNativePlanCoordinationNotice
+      description: >
+        Authorizes notify_worker_coordination_v1 from the trusted Backend dispatcher after mTLS ingress checks.
+        The signal carries only the exact requested event ID, which is also the Temporal request ID.
+        Backend rechecks the stored worker.coordination.requested v1 event and its current Plan v2 target.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [eventId, operationId, workflowRunId, namespace]
+              properties:
+                eventId: {type: string, format: uuid}
+                operationId: {type: string, format: uuid}
+                workflowRunId: {type: string, format: uuid}
+                namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
+      responses:
+        '204':
+          description: The pending stored event still belongs to the exact active Plan v2 Run.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+        default:
+          $ref: '#/components/responses/Problem'
+  /internal/auth-control/v1/authorize-handoff-source-stop:
+    post:
+      operationId: authorizeNativeHandoffSourceStop
+      description: >-
+        Checks the committed HANDOFF cancellation against its exact Plan Workflow Run, source dispatch and latest issued attempt.
+        The frontend requests a scheduled event check when authorizing a cancellation command. A separate token-only request
+        is used for an empty heartbeat after grant revocation. This operation returns authority for stop control only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/HandoffSourceStop'
+                - $ref: '#/components/schemas/HandoffStopHeartbeat'
+      responses:
+        '204':
+          description: The exact stop control is authorized.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {const: no-store}
+        default:
+          $ref: '#/components/responses/Problem'
+  /internal/auth-control/v1/authorize-worker-schedule:
+    post:
+      operationId: authorizeNativeWorkerSchedule
+      description: Checks the exact Worker Activity assignment, parent Workflow Run, current Readiness Gate, lease and grant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerSchedule'
+      responses:
+        '204':
+          description: Schedule command has current metadata authority.
+        '401':
+          description: Invalid or replayed ar2 credential.
+        '403':
+          description: Assignment or live metadata does not authorize this schedule command.
+        '422':
+          description: Invalid request shape.
+        '503':
+          description: Authorization store unavailable.
+  /internal/auth-control/v1/register-worker-activity:
+    post:
+      operationId: registerNativeWorkerActivity
+      description: >
+        Records the token digest, scheduled event and attempt before the token is delivered to Worker Runtime.
+        A patched native frontend also supplies the accepted History start. An exact replay preserves its
+        recorded identity. Legacy registrations may omit nativeStart.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerIssuance'
+      responses:
+        '204':
+          description: Exact issuance was recorded or already exists.
+        default:
+          $ref: '#/components/responses/Problem'
+  /internal/auth-control/v1/check-worker-activity-reply:
+    post:
+      operationId: checkNativeWorkerActivityReply
+      description: Resolves the assignment from the issued token and verifies the latest attempt. For completion it confirms the stored WorkerResult. For an empty heartbeat it checks current authority.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerReply'
+      responses:
+        '204':
+          description: Exact Worker Activity reply is authorized.
+        default:
+          $ref: '#/components/responses/Problem'
   /internal/auth-control/v1/authorize-start:
     post:
       operationId: authorizeNativeStart
@@ -146,6 +286,94 @@ components:
         application/problem+json:
           schema: { type: object }
   schemas:
+    WorkerSchedule:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/WorkerScheduleBinding'
+    WorkerActivityBinding:
+      type: object
+      required: [operationId, workflowRunId, namespace, activityId, activityType, taskQueue]
+      properties:
+        operationId: {type: string, format: uuid}
+        workflowRunId: {type: string, format: uuid}
+        namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
+        activityId: {type: string, pattern: '^worker-run-[0-9a-f-]{36}$'}
+        activityType: {type: string, const: execute_worker_run}
+        taskQueue: {type: string, const: ai-res-workers}
+    WorkerScheduleBinding:
+      allOf:
+        - $ref: '#/components/schemas/WorkerActivityBinding'
+        - type: object
+          required: [assignmentId, workerRunId, readinessEvaluationId, runGrantId]
+          properties:
+            assignmentId: {type: string, format: uuid}
+            workerRunId: {type: string, format: uuid}
+            readinessEvaluationId: {type: string, format: uuid}
+            runGrantId: {type: string, format: uuid}
+    WorkerTaskTokenBinding:
+      allOf:
+        - $ref: '#/components/schemas/WorkerActivityBinding'
+        - type: object
+          required: [principal, identity, tokenSha256, scheduledEventId, attempt]
+          properties:
+            principal: {type: string, const: WORKER_RUNTIME}
+            identity: {type: string, const: ai-res-worker-runtime}
+            tokenSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+            scheduledEventId: {type: integer, minimum: 1, maximum: 9223372036854775807}
+            attempt: {type: integer, minimum: 1, maximum: 2147483647}
+    WorkerIssuance:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/WorkerScheduleBinding'
+        - $ref: '#/components/schemas/WorkerTaskTokenBinding'
+      properties:
+        nativeStart:
+          type: object
+          additionalProperties: false
+          required: [requestId, stamp]
+          properties:
+            requestId: {type: string, format: uuid}
+            stamp: {type: integer, minimum: 0, maximum: 2147483647}
+    WorkerReply:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/WorkerTaskTokenBinding'
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [COMPLETED, FAILED, CANCELLED, HEARTBEAT]}
+        workerResultId:
+          type: [string, 'null']
+          format: uuid
+      if:
+        properties:
+          outcome: {const: COMPLETED}
+      then:
+        required: [workerResultId]
+        properties:
+          workerResultId: {type: string}
+      else:
+        properties:
+          workerResultId: {type: 'null'}
+    HandoffSourceStop:
+      type: object
+      additionalProperties: false
+      required: [eventId, operationId, workflowRunId, namespace, sourceWorkerRunId, sourceDispatchId]
+      properties:
+        eventId: {type: string, format: uuid}
+        operationId: {type: string, format: uuid}
+        workflowRunId: {type: string, format: uuid}
+        namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
+        sourceWorkerRunId: {type: string, format: uuid}
+        sourceDispatchId: {type: string, format: uuid}
+        scheduledEventId: {type: integer, minimum: 1, maximum: 9223372036854775807}
+    HandoffStopHeartbeat:
+      type: object
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/WorkerTaskTokenBinding'
     BoundCancellation:
       type: object
       additionalProperties: false
@@ -167,10 +395,12 @@ components:
       type: object
       additionalProperties: false
       required: [assignmentId, workflowType, workflowContractVersion, inputSha256, operationStatus]
+      allOf:
+        - $ref: '#/components/schemas/AssignedWorkflowMajor'
       properties:
         assignmentId: {type: string, format: uuid}
         workflowType: {enum: [ManagerIntakeWorkflow, PlanExecutionWorkflow]}
-        workflowContractVersion: {const: 1}
+        workflowContractVersion: {type: integer, enum: [1, 2]}
         inputSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
         operationStatus:
           enum: [ACCEPTED, QUEUED, RUNNING, WAITING_FOR_HUMAN, WAITING_FOR_DEPENDENCY, RETRYING, CANCEL_REQUESTED, SUCCEEDED, PARTIALLY_SUCCEEDED, FAILED, CANCELLED]
@@ -184,7 +414,10 @@ components:
         iat: {type: integer}
         exp: {type: integer}
         nonce: {type: string, format: uuid}
-        action: {enum: [authorize-start, authorize-reconciliation-describe, authorize-bound-status, authorize-bound-cancel, register-task, check-task, workflow-task-context]}
+        action:
+          enum: [authorize-start, authorize-reconciliation-describe, authorize-bound-status, authorize-bound-cancel,
+                 register-task, check-task, workflow-task-context, authorize-worker-schedule, register-worker-activity, authorize-plan-dispatch-wake,
+                 authorize-plan-coordination-notice, authorize-handoff-source-stop, check-worker-activity-reply]
         method: {const: POST}
         path: {type: string}
         bodySha256: {type: string, pattern: '^[0-9a-f]{64}$'}
@@ -192,6 +425,8 @@ components:
       type: object
       additionalProperties: false
       required: [caller, assignmentId, workflowId, workflowType, namespace, taskQueue, workflowContractVersion, inputSha256]
+      allOf:
+        - $ref: '#/components/schemas/AssignedWorkflowMajor'
       properties:
         caller: {const: OUTBOX_DISPATCHER}
         assignmentId: {type: string, format: uuid}
@@ -199,8 +434,15 @@ components:
         workflowType: {enum: [ManagerIntakeWorkflow, PlanExecutionWorkflow]}
         namespace: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$'}
         taskQueue: {const: ai-res-manager}
-        workflowContractVersion: {const: 1}
+        workflowContractVersion: {type: integer, enum: [1, 2]}
         inputSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+    AssignedWorkflowMajor:
+      if:
+        properties:
+          workflowType: {const: ManagerIntakeWorkflow}
+      then:
+        properties:
+          workflowContractVersion: {const: 1}
     TaskReceipt:
       type: object
       additionalProperties: false

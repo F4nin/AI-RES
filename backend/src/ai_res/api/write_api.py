@@ -47,7 +47,7 @@ from ai_res.modules.sources.object_store import ObjectStore, ObjectStoreError, S
 from ai_res.modules.sources.presign import StorageCredentials, checksum_header, presign_url
 from ai_res.modules.sources.repository import NewUpload, SourceRepository
 from ai_res.modules.sources.version_metadata import SourceVersionMetadataReader
-from ai_res.modules.tasks.plan_versions import PlanItemSpec, PlanProposalOrigin, PlanSnapshot, PlanVersionRepository
+from ai_res.modules.tasks.plan_versions import DelegatedCoordinationOrigin, PlanItemSpec, PlanProposalOrigin, PlanSnapshot, PlanVersionRepository
 from ai_res.platform.boundary import read_bounded_body
 from ai_res.platform.clock import utc_now
 from ai_res.platform.concurrency import AggregateVersionConflict, format_etag, parse_if_match
@@ -108,6 +108,15 @@ def _plan_text(value: str) -> str:
 PlanDraftText = Annotated[str, Field(max_length=MAX_TEXT), AfterValidator(_plan_text)]
 
 
+class DelegatedCoordinationDraftBody(DelegatedCoordinationOrigin):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=False)
+
+    @field_validator("source_task_id", mode="before")
+    @classmethod
+    def server_only_parent_task(cls, value: object) -> object:
+        raise ValueError("The source task is derived by the Backend.")
+
+
 class PlanItemDraftBody(PlanItemSpec):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=False)
     title: Annotated[str, Field(min_length=1, max_length=240), AfterValidator(_plan_text)]
@@ -115,6 +124,14 @@ class PlanItemDraftBody(PlanItemSpec):
     rationale: PlanDraftText | None = None
     expected_output: PlanDraftText | None = None
     acceptance_criteria: tuple[PlanDraftText, ...] = ()
+    delegated_coordination: DelegatedCoordinationDraftBody | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("delegated_coordination", mode="before")
+    @classmethod
+    def supplied_delegation(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("delegatedCoordination must be omitted or a reference")
+        return value
 
 
 class PlanDraftBody(_Body):
@@ -288,7 +305,7 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
     actions = {"project.create": "PROJECT", "project.update": "PROJECT", "epic.create": "EPIC", "requirement.register": "REQUIREMENT",
                "requirement.propose_version": "REQUIREMENT", "source.upload_create": "SOURCE", "project.read": "PROJECT", "operation.cancel": "OPERATION",
                "source.upload_complete": "SOURCE", "task.create": "EPIC", "epic.read": "EPIC", "plan.propose": "EPIC", "plan.decide": "PLAN_VERSION",
-               "manager.send_message": "EPIC", "source.read": "SOURCE", "manager.proposal.read": "MANAGER_PROPOSAL_VERSION",
+               "manager.send_message": "EPIC", "source.read": "SOURCE", "worker_run.read": "WORKER_RUN", "manager.proposal.read": "MANAGER_PROPOSAL_VERSION",
                "manager.proposal.decide": "MANAGER_PROPOSAL_VERSION", "operation.approve_start_replay": "OPERATION"}
     if config is None or any(a not in config.actions or config.actions[a].resource_type != t for a, t in actions.items()):
         raise RuntimeError("policy configuration lacks the write actions or their resource types; refusing to expose write endpoints")  # fail closed at start-up
@@ -478,6 +495,12 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
             raise ProblemError(ErrorCode.VALIDATION_ERROR, "Invalid plan draft.") from None
         if body.proposal_version_id is not None:
             check = policy_request(s, "manager.proposal.read", project_id, body.proposal_version_id)
+            await enforcer.decide(check, conceal=True)
+            read_checks.append(check)
+        source_runs = dict.fromkeys(item.delegated_coordination.source_worker_run_id
+                                    for item in body.items if item.delegated_coordination is not None)
+        for source_run in source_runs:
+            check = policy_request(s, "worker_run.read", project_id, source_run)
             await enforcer.decide(check, conceal=True)
             read_checks.append(check)
         snapshot = PlanSnapshot(goal=body.goal, scope=body.scope, rationale=body.rationale, items=body.items, entries=body.entries)

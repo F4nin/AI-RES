@@ -6,10 +6,11 @@ mapped to Temporal retry semantics: transient -> retryable ApplicationError, per
 from collections.abc import Awaitable
 
 from temporalio import activity
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, CancelledError
 
 from ai_res.orchestration.contracts import ContractError, OperationFailure, OperationRef, OperationState
 from ai_res.orchestration.platform_port import OperationPlatform, PlatformPermanentError, PlatformTransientError
+from ai_res.orchestration.worker_execution import WorkerDispatch, WorkerExecutionReceipt, WorkerRunExecutor
 
 ACK_ACTIVITY = "acknowledge_operation_start"
 FAIL_ACTIVITY = "record_operation_failure"
@@ -46,8 +47,22 @@ class ManagerActivities:
 
 
 class WorkerActivities:
-    """Worker Runtime registration only (S11). WorkerRun execution arrives with S23 behind the Readiness Gate; until then the Activity refuses, fail closed."""
+    """A Worker Activity requires an assigned executor supplied by the composition root."""
+
+    def __init__(self, executor: WorkerRunExecutor | None = None) -> None:
+        self._executor = executor
 
     @activity.defn(name=WORKER_RUN_ACTIVITY)
-    async def execute_worker_run(self) -> None:
-        raise ApplicationError("WorkerRun execution is not available before S23", type=NOT_AVAILABLE, non_retryable=True)
+    async def execute_worker_run(self, dispatch: WorkerDispatch | None = None) -> WorkerExecutionReceipt:
+        if self._executor is None or dispatch is None:
+            raise ApplicationError("WorkerRun execution requires an assigned runtime", type=NOT_AVAILABLE, non_retryable=True)
+        try:
+            return await self._executor.execute(dispatch)
+        except PlatformTransientError:
+            raise ApplicationError("worker platform temporarily unavailable", type="PlatformTransientError") from None
+        except (PlatformPermanentError, ContractError):
+            raise ApplicationError("worker platform rejected the execution", type=PERMANENT, non_retryable=True) from None
+        except CancelledError:
+            raise CancelledError("worker execution cancelled") from None
+        except Exception:
+            raise ApplicationError("worker execution failed", type="WorkerExecutionError", non_retryable=True) from None

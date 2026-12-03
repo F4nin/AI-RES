@@ -11,6 +11,7 @@ import httpx
 import jsonschema
 import pytest
 import yaml
+from alembic.script import ScriptDirectory
 from opentelemetry import trace
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,7 +29,7 @@ from ai_res.modules.operations.repository import OperationRepository
 from ai_res.platform.clock import utc_now
 from ai_res.platform.problems import ErrorCode, ProblemError
 
-from .conftest import Pg, run_audit
+from .conftest import Pg, alembic_config, run_audit
 from .test_write_api import OAS, World, key
 
 pytestmark = pytest.mark.postgres
@@ -353,7 +354,9 @@ def test_upgrade_from_previous_revision_preserves_existing_data(empty_db: Pg, up
     upgrade()
     with empty_db.connect() as connection:
         assert connection.execute("SELECT name FROM organization.organizations WHERE id=%s", (org_id,)).fetchone() == ("Existing",)
-        assert connection.execute("SELECT version_num FROM platform.alembic_version").fetchone() == ("95ce548ce5b0",)
+        assert connection.execute("SELECT version_num FROM platform.alembic_version").fetchone() == (
+            ScriptDirectory.from_config(alembic_config()).get_current_head(),
+        )
         assert run_audit(connection, "grants_audit.sql") == []
         assert run_audit(connection, "rls_coverage.sql") == []
         for role in ("ai_res_platform_api", "ai_res_outbox_dispatcher", "ai_res_event_consumer"):

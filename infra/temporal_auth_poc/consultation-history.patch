@@ -1,0 +1,127 @@
+--- a/service/history/history_engine.go
++++ b/service/history/history_engine.go
+@@ -36,6 +36,7 @@
+ 	"go.temporal.io/server/service/history/api"
+ 	"go.temporal.io/server/service/history/api/addtasks"
+ 	"go.temporal.io/server/service/history/api/deleteworkflow"
++	"go.temporal.io/server/service/history/api/consultationactivity"
+ 	"go.temporal.io/server/service/history/api/describemutablestate"
+ 	"go.temporal.io/server/service/history/api/describeworkflow"
+ 	"go.temporal.io/server/service/history/api/getworkflowexecutionhistory"
+@@ -493,6 +494,26 @@
+ 	ctx context.Context,
+ 	request *historyservice.DescribeWorkflowExecutionRequest,
+ ) (_ *historyservice.DescribeWorkflowExecutionResponse, retError error) {
++	observation, requested, err := consultationactivity.DecodeHistoryObservation(request)
++	if err != nil {
++		return nil, err
++	}
++	if requested {
++		if !consultationactivity.HistoryRoutingEnabled() {
++			return nil, consultationactivity.HistoryObservationUnavailable()
++		}
++		ctx = persistence.RequireConsultationShardOwnership(ctx)
++		var active bool
++		if observation.Window.ID == "" {
++			active, err = consultationactivity.Observe(ctx, e.workflowConsistencyChecker, e.shardContext, observation.Attempt, observation.Remaining)
++		} else {
++			active, err = consultationactivity.ObserveWindow(ctx, e.workflowConsistencyChecker, e.shardContext, observation.Attempt, observation.Remaining, observation.Window)
++		}
++		if err != nil {
++			return nil, err
++		}
++		return consultationactivity.HistoryObservationResult(active), nil
++	}
+ 	return describeworkflow.Invoke(
+ 		ctx,
+ 		request,
+--- a/common/persistence/shard_manager.go
++++ b/common/persistence/shard_manager.go
+@@ -8,6 +8,19 @@
+ 	"go.temporal.io/server/common/persistence/serialization"
+ 	"go.temporal.io/server/common/primitives/timestamp"
+ )
++
++type consultationShardOwnershipKey struct{}
++
++// RequireConsultationShardOwnership requests a persisted range check
++// for the private Activity observation in History.
++func RequireConsultationShardOwnership(ctx context.Context) context.Context {
++	return context.WithValue(ctx, consultationShardOwnershipKey{}, true)
++}
++
++func ConsultationShardOwnershipRequired(ctx context.Context) bool {
++	required, _ := ctx.Value(consultationShardOwnershipKey{}).(bool)
++	return required
++}
+ 
+ type shardManagerImpl struct {
+ 	shardStore ShardStore
+--- a/common/persistence/sql/shard.go
++++ b/common/persistence/sql/shard.go
+@@ -113,8 +113,14 @@
+ 	ctx context.Context,
+ 	request *persistence.AssertShardOwnershipRequest,
+ ) error {
+-	// AssertShardOwnership is not implemented for sql shard store
+-	return nil
++	// Ordinary SQL calls retain the upstream behavior. The private
++	// consultation route must prove the current persisted range.
++	if !persistence.ConsultationShardOwnershipRequired(ctx) {
++		return nil
++	}
++	return m.txExecute(ctx, "ConsultationShardOwnership", func(tx sqlplugin.Tx) error {
++		return readLockShard(ctx, tx, request.ShardID, request.RangeID)
++	})
+ }
+ 
+ // initiated by the owning shard
+--- a/service/history/shard/context_impl.go
++++ b/service/history/shard/context_impl.go
+@@ -271,13 +271,23 @@
+ 
+ 	s.wLock()
+ 
+-	// timeout check should be done within the shard lock, in case of shard lock contention
+-	ctx, cancel, err := s.newDetachedContext(ctx)
+-	if err != nil {
+-		s.wUnlock()
+-		return err
+-	}
+-	defer cancel()
++	consultationCheck := persistence.ConsultationShardOwnershipRequired(ctx)
++	if consultationCheck {
++		// The private check only reads persistence and can stop with the caller.
++		if err := ctx.Err(); err != nil {
++			s.wUnlock()
++			return err
++		}
++	} else {
++		// Check the deadline within the shard lock, in case of lock contention.
++		detachedCtx, cancel, err := s.newDetachedContext(ctx)
++		if err != nil {
++			s.wUnlock()
++			return err
++		}
++		defer cancel()
++		ctx = detachedCtx
++	}
+ 
+ 	if err := s.errorByState(); err != nil {
+ 		s.wUnlock()
+@@ -290,7 +300,14 @@
+ 	}
+ 	s.wUnlock()
+ 
+-	err = s.persistenceShardManager.AssertShardOwnership(ctx, request)
++	err := s.persistenceShardManager.AssertShardOwnership(ctx, request)
++	if consultationCheck {
++		// A failed read does not leave a write with an unknown outcome.
++		// Only a proven mismatch should change this shard's lifecycle.
++		if _, lost := err.(*persistence.ShardOwnershipLostError); !lost {
++			return err
++		}
++	}
+ 	return s.handleWriteError(request.RangeID, err)
+ }
+ 

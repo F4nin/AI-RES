@@ -50,7 +50,7 @@ secrets:
   grafana_admin_password: { file: ./secrets/runtime/grafana_admin_password }
 
 configs:
-  domain_events_contract: { file: ../contracts/asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.6.yaml }  # the dispatcher validates every event against it (G-99)
+  domain_events_contract: { file: ../contracts/asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.7.yaml }  # the dispatcher validates every event against it (G-99)
 
 volumes:
   postgres_data: {}
@@ -315,6 +315,7 @@ services:
     volumes:
       - ./config/postgres/provision.sh:/provision/provision.sh:ro
       - ./config/postgres/provision_roles.sql:/provision/provision_roles.sql:ro
+      - ./config/postgres/worker_checkpoints.sql:/provision/worker_checkpoints.sql:ro
     tmpfs:
       - /tmp:uid=999,gid=999,mode=0700
     depends_on:

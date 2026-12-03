@@ -18,11 +18,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.db.cas import canonical_json, raise_conflict_or_not_found, set_clause
-from ai_res.modules.events.envelope import SOURCES, EventRef, build_envelope, subject_for, validate_event_identity
+from ai_res.modules.events.envelope import SOURCES, EventRef, assert_safe_event_details, build_envelope, subject_for, validate_event_identity
 from ai_res.orchestration.contracts import CANCEL_DESTINATION, EXECUTION_ASSIGNMENT_REF, START_DESTINATION
 from ai_res.platform.clock import require_utc, utc_now
 from ai_res.platform.ids import new_id
-from ai_res.platform.redaction import assert_no_sensitive_keys
 
 MAX_DESTINATION_LEN = 200
 _DISPATCH_DESTINATIONS = frozenset({START_DESTINATION, CANCEL_DESTINATION})
@@ -84,7 +83,7 @@ def _validate(kind: AggregateKind, spec: EventSpec) -> None:
         raise ValueError("an event needs at least one unique outbox destination")
     if any(not d or len(d) > MAX_DESTINATION_LEN for d in spec.destinations):
         raise ValueError("invalid outbox destination")
-    assert_no_sensitive_keys(spec.data)
+    assert_safe_event_details(spec.event_type, spec.data)
     if spec.reason_code is not None and not _REASON_CODE.fullmatch(spec.reason_code):
         raise ValueError("reason code must be an upper-case machine code")
     if any(not _RESOURCE_TYPE.fullmatch(r.resource_type) for r in spec.refs):  # refs carry identifiers only; the type is a name (registry of types is WORKING), never free text

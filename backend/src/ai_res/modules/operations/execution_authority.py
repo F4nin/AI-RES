@@ -13,8 +13,10 @@ from ai_res.orchestration.contracts import (
     CONTRACT_VERSION,
     MANAGER_TASK_QUEUE,
     AssignedWorkflowInput,
+    ContractError,
     OperationRef,
     assert_compact,
+    supports_assigned_workflow_major,
     workflow_id_for,
 )
 from ai_res.platform.ids import new_id
@@ -39,6 +41,7 @@ class OperationAssignments:
 
     async def register(
         self, operation_id: UUID, *, namespace: str, actions: frozenset[PlatformAction], assignment_id: UUID | None = None,
+        contract_version: int = CONTRACT_VERSION,
     ) -> AssignedWorkflowInput:
         """Issue an exact assignment for an admitted persisted Operation inside its tenant UoW."""
         operation = (await self._session.execute(text("""
@@ -48,9 +51,11 @@ class OperationAssignments:
         workflow_type = None if operation is None else ASSIGNED_WORKFLOW_TYPES.get(operation.operation_type)
         if operation is None or workflow_type is None:
             raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Operation cannot be assigned to a workflow.")
+        if not supports_assigned_workflow_major(workflow_type, contract_version):
+            raise ContractError("unsupported assigned workflow type and major")
         assignment = assignment_id or new_id()
         request = AssignedWorkflowInput(
-            CONTRACT_VERSION, OperationRef(str(operation_id), str(operation.organization_id), str(operation.project_id)), str(assignment),
+            contract_version, OperationRef(str(operation_id), str(operation.organization_id), str(operation.project_id)), str(assignment),
         )
         await self._session.execute(text("""
             INSERT INTO platform.operation_execution_assignments (
@@ -62,6 +67,29 @@ class OperationAssignments:
                "queue": MANAGER_TASK_QUEUE, "version": request.contract_version, "digest": assigned_input_digest(request),
                "correlation": operation.correlation_id, "actions": sorted(action.value for action in actions)})
         return request
+
+    async def start_input(
+        self, locator: AssignedWorkflowInput, *, namespace: str, operation_type: str,
+    ) -> AssignedWorkflowInput | None:
+        """Resolve the immutable Start input from the assignment named by the leased event."""
+        ref = locator.operation
+        binding = (await self._session.execute(text("""
+            SELECT a.workflow_type,a.workflow_contract_version,a.input_digest
+            FROM platform.operation_execution_assignments a
+            JOIN operations.operations o ON (o.id,o.organization_id,o.project_id)=(a.operation_id,a.organization_id,a.project_id)
+            WHERE a.id=:assignment AND a.operation_id=:operation AND a.workflow_id=:workflow
+              AND a.organization_id=:org AND a.project_id=:project AND a.namespace=:namespace
+              AND a.task_queue=:queue AND a.revoked_at IS NULL AND o.operation_type=:operation_type
+        """), {
+            "assignment": UUID(locator.assignment_id), "operation": UUID(ref.operation_id),
+            "workflow": workflow_id_for(UUID(ref.operation_id)), "org": UUID(ref.organization_id), "project": UUID(ref.project_id),
+            "namespace": namespace, "queue": MANAGER_TASK_QUEUE, "operation_type": operation_type,
+        })).one_or_none()
+        if (binding is None or binding.workflow_type != ASSIGNED_WORKFLOW_TYPES.get(operation_type)
+                or not supports_assigned_workflow_major(binding.workflow_type, binding.workflow_contract_version)):
+            return None
+        request = AssignedWorkflowInput(binding.workflow_contract_version, ref, locator.assignment_id)
+        return request if assigned_input_digest(request) == binding.input_digest else None
 
     async def bind_run(self, assignment_id: UUID, operation_id: UUID, workflow_run_id: UUID) -> bool:
         """After trusted Temporal observation; a request body or an ar2 signature cannot set the binding."""

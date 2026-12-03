@@ -134,6 +134,7 @@ services:
       AI_RES_TEMPORAL_ADDRESS: temporal-workflow:7233
       AI_RES_TEMPORAL_NAMESPACE: ai-res
       AI_RES_ASYNCAPI_CONTRACT_FILE: /contracts/domain-events.yaml
+      AI_RES_RECONCILIATION_CONFIG_FILE: /g02/reconciliation.json
       AI_RES_PLATFORM_TLS_CERTIFICATE_FILE: /run/secrets/g02_delivery_tls_cert
       AI_RES_PLATFORM_TLS_KEY_FILE: /run/secrets/g02_delivery_tls_key
       AI_RES_ASSIGNED_DELIVERY_PUBLIC_KEYS_FILE: /run/secrets/assigned_delivery_public_keys
@@ -145,7 +146,13 @@ services:
       AI_RES_ASSIGNED_CANCEL_KEY_FILE: /run/secrets/temporal_cancellation_key
     configs:
       - { source: domain_events_contract, target: /contracts/domain-events.yaml }
-    volumes: [./config/temporal/private_entrypoint.py:/g02/private_entrypoint.py:ro]
+    volumes:
+      - ./config/temporal/private_entrypoint.py:/g02/private_entrypoint.py:ro
+      - type: bind
+        source: "${G02_RECONCILIATION_FILE:-./config/temporal/g02-reconciliation.json}"
+        target: /g02/reconciliation.json
+        read_only: true
+        bind: { create_host_path: false }
     secrets:
       - api_db_password
       - postgres_tls_ca_cert

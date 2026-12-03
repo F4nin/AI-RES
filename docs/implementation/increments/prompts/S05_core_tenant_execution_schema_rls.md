@@ -25,9 +25,9 @@
 - `docs/architecture/AI_RES_PostgreSQL_Physical_Model_v1.0.sql` — весь файл (design snapshot, WORKING)
 - `docs/architecture/AI_RES_Persistence_Implementation_Blueprint_v1.0.md` — §5, §7, §9, §12, §14
 - `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — §2, §3, §5; Дополнения v1.2–v1.6
-- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` — §8, §9, §10
+- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` — §8, §9, §10
 - `docs/architecture/AI_RES_PostgreSQL_Roles_RLS_v1.0.sql` — весь файл
-- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json` — статусы Operation/WorkerRun/Gate
+- `docs/architecture/AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json` — статусы Operation/WorkerRun/Gate
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).
 - `docs/architecture/AI_RES_Document_Registry_v4.1.md` — §2 (canonical версии и статусы); BASELINED ≠ реализовано, WORKING ≠ утверждено.
 

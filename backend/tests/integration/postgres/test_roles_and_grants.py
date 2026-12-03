@@ -27,7 +27,8 @@ def test_no_privileged_attributes_and_owner_is_nologin(migrated: Pg):
         assert all(not any(r[1:6]) for r in rows), rows  # PERSIST-007: no SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS anywhere
         assert [r[6] for r in rows if r[0] == "ai_res_owner"] == [False]
         assert not any(r[6] for r in rows if r[0].endswith("_group"))
-        assert c.execute("SELECT count(*) FROM pg_roles WHERE rolname LIKE 'ai\\_res\\_%' AND rolname ~ '(manager|worker)'").fetchone() == (0,)  # ADR-015
+        worker_backend_roles = {"ai_res_worker_platform_api", "ai_res_worker_platform_api_group"}
+        assert {row[0] for row in rows if "manager" in row[0] or "worker" in row[0]} == worker_backend_roles  # ADR-015 / ADR-190
 
 
 def test_passwords_are_scram_only(migrated: Pg):

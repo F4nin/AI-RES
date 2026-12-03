@@ -38,7 +38,9 @@ async def test_scheduler_retries_one_project_without_delaying_another(monkeypatc
     assert all(call["admitted_types"] == admitted and call["include_post_ack"] is post_ack for call in calls)
 
 
-@pytest.mark.parametrize("mode", ["missing-address", "malformed", "duplicate-scopes", "duplicate-key", "unknown-field", "insufficient-budget"])
+@pytest.mark.parametrize("mode", [
+    "missing-address", "malformed", "duplicate-scopes", "duplicate-key", "unknown-field", "insufficient-budget", "qa-without-plan",
+])
 def test_reconciliation_config_rejects_unusable_or_ambiguous_settings(tmp_path: Path, mode: str):
     from ai_res.application.reconcile_scheduler import load_bound_start_schedule
     from ai_res.platform.config import ConfigError, Settings
@@ -56,6 +58,8 @@ def test_reconciliation_config_rejects_unusable_or_ambiguous_settings(tmp_path: 
         config["allow_all_projects"] = True
     if mode == "insufficient-budget":
         config["page_timeout_seconds"] = 1
+    if mode == "qa-without-plan":
+        config["worker_review_findings"] = True
     if mode == "duplicate-key":
         from ai_res.application.reconcile_scheduler import BoundStartSchedule
 

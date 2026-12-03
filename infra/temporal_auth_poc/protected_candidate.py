@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from infra.scripts import g02_credentials
@@ -49,6 +50,19 @@ def prepare_fixture(root: Path) -> dict[str, str]:
     values["g02_manager_signing_key"] = base64.b64encode(manager.private_bytes_raw()).decode()
     values.update(tls)
     g02_credentials.materialize(root / "g02", values, g02_credentials.validate_tls(tls), publish_pins=True)
+    # The listener validates its manifest at startup. This fixture uses the
+    # existing Manager intake only, so the optional Plan consumers stay off.
+    (root / "reconciliation.json").write_text(json.dumps({
+        "scopes": [{"organization_id": str(uuid4()), "project_id": str(uuid4())}],
+        "page_size": 1,
+        "interval_seconds": 0.1,
+        "page_timeout_seconds": 4,
+        "rpc_timeout_seconds": 2,
+        "server_name": "temporal-workflow",
+        "ca_file": "/run/secrets/temporal_frontend_ca",
+        "certificate_file": "/run/secrets/temporal_reconciliation_cert",
+        "private_key_file": "/run/secrets/temporal_reconciliation_key",
+    }), encoding="utf-8")
     probe_clients = root / "probe-clients"
     probe_clients.mkdir()
     for filename, secret in {
@@ -102,6 +116,7 @@ def main() -> None:
         values = prepare_fixture(root)
         env = {
             **os.environ, "G02_PROTECTED_DIR": str(root / "g02"), "G02_TEST_ROOT": str(root),
+            "G02_RECONCILIATION_FILE": str(root / "reconciliation.json"),
             "G02_REQUEST_MAX_BYTES": "4096", "G02_CREDENTIAL_MAX_BYTES": "2048",
             "G02_MAX_CONNECTIONS": "32", "G02_CREDENTIAL_TTL_SECONDS": "30", "G02_NAMESPACE_RETENTION_SECONDS": "86400",
         }

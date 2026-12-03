@@ -116,8 +116,10 @@ async def api_engine(migrated: Pg, tmp_path: Path) -> AsyncIterator[AsyncEngine]
     settings = load_settings({"AI_RES_ENVIRONMENT": "test", "AI_RES_DB_HOST": migrated.host, "AI_RES_DB_PORT": str(migrated.port), "AI_RES_DB_USER": "ai_res_api",
                               "AI_RES_DB_PASSWORD_FILE": str(pw), "AI_RES_DB_SSLMODE": "disable"})
     engine = create_runtime_engine(settings)
-    yield engine
-    await engine.dispose()
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 async def test_loader_builds_a_registry_that_resolves_only_approved_profiles(migrated: Pg, api_engine: AsyncEngine):

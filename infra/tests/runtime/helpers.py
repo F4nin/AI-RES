@@ -1,11 +1,14 @@
 """Runtime evidence helpers: tests run against the live Compose stack (`make up`). Without a running stack they are skipped, and a
 skip is NOT evidence (the report must show them executed)."""
 import json
+import os
 import subprocess
 from pathlib import Path
 
 INFRA = Path(__file__).resolve().parents[2]
-COMPOSE = ["docker", "compose", "-p", "ai-res", "-f", str(INFRA / "compose.yaml"), "-f", str(INFRA / "compose.dev.yaml")]
+PROJECT_NAME = os.environ.get("COMPOSE_PROJECT_NAME") or "ai-res"
+PROJECT_FILES = (INFRA / "compose.yaml", INFRA / "compose.dev.yaml")
+COMPOSE = ["docker", "compose", *(arg for path in PROJECT_FILES for arg in ("-f", str(path)))]
 SECRETS = INFRA / "secrets" / "runtime"
 LONG_RUNNING = ["api", "platform-api", "outbox-dispatcher", "manager-runtime", "worker-runtime", "reverse-proxy", "postgres", "temporal", "temporal-ui", "minio",
                 "otel-collector", "prometheus", "alertmanager", "loki", "tempo", "grafana"]

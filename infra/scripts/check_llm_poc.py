@@ -4,11 +4,15 @@
 Credentials go to the in-container probe over stdin, never argv/env/output. Only check names and booleans leave it.
 """
 import json
+import os
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPOSE = ["docker", "compose", "-f", "infra/compose.yaml", "-f", "infra/compose.dev.yaml", "-f", "infra/compose.llm-poc.yaml", "--profile", "llm-poc"]
+PROJECT_NAME = os.environ.get("COMPOSE_PROJECT_NAME") or "ai-res"
+PROJECT_FILES = tuple(ROOT / "infra" / name for name in ("compose.yaml", "compose.dev.yaml", "compose.llm-poc.yaml"))
+COMPOSE = ["docker", "compose", *(arg for path in PROJECT_FILES for arg in ("-f", str(path))), "--profile", "llm-poc"]
+SECRETS = ROOT / "infra" / "secrets" / "runtime"
 PROBE = r'''
 import base64, json, sys, urllib.error, urllib.request
 values = json.load(sys.stdin)
@@ -58,15 +62,37 @@ def disabled_relay_configuration(model: dict) -> bool:
             == {"/run/secrets/llm_relay_auth"})
 
 
+def inspect_project_service(service: str, secret_names: tuple[str, ...]) -> dict:
+    ids = run([*COMPOSE, "ps", "-q", service]).stdout.split()
+    inspected = run(["docker", "inspect", ids[0]]) if len(ids) == 1 else None
+    if inspected is None or inspected.returncode:
+        raise ValueError("PoC container is unavailable")
+    model = json.loads(inspected.stdout)[0]
+    labels = model["Config"]["Labels"]
+    mounts = {m["Destination"]: Path(m["Source"]).resolve() for m in model["Mounts"] if m["Destination"].startswith("/run/secrets/")}
+    if (labels.get("com.docker.compose.project") != PROJECT_NAME
+            or labels.get("com.docker.compose.service") != service
+            or Path(labels.get("com.docker.compose.project.working_dir", "")).resolve() != ROOT / "infra"
+            or tuple(Path(name).resolve() for name in labels.get("com.docker.compose.project.config_files", "").split(",")) != PROJECT_FILES
+            or mounts != {f"/run/secrets/{name}": (SECRETS / name).resolve() for name in secret_names}):
+        raise ValueError("PoC container belongs to an unexpected stack or secret configuration")
+    return model
+
+
 def main() -> int:
-    relay_id = run([*COMPOSE, "ps", "-q", "llm-gateway"]).stdout.strip()
-    inspected = run(["docker", "inspect", relay_id]) if relay_id else None
-    if inspected is None or inspected.returncode or not disabled_relay_configuration(json.loads(inspected.stdout)[0]):
+    bifrost_secrets = ("bifrost_virtual_key", "bifrost_admin_password", "llm_relay_auth")
+    try:
+        relay = inspect_project_service("llm-gateway", ("llm_relay_auth",))
+        bifrost = inspect_project_service("bifrost-poc", bifrost_secrets)
+    except (KeyError, TypeError, ValueError):
+        print("FAIL: PoC containers do not belong to the expected checkout, Compose files and secret mounts")
+        return 1
+    if not disabled_relay_configuration(relay):
         print("FAIL: refusing inference probes against an unexpected or potentially live relay configuration")
         return 1
-    values = {name: (ROOT / "infra" / "secrets" / "runtime" / name).read_text().strip()
-              for name in ("bifrost_virtual_key", "bifrost_admin_password", "llm_relay_auth")}
-    result = run([*COMPOSE, "exec", "-T", "llm-gateway", "python", "-c", PROBE], data=json.dumps(values))
+    values = {name: (SECRETS / name).read_text().strip() for name in bifrost_secrets}
+    probe_credentials = {name: values[name] for name in ("bifrost_virtual_key", "bifrost_admin_password")}
+    result = run(["docker", "exec", "-i", relay["Id"], "python", "-c", PROBE], data=json.dumps(probe_credentials))
     if result.returncode:
         print("FAIL: in-container HTTP probe failed; raw output withheld")
         return 1
@@ -78,20 +104,12 @@ def main() -> int:
         print("FAIL: in-container HTTP probe returned an invalid summary")
         return 1
 
-    positive = run([*COMPOSE, "exec", "-T", "bifrost-poc", "nc", "-z", "-w", "3", "llm-gateway", "8081"])
-    negative = run([*COMPOSE, "exec", "-T", "bifrost-poc", "nc", "-z", "-w", "3", "1.1.1.1", "443"])
+    positive = run(["docker", "exec", bifrost["Id"], "nc", "-z", "-w", "3", "llm-gateway", "8081"])
+    negative = run(["docker", "exec", bifrost["Id"], "nc", "-z", "-w", "3", "1.1.1.1", "443"])
     checks["bifrost_reaches_relay_positive_control"] = positive.returncode == 0
     checks["bifrost_has_no_direct_external_route"] = negative.returncode != 0
-    for name, expected in (("bifrost-poc", {"ai-res_llm_poc", "ai-res_llm_upstream"}), ("llm-gateway", {"ai-res_llm_upstream", "ai-res_egress"})):
-        cid = run([*COMPOSE, "ps", "-q", name]).stdout.strip()
-        if not cid:
-            checks[name + "_running"] = False
-            continue
-        inspection = run(["docker", "inspect", cid])
-        if inspection.returncode:
-            checks[name + "_inspect"] = False
-            continue
-        inspected = json.loads(inspection.stdout)[0]
+    for name, inspected, networks in (("bifrost-poc", bifrost, {"llm_poc", "llm_upstream"}), ("llm-gateway", relay, {"llm_upstream", "egress"})):
+        expected = {f"{PROJECT_NAME}_{network}" for network in networks}
         checks[name + "_network_boundary"] = set(inspected["NetworkSettings"]["Networks"]) == expected
         checks[name + "_no_host_ports"] = not inspected["HostConfig"].get("PortBindings")
         environment = "\n".join(inspected["Config"].get("Env") or [])

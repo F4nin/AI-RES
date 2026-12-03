@@ -26,11 +26,11 @@ from ai_res.llm import (
     build_llm_gateway,
 )
 from ai_res.llm import errors as E
-from ai_res.llm.budget import Budget, InMemoryBudgetLedger
+from ai_res.llm.budget import Budget, InMemoryBudgetLedger, Reservation
 from ai_res.llm.registry import CostRates, Egress, RetryClass
 from ai_res.llm.routing import RouteInput, RoutingPolicy, RoutingRule
 from ai_res.llm.transport import TransportResult
-from ai_res.llm.types import Capability, FinishReason, StaticCatalog, StreamEnd, TextDelta, Usage
+from ai_res.llm.types import Capability, FinishReason, ModelIdentity, StaticCatalog, StreamEnd, TextDelta, Usage
 from ai_res.platform.config import ConfigError, Settings
 from ai_res_testkit.deterministic_llm import MARKER, DeterministicLLMGateway
 
@@ -401,13 +401,22 @@ async def test_incompatible_capability_classification_and_limits_are_reported_no
 def test_malformed_requests_are_rejected_on_construction():
     p = profile()
     for bad in (dict(request_id=""), dict(messages=()), dict(data_classification="internal"), dict(budget_scope=""), dict(traceparent="x"),
-                dict(response_schema_ref="{inline}"), dict(limits=LLMLimits(1, 1))):
+                dict(response_schema_ref="{inline}"), dict(require_exact_profile=1), dict(require_exact_profile="true"),
+                dict(require_exact_profile=None), dict(limits=LLMLimits(1, 1))):
         if "limits" in bad:
             continue
         with pytest.raises(E.InvalidRequest):
             request(p, **bad)
     with pytest.raises(E.InvalidRequest):
         LLMLimits(0, 1)
+
+
+def test_model_request_snapshots_caller_messages():
+    original = Message(Role.USER, "approved input")
+    messages = [original]
+    bound = request(profile(), messages=messages)
+    messages[0] = Message(Role.USER, "different text")
+    assert bound.messages == (original,)
 
 
 async def test_structured_output_is_validated_against_the_named_schema():
@@ -435,6 +444,15 @@ async def test_transient_errors_are_retried_with_bounded_jittered_backoff_and_re
     assert resp.output == "done" and resp.attempts == 3 and len(r.sleeps) == 2
     assert 0 <= r.sleeps[0] <= 1.0 and r.sleeps[1] >= 3.5  # full jitter within the cap; Retry-After honoured
     assert r.gw.ledger._accounts["run-1"].held_tokens == 0  # type: ignore[attr-defined]
+
+
+async def test_request_can_disable_transport_retry_on_a_bounded_profile():
+    p = profile()
+    rig = Rig(p)
+    rig.script.extend([E.ProviderUnavailable(), ok("must not be sent")])  # type: ignore[attr-defined]
+    with pytest.raises(E.ProviderUnavailable):
+        await rig.gw.chat(replace(request(p), require_exact_profile=True, allow_transport_retry=False))
+    assert len(rig.calls) == 1 and rig.sleeps == []
 
 
 async def test_retries_are_bounded_and_permanent_errors_are_not_retried():
@@ -484,6 +502,98 @@ async def test_fallback_goes_only_to_an_approved_equal_or_stricter_profile_of_th
     resp = await r.gw.chat(request(primary))
     assert resp.fallback_used and resp.identity.model_profile_id == safe.id and resp.identity.provider == "prov-b"
     assert [c.profile.id for c in r.calls] == [primary.id, safe.id]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("recovers", [False, True], ids=["exhausted", "recovered"])
+async def test_exact_profile_retries_the_selected_model_without_using_approved_fallback(recovers):
+    primary = profile(profile_key="primary", fallback_group="g")
+    fallback = profile(profile_key="alternate", fallback_group="g", provider="prov-b")
+    rig = Rig(primary, fallback)
+    rig.script.extend([E.ProviderUnavailable(), E.ProviderUnavailable(), ok("primary recovered") if recovers else E.ProviderUnavailable(),
+                       ok("fallback must not receive the request")])  # type: ignore[attr-defined]
+
+    call = request(primary, require_exact_profile=True)
+    if recovers:
+        result = await rig.gw.chat(call)
+        assert result.output == "primary recovered" and result.identity.model_profile_id == primary.id
+        assert result.attempts == 3 and result.fallback_used is False
+    else:
+        with pytest.raises(E.ProviderUnavailable):
+            await rig.gw.chat(call)
+    assert [call.profile.id for call in rig.calls] == [primary.id] * 3  # type: ignore[attr-defined]
+    assert len(rig.sleeps) == 2
+    assert len(rig.script) == 1  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("registry_change", ["retired", "replaced"])
+async def test_exact_profile_rechecks_the_selected_registry_entry_after_backoff(monkeypatch, registry_change):
+    primary = profile(profile_key="primary", fallback_group="g")
+    fallback = profile(profile_key="alternate", fallback_group="g", provider="prov-b")
+    rig = Rig(primary, fallback)
+    rig.script.extend([E.ProviderUnavailable(), ok("stale retry must not call the provider")])  # type: ignore[attr-defined]
+    changed = (replace(primary, status=ProfileStatus.RETIRED) if registry_change == "retired"
+               else replace(primary, profile_version=primary.profile_version + 1, pinned_model_version="2026-02-01"))
+
+    async def change_registry_during_backoff(delay: float) -> None:
+        rig.sleeps.append(delay)
+        rig.registry = ModelRegistry((changed, fallback))
+
+    monkeypatch.setattr(rig.gw, "_sleep", change_registry_during_backoff)
+    with pytest.raises(E.ModelProfileNotApproved):
+        await rig.gw.chat(request(primary, require_exact_profile=True))
+
+    assert len(rig.sleeps) == 1 and [call.profile.id for call in rig.calls] == [primary.id]  # type: ignore[attr-defined]
+    ledger = rig.gw.ledger
+    assert isinstance(ledger, InMemoryBudgetLedger)
+    assert ledger.usage("run-1") == (0, Decimal(0)) and ledger._accounts["run-1"].held_tokens == 0
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+async def test_exact_profile_retired_during_reservation_never_dispatches_or_spends_budget(monkeypatch, stream):
+    primary = profile()
+    rig = Rig(primary)
+    ledger = rig.gw.ledger
+    assert isinstance(ledger, InMemoryBudgetLedger)
+    reserve = ledger.reserve
+
+    async def retire_after_reserve(scope: str, *, tokens: int, cost: Decimal | None, currency: str | None) -> Reservation:
+        reserved = await reserve(scope, tokens=tokens, cost=cost, currency=currency)
+        assert ledger._accounts[scope].held_tokens == tokens
+        rig.registry = ModelRegistry([replace(primary, status=ProfileStatus.RETIRED)])
+        return reserved
+
+    monkeypatch.setattr(ledger, "reserve", retire_after_reserve)
+    monkeypatch.setattr(rig.gw.transport, "conservative_usage_on_error", True, raising=False)
+    call = request(primary, require_exact_profile=True, stream=stream)
+    with pytest.raises(E.ModelProfileNotApproved):
+        if stream:
+            await anext(rig.gw.stream_chat(call))
+        else:
+            await rig.gw.chat(call)
+
+    assert rig.calls == [] and rig.sleeps == []
+    assert ledger.usage("run-1") == (0, Decimal(0)) and ledger._accounts["run-1"].held_tokens == 0
+
+
+async def test_exact_profile_reload_failure_is_not_charged_as_a_provider_attempt(monkeypatch):
+    primary = profile()
+    rig = Rig(primary)
+    ledger = rig.gw.ledger
+    assert isinstance(ledger, InMemoryBudgetLedger)
+    registry_reads = 0
+
+    def load_registry():
+        nonlocal registry_reads
+        registry_reads += 1
+        if registry_reads == 1:
+            return rig.registry
+        raise E.ProviderUnavailable(possibly_billed=True)
+
+    monkeypatch.setattr(rig.gw, "_registry", load_registry)
+    with pytest.raises(E.ModelProfileNotApproved):
+        await rig.gw.chat(request(primary, require_exact_profile=True))
+    assert registry_reads == 2 and rig.calls == [] and rig.sleeps == []
+    assert ledger.usage("run-1") == (0, Decimal(0)) and ledger._accounts["run-1"].held_tokens == 0
 
 
 async def test_outage_never_reaches_a_more_exposed_or_unapproved_model():
@@ -552,6 +662,22 @@ async def test_abandoned_stream_after_data_is_charged_the_worst_case_and_never_l
 
 def _custom_stream(r: Rig, chunks_fn):  # type: ignore[no-untyped-def]
     r.gw.transport.stream = chunks_fn  # type: ignore[attr-defined,method-assign]
+
+
+async def test_exact_stream_refuses_a_conflicting_terminal_identity():
+    primary, other = profile(), profile()
+    rig = Rig(primary, other)
+
+    async def wrong_identity(call):
+        yield StreamEnd(ModelIdentity(other.id, other.profile_key, other.profile_version, other.provider,
+                                      other.provider_model_id, other.pinned_model_version), FinishReason.STOP, Usage(1, 1))
+
+    _custom_stream(rig, wrong_identity)
+    with pytest.raises(E.InvalidProviderOutput, match="different model profile"):
+        await anext(rig.gw.stream_chat(request(primary, stream=True, require_exact_profile=True)))
+    ledger = rig.gw.ledger
+    assert isinstance(ledger, InMemoryBudgetLedger)
+    assert ledger.usage("run-1")[0] > 0 and ledger._accounts["run-1"].held_tokens == 0
 
 
 async def test_stream_without_final_usage_is_an_error_and_charged():

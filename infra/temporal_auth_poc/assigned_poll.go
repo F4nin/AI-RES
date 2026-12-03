@@ -13,6 +13,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/authorization"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -114,7 +115,7 @@ func permittedManagerActivity(workflowType, activityType string) bool {
 			return true
 		case "complete_manager_intake":
 			return workflowType == "ManagerIntakeWorkflow"
-		case "prepare_plan_tasks":
+		case "prepare_plan_tasks", planDispatchReadActivity, managerReviewActivity, managerReceiptActivity, managerQARecoveryActivity, managerReadinessActivity, managerCoordinationActivity, managerCoordinationReviewActivity:
 			return workflowType == "PlanExecutionWorkflow"
 		}
 	}
@@ -209,11 +210,16 @@ func (c *nativeAuthorizationClient) interceptPoll(ctx context.Context, request a
 			return nil, status.Error(codes.PermissionDenied, "task scope denied")
 		}
 	case *workflowservice.PollActivityTaskQueueRequest:
-		if !permittedManagerPoll(claims.Subject, poll.GetNamespace(), poll.GetTaskQueue()) || !exactActivityPoll(poll) {
+		valid := validWorkerPoll(claims.Subject, poll) && discardPollerCompatibilityFields(poll.ProtoReflect()) &&
+			allowedFields(poll.ProtoReflect(), "namespace", "task_queue", "identity", "task_queue_metadata", "worker_version_capabilities")
+		if !valid && (!permittedManagerPoll(claims.Subject, poll.GetNamespace(), poll.GetTaskQueue()) || !exactActivityPoll(poll)) {
 			return nil, status.Error(codes.PermissionDenied, "task scope denied")
 		}
 	default:
 		return nil, status.Error(codes.PermissionDenied, "task scope denied")
+	}
+	if info.FullMethod == workflowRPC+"PollActivityTaskQueue" && claims.Subject == worker {
+		ctx = activityissuance.WithCapture(ctx)
 	}
 	result, err := handler(ctx, request)
 	if err != nil {
@@ -234,6 +240,20 @@ func (c *nativeAuthorizationClient) interceptPoll(ctx context.Context, request a
 						return nil, status.Error(codes.Unavailable, "task issuance unavailable")
 					}
 				}
+				pendingStop, stopped := handoffStopFromHistory(polled, receipt)
+				if pendingStop.ScheduledEventID > 0 {
+					accepted, available := c.checkExecutionAuthority(ctx, handoffStopAction, pendingStop)
+					if !available || accepted && !c.authorize(ctx, "register-task",
+						handoffStopReceipt(polled.GetTaskToken(), receipt, pendingStop.ScheduledEventID)) {
+						return nil, status.Error(codes.Unavailable, "task issuance unavailable")
+					}
+				}
+				for _, outcome := range stopped {
+					accepted, available := c.checkExecutionAuthority(ctx, handoffStopAction, outcome)
+					if !available || accepted && !c.authorize(ctx, "register-task", handoffStoppedReceipt(receipt, outcome.EventID)) {
+						return nil, status.Error(codes.Unavailable, "task issuance unavailable")
+					}
+				}
 				proof, witnessed := activityFailureFromHistory(polled)
 				if !witnessed || c.authorize(ctx, "register-task", proof.receipt(polled.GetTaskToken(), receipt)) {
 					return result, nil
@@ -244,7 +264,19 @@ func (c *nativeAuthorizationClient) interceptPoll(ctx context.Context, request a
 		if len(polled.GetTaskToken()) == 0 {
 			return result, nil
 		}
-		if permittedManagerActivity(polled.GetWorkflowType().GetName(), polled.GetActivityType().GetName()) &&
+		if claims.Subject == worker {
+			start, exact := activityissuance.Captured(ctx, polled.GetTaskToken())
+			if !exact {
+				return nil, status.Error(codes.Unavailable, "task issuance unavailable")
+			}
+			accepted, available := c.registerWorkerPoll(ctx, polled, start)
+			if accepted {
+				return result, nil
+			}
+			if available {
+				return nil, status.Error(codes.PermissionDenied, "task scope denied")
+			}
+		} else if permittedManagerActivity(polled.GetWorkflowType().GetName(), polled.GetActivityType().GetName()) &&
 			c.registerPolledTask(ctx, polled.GetWorkflowExecution(), polled.GetTaskToken(), "ACTIVITY") {
 			return result, nil
 		}

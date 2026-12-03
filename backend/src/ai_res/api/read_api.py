@@ -14,11 +14,13 @@ from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from ai_res.api.identity import IdentityServices
 from ai_res.api.locator import ObjectLocator
 from ai_res.db.session import UnitOfWork
 from ai_res.modules.iam.sessions import AuthenticatedSession
+from ai_res.modules.readiness.gate import CheckCode
 from ai_res.modules.readmodel.queries import ReadQueries, Row, Slice, parse_num_keyset, parse_ts_keyset
 from ai_res.platform.concurrency import format_etag
 from ai_res.platform.pagination import InvalidCursor, decode_cursor, encode_cursor, validate_limit
@@ -27,6 +29,8 @@ from ai_res.platform.problems import ErrorCode, ProblemError
 
 DEFAULT_LIMIT, OAS_MAX_LIMIT = 25, 100  # Public API v1.3 `Limit` parameter
 MAX_TEXT = 200  # cap for free-text fields copied out of JSON references (worker run problem / result)
+READINESS_HISTORY_MEDIA = "application/vnd.aires.readiness-history.v1+json"
+_READINESS_CHECK_CODES = frozenset(code.value for code in CheckCode)
 READ_ACTIONS = {"project.read": "PROJECT", "epic.read": "EPIC", "task.read": "TASK", "requirement.read": "REQUIREMENT", "source.read": "SOURCE",
                 "artifact.read": "ARTIFACT", "worker_run.read": "WORKER_RUN", "operation.read": "OPERATION", "plan.read": "PLAN_VERSION"}
 _log = logging.getLogger("ai_res.api.read")
@@ -61,12 +65,15 @@ def task_dto(r: Row) -> dict[str, Any]:
 
 def plan_version_dto(r: Row) -> dict[str, Any]:
     snapshot = r["snapshot"]
-    items = [
-        {"id": item["id"], "title": item["title"], "taskType": item["task_type"], "predecessors": item["predecessors"],
-         "description": item["description"], "rationale": item["rationale"], "expectedOutput": item["expected_output"],
-         "acceptanceCriteria": item["acceptance_criteria"]}
-        for item in snapshot["items"]
-    ]
+    items = []
+    for item in snapshot["items"]:
+        rendered = {"id": item["id"], "title": item["title"], "taskType": item["task_type"], "predecessors": item["predecessors"],
+                    "description": item["description"], "rationale": item["rationale"], "expectedOutput": item["expected_output"],
+                    "acceptanceCriteria": item["acceptance_criteria"]}
+        if (origin := item.get("delegated_coordination")) is not None:
+            rendered["delegatedCoordination"] = {"sourceWorkerRunId": origin["source_worker_run_id"],
+                                                 "coordinationRequestId": origin["coordination_request_id"]}
+        items.append(rendered)
     return {"id": str(r["id"]), "planId": str(r["plan_id"]), "epicId": str(r["epic_id"]), "versionNumber": r["row_version"],
             "contentHash": bytes(r["content_hash"]).hex(), "goal": snapshot["goal"], "scope": snapshot["scope"],
             "rationale": snapshot["rationale"], "entries": snapshot["entries"], "items": items}
@@ -139,6 +146,38 @@ def operation_dto(r: Row, *, include_manager_proposal: bool = False) -> dict[str
         "rowVersion": r["row_version"], "aggregateVersion": r["row_version"], "parentOperationId": _opt(r["parent_operation_id"]),
         "rootOperationId": str(r["root_operation_id"] or r["id"]),
     }
+
+
+def readiness_dto(r: Row) -> dict[str, Any]:
+    status, evaluated_at = r["evaluation_status"], r["evaluated_at"]
+    checks = [{"checkCode": code, "result": result} for code, result in r["check_results"] or () if code in _READINESS_CHECK_CODES]
+    return {"id": str(r["id"]), "workerRunId": str(r["worker_run_id"]), "evaluationNumber": r["evaluation_number"],
+            "evaluationStatus": status, "outcome": r["gate_outcome"] if status == "COMPLETED" else None,
+            "evaluatedAt": None if evaluated_at is None else _iso(evaluated_at), "isCurrent": r["is_current"],
+            "supersededBy": _opt(r["superseded_by"]), "checkSummaries": checks}
+
+
+def _readiness_history_media(accept: str, *, has_error: bool) -> str | None:
+    ranges: dict[str, float] = {}
+    for entry in accept.split(","):
+        media, *params = entry.strip().lower().split(";")
+        media = media.strip()
+        quality = next((value.strip() for name, _, value in (part.strip().partition("=") for part in params) if name.strip() == "q"), "1")
+        try:
+            q = float(quality)
+        except ValueError:
+            continue
+        if 0 <= q <= 1:
+            ranges[media] = max(ranges.get(media, 0), q)
+
+    def quality_for(media: str) -> float:
+        return next((ranges[pattern] for pattern in (media, "application/*", "*/*") if pattern in ranges), 0)
+
+    current = quality_for(READINESS_HISTORY_MEDIA)
+    legacy = 0 if has_error else quality_for("application/json")
+    if legacy >= current and legacy > 0:
+        return "application/json"
+    return READINESS_HISTORY_MEDIA if current > 0 else None
 
 
 def _ts_key(r: Row) -> list[Any]:
@@ -302,10 +341,51 @@ def register_read_api(app: FastAPI, services: IdentityServices) -> None:
 
     single("/epics/{object_id}", "getEpic", "work.epics", "epic.read", "EPIC", lambda q, i: q.get_epic(i), epic_dto, False)
     single("/tasks/{object_id}", "getTask", "work.tasks", "task.read", "TASK", lambda q, i: q.get_task(i), task_dto, True)
-    single("/plan-versions/{object_id}", "getPlanVersion", "work.plan_versions", "plan.read", "PLAN_VERSION", ReadQueries.get_plan_version, plan_version_dto, True)
+    @router.get("/plan-versions/{object_id}", name="getPlanVersion")
+    async def get_plan_version(object_id: UUID, response: Response, s: Session) -> dict[str, Any]:
+        async def read(q: ReadQueries, project: UUID) -> Row:
+            row = await q.get_plan_version(object_id)
+            if row is None or row["project_id"] != project:
+                raise _not_found()
+            return row
+
+        row = await by_id(s, "work.plan_versions", object_id, "plan.read", "PLAN_VERSION", read)
+        source_runs = dict.fromkeys(UUID(item["delegated_coordination"]["source_worker_run_id"])
+                                   for item in row["snapshot"]["items"] if "delegated_coordination" in item)
+        for source_run in source_runs:
+            async def read_source(q: ReadQueries, run_id: UUID = source_run) -> Row | None:
+                return await q.get_worker_run(run_id)
+
+            visible = await in_project(s, row["project_id"], "worker_run.read", "WORKER_RUN", source_run, read_source)
+            if visible is None:
+                raise _not_found()
+        response.headers["ETag"] = format_etag(row["row_version"])
+        no_store(response)
+        return plan_version_dto(row)
+
     single("/manager-proposal-versions/{object_id}", "getManagerProposalVersion", "work.manager_proposal_versions", "manager.proposal.read",
            "MANAGER_PROPOSAL_VERSION", ReadQueries.get_manager_proposal, manager_proposal_dto, True)
     single("/worker-runs/{object_id}", "getWorkerRun", "agents.worker_runs", "worker_run.read", "WORKER_RUN", lambda q, i: q.get_worker_run(i), worker_run_dto, False)
+
+    @router.get("/worker-runs/{object_id}/readiness-evaluations", name="listWorkerRunReadinessEvaluations")
+    async def list_run_readiness(
+        object_id: UUID, request: Request, s: Session, limit: Limit = None, cursor: Cursor = None,
+    ) -> Response:
+        audience = "listWorkerRunReadinessEvaluations"
+        size, after = limit_of(limit), keyset_of(request, s, audience, object_id, cursor, "num")
+        data = await by_id(s, "agents.worker_runs", object_id, "worker_run.read", "WORKER_RUN",
+                           lambda q, _p: q.list_run_readiness(object_id, size, after))
+        page = paged(request, s, audience, object_id, data, readiness_dto, _num_key("evaluation_number"))
+        headers = {"Vary": "Accept"}
+        media = _readiness_history_media(
+            ",".join(request.headers.getlist("accept")) or "*/*",
+            has_error=any(item["evaluationStatus"] == "EVALUATOR_ERROR" for item in page["data"]),
+        )
+        if media is None:
+            raise ProblemError(ErrorCode.VALIDATION_ERROR, "Request the versioned readiness history representation.", status=406, headers=headers)
+        response = JSONResponse({"items": page["data"], "page": page["page"]}, media_type=media, headers=headers)
+        no_store(response)
+        return response
 
     @router.get("/operations/{object_id}", name="getOperation")
     async def get_operation(object_id: UUID, response: Response, s: Session) -> dict[str, Any]:

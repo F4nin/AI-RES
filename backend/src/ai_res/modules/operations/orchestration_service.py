@@ -117,6 +117,14 @@ class OperationOrchestrationService:
         """Apply domain cleanup checks to an Operation the caller has already authorized."""
         if row.status != "CANCEL_REQUESTED":
             return OperationState(ref.operation_id, row.status)
+        operations = OperationRepository(uow.session)
+        # The insertion trigger takes a conflicting share lock on the same row.
+        # Count active runs only after serializing with concurrent insertion.
+        locked = await operations.get(row.id, lock=True)
+        if locked is None:
+            raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Operation not found.")
+        if locked.status != "CANCEL_REQUESTED":
+            return OperationState(ref.operation_id, locked.status)
         active = (await uow.session.execute(text(
             "SELECT count(*) FROM agents.worker_runs WHERE operation_id = :o "
             "AND status NOT IN ('COMPLETED','REWORK_REQUIRED','REJECTED','UNVERIFIED','FAILED','TIMED_OUT','CANCELLED')"), {"o": row.id})).scalar_one()
@@ -124,6 +132,6 @@ class OperationOrchestrationService:
             return OperationState(ref.operation_id, row.status)
         confirmed = OperationOrchestrationService._spec("operation.cancelled", correlation_id, from_status="CANCEL_REQUESTED", to_status="CANCELLED",
                                reason="CANCELLATION_CONFIRMED")
-        await OperationRepository(uow.session).transition(row, "CANCELLED", confirmed)
+        await operations.transition(locked, "CANCELLED", confirmed)
         await OperationOrchestrationService._audit(uow, ref, correlation_id, "OPERATION_CANCELLATION_CONFIRMED", {})
         return OperationState(ref.operation_id, "CANCELLED")

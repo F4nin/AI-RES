@@ -34,6 +34,7 @@ from ai_res.orchestration.contracts import (
     AssignedCancellation,
     AssignedWorkflowInput,
     OperationRef,
+    supports_assigned_workflow_major,
     workflow_id_for,
 )
 from ai_res.platform.concurrency import AggregateVersionConflict
@@ -56,11 +57,14 @@ async def has_settled_cancellation(factory: async_sessionmaker[AsyncSession], re
                 JOIN operations.operations o ON (o.organization_id,o.project_id,o.id)=(a.organization_id,a.project_id,a.operation_id)
                 WHERE a.id=:assignment AND a.operation_id=:operation AND a.workflow_id=:workflow
                   AND a.workflow_run_id=:run AND a.namespace=:namespace AND a.task_queue=:queue
-                  AND a.workflow_contract_version=:major AND o.cancel_requested_at IS NOT NULL AND o.status=ANY(:terminal)
+                  AND (o.operation_type,a.workflow_type) IN (
+                      ('MANAGER_MESSAGE','ManagerIntakeWorkflow'),('PLAN_EXECUTION','PlanExecutionWorkflow')
+                  )
+                  AND o.cancel_requested_at IS NOT NULL AND o.status=ANY(:terminal)
             )
         """), {"assignment": request.assignment_id, "operation": UUID(operation.operation_id),
                "workflow": workflow_id_for(UUID(operation.operation_id)), "run": request.workflow_run_id,
-               "namespace": namespace, "queue": MANAGER_TASK_QUEUE, "major": CONTRACT_VERSION, "terminal": sorted(TERMINAL)})
+               "namespace": namespace, "queue": MANAGER_TASK_QUEUE, "terminal": sorted(TERMINAL)})
         return bool(result.scalar_one())
 
 
@@ -73,6 +77,7 @@ class TerminalWorkflowEvidence:
     workflow_run_id: UUID
     expected_operation_version: int
     state: ExecutionState
+    workflow_contract_version: int = CONTRACT_VERSION
 
 
 class BoundExecutionObserver(Protocol):
@@ -108,13 +113,16 @@ async def reconcile_bound_start_page(
                OR (o.started_at IS NOT NULL AND o.status=ANY(:post_ack)))
           AND o.operation_type=ANY(:types)
           AND a.revoked_at IS NULL AND a.workflow_run_id IS NOT NULL
-          AND a.task_queue=:queue AND a.workflow_contract_version=:major
+          AND a.task_queue=:queue
+          AND (o.operation_type,a.workflow_type) IN (
+              ('MANAGER_MESSAGE','ManagerIntakeWorkflow'),('PLAN_EXECUTION','PlanExecutionWorkflow')
+          )
           AND (CAST(:after AS uuid) IS NULL OR o.id > :after)
         ORDER BY o.id
         LIMIT :limit
     """)
     parameters = {"organization": organization_id, "project": project_id, "types": operation_types, "after": after,
-                  "limit": page_size + 1, "queue": MANAGER_TASK_QUEUE, "major": CONTRACT_VERSION, "pre_ack": sorted(_PRE_ACK_STATUSES),
+                  "limit": page_size + 1, "queue": MANAGER_TASK_QUEUE, "pre_ack": sorted(_PRE_ACK_STATUSES),
                   "post_ack": sorted(POST_ACK_STATUSES) if include_post_ack else []}
     candidates: Sequence[UUID] = ()
     checked, corrected = 0, 0
@@ -156,19 +164,21 @@ async def reconcile_bound_start(
         if workflow_type is None:
             return False
         binding = (await uow.session.execute(text("""
-            SELECT a.id,a.namespace,a.workflow_run_id,o.started_at
+            SELECT a.id,a.namespace,a.workflow_run_id,a.workflow_contract_version,o.started_at
             FROM platform.operation_execution_assignments a JOIN operations.operations o ON o.id=a.operation_id
             WHERE a.operation_id=:operation AND a.workflow_type=:type AND a.task_queue=:queue
-              AND a.workflow_contract_version=:major AND a.revoked_at IS NULL AND a.workflow_run_id IS NOT NULL
+              AND a.revoked_at IS NULL AND a.workflow_run_id IS NOT NULL
               AND o.row_version=:version
               AND ((o.started_at IS NULL AND o.status=ANY(:pre_ack))
                    OR (o.started_at IS NOT NULL AND o.status=ANY(:post_ack)))
         """), {"operation": operation_id, "type": workflow_type, "queue": MANAGER_TASK_QUEUE,
-               "major": CONTRACT_VERSION, "version": row.row_version, "pre_ack": sorted(_PRE_ACK_STATUSES),
+               "version": row.row_version, "pre_ack": sorted(_PRE_ACK_STATUSES),
                "post_ack": sorted(POST_ACK_STATUSES) if include_post_ack else []})).one_or_none()
-        if binding is None:
+        if binding is None or not supports_assigned_workflow_major(workflow_type, binding.workflow_contract_version):
             return False
-        request = BoundExecutionObservationRequest(binding.id, operation_id, workflow_type, binding.workflow_run_id, binding.namespace)
+        request = BoundExecutionObservationRequest(
+            binding.id, operation_id, workflow_type, binding.workflow_run_id, binding.namespace, binding.workflow_contract_version,
+        )
         post_ack = binding.started_at is not None
 
     observation = await observer.observe(request)
@@ -194,6 +204,7 @@ async def reconcile_bound_start(
         return False
     evidence = TerminalWorkflowEvidence(
         request.assignment_id, operation_id, workflow_id_for(operation_id), request.workflow_run_id, row.row_version, state,
+        request.workflow_contract_version,
     )
     async with UnitOfWork(factory) as uow:
         await uow.with_tenant(organization_id, project_id)
@@ -212,7 +223,7 @@ async def _confirm_pre_ack_cancellation(
         FOR SHARE
     """), {"assignment": request.assignment_id, "operation": request.operation_id, "workflow": workflow_id_for(request.operation_id),
            "run": request.workflow_run_id, "namespace": request.namespace, "type": request.workflow_type, "queue": MANAGER_TASK_QUEUE,
-           "major": CONTRACT_VERSION, "action": PlatformAction.CONFIRM_CANCELLATION.value})).scalar_one_or_none()
+           "major": request.workflow_contract_version, "action": PlatformAction.CONFIRM_CANCELLATION.value})).scalar_one_or_none()
     if correlation is None:
         return False
     locked = (await uow.session.execute(text("""
@@ -250,7 +261,7 @@ async def apply_reconciled_failure(
     """), {"assignment": evidence.assignment_id, "operation": evidence.operation_id,
            "workflow": evidence.workflow_id, "run": evidence.workflow_run_id,
            "type": ASSIGNED_WORKFLOW_TYPES.get(operation.operation_type), "queue": MANAGER_TASK_QUEUE,
-           "major": CONTRACT_VERSION, "version": evidence.expected_operation_version})).one_or_none()
+           "major": evidence.workflow_contract_version, "version": evidence.expected_operation_version})).one_or_none()
     if binding is None:
         return False
     transition = EventSpec(

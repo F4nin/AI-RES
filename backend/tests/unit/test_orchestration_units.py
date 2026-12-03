@@ -43,7 +43,9 @@ def test_unsupported_contract_major_fails_closed(version):
         OperationWorkflowInput(version, REF, str(uuid4()))
 
 
-@pytest.mark.parametrize("bad", ["", "not-a-uuid", str(uuid4()).upper(), str(uuid4()) + "0", "x" * 100, 5, None])
+@pytest.mark.parametrize("bad", [
+    "", "not-a-uuid", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa0", "x" * 100, 5, None,
+])
 def test_references_must_be_canonical_uuid_strings(bad):
     with pytest.raises(ContractError):
         OperationRef(bad, str(uuid4()), str(uuid4()))

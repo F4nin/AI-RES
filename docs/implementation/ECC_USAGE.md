@@ -1,5 +1,1562 @@
 # ECC_USAGE — использование Everything Claude Code
 
+## G03 · Системные пакеты образов · 2026-12-03
+
+Независимый read-only security reviewer проверил ограниченность обновления
+Debian и Alpine, наличие точных пинов для amd64/arm64 и сохранение
+непривилегированного запуска, file capabilities и Compose hardening.
+Блокирующих замечаний нет. Отдельно выполнены 18 runtime-проверок и
+SBOM/Trivy четырёх собранных образов. [Проверки](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · Ускорение Linux CI · 2026-12-03
+
+Независимый read-only review проверил перенос CI-разделения в G03,
+обязательные native сценарии и агрегирующий gate. Полнота Core/Bifrost
+и локального PostgreSQL-разделения проверена по множествам node ID.
+[Проверки](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · Защищённый Worker и восстановление координации
+
+ECC planner и architect проверили границы NCP-38 и native восстановления.
+TDD применён к сохранённому DENY и гонке с действительным подписанным
+Result. Независимые security и database reviews закрыли замечания по
+native окну, синтетическому транспорту, повторной выдаче и смешанным
+версиям SQL. Coordination review проверило привязку точного PlanItem,
+разделение Gate и Policy, аудит `operation.resumed` и replay таймера.
+[Проверки и ограничения](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
+## G03 · Восстановление Worker Activity и PRIMARY
+
+Независимое read-only security review покрыло подписанный Backend маршрут,
+грань текущих полномочий и смешанные версии Manager/Backend. Проверка привела
+к явному включению режима DOC-091 v1.5 и тесту восстановленного
+`REQUIRE_REWORK` с активной Operation. Профильное Go/Temporal review
+сопоставило историю, retry и тайм-аут с закреплённым сервером. Native
+Security review проверило mTLS, подпись, разделение обычного Describe и
+повторную авторизацию после чтения. Исправления используют объявленное
+protobuf поле и проверяют точную нативную попытку. Применены локальные
+ECC `systematic-debugging` и `verification-loop`.
+[Ревью и команды](reviews/G03_2026_12_03_WORKER_RECOVERY.md).
+
+## G03 · Независимое ревью завершения резерва HANDOFF
+
+Code review и security/database review в Codex независимо проверили
+повторный допуск, транзакционные блокировки, causal event и tenant-границу
+свёрток Task и Operation. `systematic-debugging`, `verification-loop` и
+`verification-before-completion` использованы как локальные чек-листы
+воспроизведения, проверок и отчёта. Serena и Context7 в сессии отсутствуют.
+Пути найдены через `rg`, транзакционное поведение проверено на PostgreSQL.
+[Результаты](reviews/G03_2026_12_03_HANDOFF_POLICY_DENIAL.md).
+
+## G03 · Итоговое ревью и регрессии 2026-12-03
+
+Три независимых агента Codex применили ECC code/Python, профильное code/Go
+и security/database review. Blind-first чтение кода, SQL, canonical и
+тестов выявило блокеры. Повторное read-only review точечных исправлений
+прошло. `verification-loop`, `systematic-debugging` и
+`verification-before-completion` применены как прочитанные локальные
+чек-листы для воспроизведения, diff, запуска проверок и отчёта по exit code.
+Serena и Context7 не предоставлены в этой сессии. Навигация выполнена
+через `rg` и прямое чтение, поведение проверено существующими PostgreSQL
+и native Temporal сценариями. Команды и охват в [отчёте](reviews/G03_2026_12_03_ACCEPTANCE_REVIEW.md).
+
+## G03 · Общая приёмка
+
+Независимый ECC code review проверил подключение native сценария к
+Linux CI, обе точные таблицы 0141 и разрешённые параметры dev Compose.
+Security review проверил изоляцию и привязку доверенного Caddy `/32`,
+а также локализовал исторический тайм-аут HANDOFF до вызова модели.
+Code review отдельно проверил исправления heartbeat и async handle
+в двух Temporal-фикстурах. После исправлений повторены целевые проверки.
+[Срез приёмки](reviews/G03_2026_12_01_ACCEPTANCE.md)
+
+## G03 · NCP-35 · native CONSULTATION
+
+Штатный Worker listener по HTTPS выдаёт принятую проекцию с SQL ACL
+живой исходной Temporal Activity. После закрытия этой Activity PostgreSQL
+всё ещё разрешает точную проекцию. Ответ по HTTPS становится 404.
+CONSULTATION использует одну History и отдельный сценарий Compose.
+[Проверки и ревью](reviews/G03_2026_12_01_NATIVE_CONSULTATION.md)
+
+
+## G03 · NCP-35 · отзывный допуск CONSULTATION
+
+Миграция 0141 применяет операторский ACL к точному тексту и всем ссылкам.
+Операторская запись и отзыв привязаны к scoped login и активной MFA.
+После native FINISH Backend сверяет прежний ACL ID в новой транзакции.
+Сквозной native CONSULTATION и целевое включение остаются открытыми.
+[Проверки и ревью](reviews/G03_2026_12_01_CONSULTATION_DISCLOSURE_ACL.md)
+
+
+## G03 · DELEGATED_SUBTASK · точный одобренный PlanItem
+
+Backend связывает заявку с хешем одобренной версии плана, материализует
+Task и готовит кандидат для отдельного coordination Gate и Policy admission.
+В PostgreSQL проверены штатная роль Manager, конкурирующая заявка,
+другой тип запроса, повтор и отсутствие dispatch до независимой Policy.
+
+Профильные ECC code review и security review выполнены независимыми агентами. [Отчёт](reviews/G03_2026_12_01_DELEGATED_PLAN_ITEM.md)
+
+
+## G03 · NCP-35 · остановка и перезапуск History
+
+Независимые code review и security review проверили жизненный цикл
+процесса, закрытый отказ и ограничения временного bind mount.
+Исправлена проверка простоя через независимое подтверждение `Wait`.
+Повторное ревью проверило изоляцию и дедлайн.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_RESTART.md)
+
+## G03 · NCP-35 · смена маршрута Temporal Frontend
+
+Два независимых read-only reviewer проверили сигнальные файлы,
+mTLS и точность проверки смены маршрута. Закрыты замечания по порядку
+выгрузки target, точному сохранённому владельцу, свежему окну после
+возврата и моменту возобновления heartbeat. Serena и Context7
+недоступны, использованы `rg` и исходники закреплённого Temporal.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_ROUTE.md)
+
+## G03 · NCP-35 · RangeID в PostgreSQL
+
+Независимые code review и security review проверили SQL-свидетельство,
+смену владельца и контекст вызова. Исправлено влияние временной ошибки
+чтения на повторный захват шарда. Повторное ревью проверило контекст
+отмены и штатный путь. Serena и Context7 недоступны, навигация выполнена
+через `rg` и закреплённый исходник Temporal.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_PERSISTED_RANGE.md)
+
+## G03 · NCP-35 · предел окна Backend
+
+Независимые code review и security review проверили истечение,
+форму отказа, выделенную роль и освобождение транзакционных блокировок.
+Добавлены доказательство отмены внутри ACL и тест медленного observer.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_WINDOW_LIMIT.md)
+
+## G03 · NCP-35 · перенос History lease второму процессу
+
+Два независимых read-only reviewer проверили жизненный цикл
+дочернего процесса, изоляцию закрытого тестового допуска, PostgreSQL
+ownership и отрицательное/положительное наблюдения. Serena и
+Context7 недоступны. Навигация выполнена через `rg`, семантика владения
+сверена с исходниками закреплённого Temporal.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_PEER.md)
+
+## G03 · NCP-35 · повторное получение History shard
+
+Два независимых read-only reviewer проверили Go-фикстуру,
+admin RPC в тестовом бинарнике, привязку к реальному RangeID и состав
+контрольных наблюдений. Serena и Context7 недоступны в этой сессии.
+Семантика CloseShard и GetShard сверена по закреплённому исходнику
+Temporal. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_SHARD_RANGE.md)
+
+## G03 · NCP-35 · уведомление часов
+
+Независимые read-only code review и security review проверили
+lifecycle таймера, часы Temporal, гонки и границы доказательства.
+После первого прогона испытание истечения ждёт события ядра через
+ограниченный `poll`. Непрерывность при произвольных изменениях времени
+остаётся условием активации. Навигация выполнена через `rg` и исходники
+закреплённого Temporal. Serena и Context7 недоступны в этой сессии.
+Семантика timerfd сверена с Linux man-pages и исходниками ядра.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_CLOCK_WATCH.md)
+
+## G03 · NCP-35 · одноразовый допуск открытия
+
+Два независимых read-only reviewer применили code-reviewer и
+security-reviewer к допуску auth-control и закреплённому вызову History.
+Security review выявил повтор в серверном Frontend. Общий guard
+закрыл его перед отправкой, оба reviewer перепроверили исправление.
+Локальный verification-loop использовал сборку Go, проверки Backend,
+PostgreSQL, native-фикстуру, скан секретов и проверку diff по инструментам
+репозитория. Тест полноты проверяет guard на уровне клиента. Реальный
+failover и общий G7 этапа остаются открытыми.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_OPEN_ADMISSION.md)
+
+## G03 · NCP-35 · окно History
+
+Независимые read-only code review и security review проверили
+сроки, повторы, владение shard, ограничение памяти и тестовый допуск.
+Открытые условия для штатной эксплуатации сохранены в отчёте.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_WINDOW.md)
+
+## G03 · NCP-35 · подписанный транспорт
+
+Независимые read-only code review и security review проверили
+двойную авторизацию, привязку запроса, формат ответа, проверку
+срока и отсутствие перехода на обычный Describe.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_FRONTEND_TRANSPORT.md)
+
+## G03 · NCP-35 · чтение квитанции Backend
+
+Независимые read-only code review и security review проверили
+точную привязку receipt, scope SECURITY DEFINER, совместимость
+и отсутствие новых данных у ACL/Worker. Замечания по фикстуре
+истечения и изоляции временного значения закрыты.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_BACKEND_RECEIPT.md)
+
+## G03 · NCP-35 · маршрутизация History
+
+Независимые read-only code review и security review проверили
+внутренний транспорт, точный shard, отсутствие метаданных,
+сохранение Describe и блокировку маршрута в обычной сборке.
+По code review усилена каноничность protobuf-кадра.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_HISTORY_ROUTING.md)
+
+## G03 · NCP-35 · квитанция native start
+
+Независимые read-only code review и security review проверили
+принятый History start, передачу до подписанной регистрации,
+совместимость, DB grants и сохранение доказательства при downgrade.
+Замечания по контракту и конкурентному downgrade исправлены.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_START_RECEIPT.md)
+
+## G03 · NCP-35 · native reader
+
+Независимые read-only code review и security review проверили
+чтение в lease, идентичность старта, владение shard и сроки.
+По результатам уточнены проверка владельца и окно для позднего
+heartbeat. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_NATIVE_READER.md)
+
+## G03 · NCP-35 · финальная проверка Activity
+
+Независимые read-only code review и security review проверили
+условия однозначной активности попытки в момент локальной
+авторизации, границы транзакций и отказы без проекции. Code review
+уточнило тест истечения срока во втором вызове и изоляцию подмены
+часов. [Ревью и evidence](reviews/G03_2026_12_01_NCP35_FINAL_OBSERVATION.md)
+
+## G03 · свёртка Task и Operation после HANDOFF
+
+Независимые read-only code review и security review проверили
+отказы по causation и истории, scope SQL, порядок блокировок и
+изоляцию фикстуры. По замечанию code review входящая связь
+проверяется отдельно от условия второго стартовавшего Run.
+[Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_COMPLETION.md)
+
+## G03 · HANDOFF QA lineage
+
+Независимые read-only code и security review проверили scope
+HANDOFF, единственность кандидата, отказ цепочки и изоляцию фикстуры.
+Закреплённые исходники Temporal использованы для уточнения
+границы NCP-35. [Ревью и evidence](reviews/G03_2026_12_01_HANDOFF_QA_LINEAGE.md)
+
+## G03 · NCP-35 · локальный допуск CONSULTATION
+
+Отдельное read-only security review проверило соответствие
+native-фактов точной выданной попытке и выявило оставшуюся гонку
+закрытия Activity. Code review проверило локальные границы
+транзакций, ACL, отзыв grant и диагностический ответ.
+[Ревью и evidence](reviews/G03_2026_12_01_NCP35_LIVENESS.md)
+
+## G03 · G-161 · ADR-333
+
+Read-only security и code review проверили серверный источник требования QA,
+точную привязку назначения, контрактную совместимость, idempotent replay
+и отказ использования незавершённых findings. Исправления повторно сверены
+с целевыми PostgreSQL и native проверками.
+[Ревью и команды](reviews/G03_2026_12_01_G161_REVIEWS.md)
+
+## G03 · G-160 · ADR-332
+
+Отдельный read-only security reviewer проверил предлагаемое изменение
+перед реализацией и повторно прошёл границы SQL, Policy и аудита после неё.
+Отдельный code reviewer проверил реализацию и повторно подтвердил исправление
+порядка записи и обновления provision. Superpowers `systematic-debugging`
+применён к несовпадению SQL в миграции и тестовому интервалу опроса.
+`verification-before-completion` применён при сверке результатов тестов.
+Serena и Context7 недоступны в текущей Codex-сессии. Использованы `rg`,
+локальный исходный код LangGraph 1.2.22 и lock-файл.
+[Ревью и evidence](reviews/G03_2026_12_01_G160_REVIEWS.md).
+
+## G03 · ADR-330 · проекция результата HANDOFF для Manager
+
+Общее и профильное security review выполнены read-only по коду.
+Добавлена проверка чужого Workflow Run, а повторный вызов Policy
+проверен явно. Первый прогон выявил неверное ожидание кода ошибки,
+исправленное по контракту fail-closed. Serena и Context7 в Codex
+отключены, применены rg и чтение исходного кода.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-330--проекция-результата-handoff-для-manager).
+
+## G03 · ADR-329 · WorkerReasoning преемника HANDOFF
+
+Два read-only review проверили Runtime и границы attempt/checkpoint.
+Добавлен точный отказ чтения checkpoint чужой попыткой. Основной
+исполнитель проверил локальную композицию native Temporal и
+PostgreSQL. Навигация выполнена через rg и чтение кода, Serena и
+Context7 в Codex отключены.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-329--запуск-langgraph-преемника-handoff).
+
+## G03 · ADR-328 · результат преемника HANDOFF
+
+Основной исполнитель переиспользовал DOC-088, отдельную роль
+Backend и проверку replay. Два независимых read-only review оценили
+границы токена и доказательство результата в истории. Уточнены
+ассерты точного HTTP 404 и двух полей квитанции.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-328--результат-преемника-handoff).
+
+## G03 · ADR-327 · первый вход HANDOFF через Worker HTTPS
+
+Два независимых read-only review проверили привязку попытки и
+достоверность сквозного сценария. Исправлены проверка точного
+отказа, гонка повторного wake, передача исключения из Activity и
+очистка бюджетного резерва при сбое. Основной исполнитель
+перепроверил результат на native Compose и прогнал быстрые gates.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-327--первый-вход-handoff-через-worker-https).
+
+## G03 · ADR-326 · защищённый сквозной HANDOFF
+
+Основной исполнитель применил изоляцию Compose, проверку pinned
+SDK, Temporal replay и диагностику native command shape. Два
+независимых read-only review оценили сценарий и коррекцию marker.
+При повторной подаче wake проверена идемпотентность Backend.
+Workflow-дедупликация покрыта отдельными Temporal сценариями.
+Serena и Context7 выключены в Codex. Использовано чтение файлов
+и установленного SDK.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-326--защищённый-сквозной-handoff).
+
+## G03 · ADR-325 · восстановление Plan после сбоя преемника
+
+Два независимых read-only review проверили Python/Temporal replay,
+очередь wake, порядок отмены и native допуск. Проверено поведение
+pinned SDK при совместной активации сигнала и ответа Activity.
+Добавлены регрессии остановки во время чтения и ответа PENDING.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-325--восстановление-после-сбоя-преемника-handoff).
+
+## G03 · ADR-324 · Policy и модельный бюджет HANDOFF
+
+Применены сценарии с реальными Backend и PostgreSQL ролями и
+тестовой модельной Policy. Два независимых read-only review
+проверили блокировки, tenant scope, срок резерва и привязку hold
+к попытке. Уточнена проверка текущего срока заявки после LOW
+по изменению max_request_age.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-324--policy-и-бюджет-преемника-handoff).
+
+## G03 · ADR-323 · ожидание координации
+
+Два независимых read-only review проверили Python/Temporal replay и
+ограничения native команд. Основной исполнитель проверил код SDK,
+разбор history и точные положительные и отрицательные команды Go.
+После review добавлен приоритет HANDOFF на совместной активации
+с окончанием таймера и модульный тест этого случая.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-323--handoff-во-время-таймера-координации).
+
+## G03 · ADR-322 · NCP-34
+
+Основной исполнитель применил проверки Temporal replay, fail-closed
+обработки и точной привязки попытки. Два независимых read-only review
+проверили Workflow recovery и native границу полномочий. Зафиксированы
+оставшаяся задержка координационного таймера и порядок обновления
+компонентов.
+[Ревью](reviews/G03_2026_11_29_REVIEWS.md#adr-322--восстановление-чтения-назначения-handoff).
+
+## G03 · ADR-321 · NCP-34
+
+- Два независимых read-only review проверили SQL lease, namespace,
+  proof истории и поздние исходы. После замечаний маршрут вычисляется
+  в БД при вставке, подтверждённый повтор использует ту же запись,
+  поздний proof возвращает строку из карантина один раз.
+  [Ревью](reviews/G03_2026_11_29_REVIEWS.md) · [Отчёт](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · ADR-320 · NCP-34
+
+- Независимые read-only роли проверили PostgreSQL ACL, signed API
+  и native Temporal proof по истории. MEDIUM по гонке закрыт сужением
+  поздней команды до того же открытого scheduled event. Повторное
+  security review подтвердило ACL и ограничение heartbeat.
+  [Ревью](reviews/G03_2026_11_29_REVIEWS.md) · [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · ADR-319 · NCP-34
+
+- Две профильные роли ECC применены как независимые read-only задания.
+  Ревью Backend проверило связку событий, tenant RLS и точный маршрут.
+  Security/runtime review проверило replay, подтверждение Activity
+  и допустимость heartbeat после отзыва grant. Замечание вынесено
+  в условия включения native.
+- Локальные сценарии PostgreSQL и Temporal проверяют отрицательные
+  селекторы, повтор команды и отдельно целевую Activity.
+  [Ревью](reviews/G03_2026_11_29_REVIEWS.md) · [Отчёт](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · ADR-318 · NCP-34
+
+- Две профильные роли ECC применены через отдельные read-only задания.
+  Ревью Workflow проверило native ограничения команд, replay и обработку
+  wake. Ревью security проверило SQL ACL, точную привязку native receipt
+  и смешанные версии. Результаты и открытое замечание описаны в журнале.
+- Инженерная проверка объединила Temporal replay, тест нативной
+  авторизации на Go, PostgreSQL и подписанный Backend HTTP.
+  [Ревью](reviews/G03_2026_11_29_REVIEWS.md) · [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md).
+
+## G03 · ADR-317 · NCP-34
+
+- Code и Runtime/DB reviewers проверили scope, подписанное тело,
+  transactional routing, исходный и дочерний Run, отсутствие fallback,
+  сохранение прав и прежние вызовы. Ревью выполнено чтением.
+- Улучшена регрессия следующего legacy запроса после неверного селектора.
+  PostgreSQL и ASGI проверяют подмену ссылки, подпись и разные роли.
+  [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#точное-чтение-преемника-по-wake).
+
+## G03 · ADR-316 · NCP-34
+
+- Независимые code и Runtime/DB reviewers проверили opt-in, полномочия,
+  старые ветки и точное wake. LOW по гонке отзыва grant устранён
+  блокировкой преемника и его grant до commit.
+- PostgreSQL проверяет создание binding и dispatch сканером, повтор,
+  штатный адресный read и отказ wake для чужого Workflow.
+  [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#публикация-назначения-преемника-handoff).
+
+## G03 · ADR-315 · NCP-34
+
+- Независимые code и Runtime/DB reviewers проверили разрешение
+  квитанции, повторное связывание Gate, перенос и отложенный триггер.
+  MEDIUM по целостности конверта отмены устранён в SQL.
+- PostgreSQL-тест использует реальные Backend роли, первую и вторую
+  SQL-регистрации и подписанный Backend. Сбой audit и отдельная порча
+  конверта проверяют rollback. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#защищённый-первый-вход-handoff).
+
+## G03 · ADR-314 · NCP-34
+
+- Независимые code и Runtime/DB reviewers проверили сохранённое
+  причинное доказательство, tenant/assignment/attempt, собственные
+  сроки, legacy-пути и закрытый native первый допуск. MEDIUM по
+  зависимости от последующего статуса источника устранён.
+- Проверка PostgreSQL проходит под выделенной Worker Platform ролью.
+  Подготовленная квитанция имитирует native первый вход. Review
+  выполнено чтением. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#полномочия-преемника-после-передачи-handoff).
+
+## G03 · ADR-313 · NCP-34
+
+- Code и Runtime reviewers независимо проверили транзакцию, привязки,
+  аудит и отрицательные сценарии. LOW по вызову с ранее сохранённым
+  событием закрыт после переноса создания события внутрь команды.
+- PostgreSQL fixture проверяет отрицательный native вход и отдельно
+  транзакцию Backend с имитацией admission. Review выполнялось
+  чтением. [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарная-передача-при-первом-старте-handoff).
+
+## G03 · ADR-312 · NCP-34
+
+- Независимые code и Runtime reviewers проверили транзакции Policy,
+  SQL-триггер, совместимость и первые старты чтением. Оба нашли
+  возможность записи при отозванном ранее допустимом readiness.
+  Добавлены повторная проверка назначения, блокировка строки и регрессия.
+  Повторные ревью подтвердили исправление.
+- TDD применён через регрессию PostgreSQL. До реализации оба сценария
+  отказали при записи точной привязки. Миграционный guard проверяет
+  конкретные замены constraints, drift и сохранение RLS.
+  [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#допуск-policy-для-точного-резерва-handoff).
+
+## G03 · ADR-311 · NCP-34
+
+ECC TDD применён к Temporal active-source сценарию RED→GREEN.
+Два read-only reviewer проверили replay, дедупликацию, блокировки
+полномочий и native разрешения. По их замечаниям введены ограниченный
+повтор и отдельный digest-only режим существующей Activity.
+Verification-loop включает тесты Temporal и Go, статический и быстрый
+слои. Serena и Context7 в каталоге отсутствуют. Применён `rg`.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#оценка-handoff-во-время-исходной-activity).
+
+## G03 · ADR-310 · NCP-34
+
+Применены ECC verification-loop, signed ASGI/PostgreSQL сценарии,
+pinned unit/contract и static checks. Два независимых read-only reviewer
+выявили legacy-обход и несогласованное повторное использование Context.
+Исправлены оба случая, повторно проверены прежние решения и границы
+Policy. Native trigger задокументирован отдельно. Serena/Context7
+недоступны в этом каталоге инструментов. Применён `rg`.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанная-оценка-преемника-по-doc-089).
+
+## G03 · ADR-309 · NCP-34
+
+Применены ECC TDD в PostgreSQL сценарии RED→GREEN и verification-loop.
+Два read-only reviewer проверили точный резерв, сроки, совместимость
+снимков и защиту от запуска. По MEDIUM добавлены повтор оценщика и
+обновление истёкшего READY. Для записи оценки задействован существующий
+ManagerReadinessControl с тестовой Policy. Пробел штатного DOC-089
+сохранён в KNOWN_GAPS. Serena/Context7 отсутствовали в каталоге Codex.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#отдельный-readiness-gate-преемника-handoff).
+
+## G03 · ADR-308 · NCP-34
+
+ECC TDD применён к инварианту той же Task и реальному PostgreSQL
+сценарию резервирования. Verification-loop включает pinned pytest,
+типизацию, статические ограничения импортов, contract checks и secret
+scan. Два независимых reviewer проверили код, порядок блокировок,
+совместимость и границы допуска. Исправлены проверка активного
+резерва, проверка Task/Epic контекста и случаи отката и замены.
+Serena и Context7 в этой сессии отсутствовали. Использованы `rg`,
+локальные исходники и существующие pinned проверки.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#резервирование-преемника-handoff).
+
+## G03 · ADR-307 · NCP-34
+
+ECC TDD применён к расширению Temporal сценария с RED и GREEN.
+Verification-loop применён через независимые PostgreSQL и Temporal
+проверки, быстрый слой, проверку контрактов, diff и secret scan.
+Отдельный read-only reviewer применил code-reviewer и security-reviewer
+к дельте Runtime и проверил допуск маршрута, paid retry, прежний wire и
+Temporal history. Уточнена общая формулировка ответа модели по LOW.
+Второй reviewer независимо проверил совместимость Temporal и Policy.
+Serena и Context7 отсутствовали в каталоге Codex. Навигация выполнена
+через `rg`, версии сверены с локальными pin.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#формирование-распоряжения-handoff-в-manager-runtime).
+
+## G03 · ADR-306 · NCP-34
+
+Применены TDD в подписанном PostgreSQL/ASGI сценарии и verification-loop
+через pinned contracts, быстрый слой, diff и secret scan. Отдельный
+read-only reviewer сверил границы DOC-090, текущую Policy, неизменяемый
+тип и отсутствие эффектов. Открытых HIGH/CRITICAL в дельте нет.
+Уточнение о согласованном отказе для уже сохранённой низкоуровневой
+положительной записи внесено до этапа резервирования. Serena/Context7
+заменены чтением исходников и `rg`.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанное-распоряжение-handoff).
+
+## G03 · ADR-304/305 · 2026-11-29
+
+Применены ECC TDD и verification-loop через red/green pytest,
+проверку миграций и ACL PostgreSQL, mirror/manifest и scoped diff.
+Два отдельных read-only агента независимо проверили срезы Runtime/
+контрактов и Worker SQL/Backend. Исправлены совместимость rollout,
+строгий checksum, непрерывность проверки срока и обязательный
+отдельный liveness gate. Native liveness остаётся открытым на уровне
+активации. Serena/Context7 недоступны в этой сессии, навигация выполнена
+через `rg` и чтение исходников. Реальные вызовы модели отсутствовали.
+[Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#выбор-manager-и-выдача-консультации).
+
+## G03 · ADR-303 · NCP-35
+
+Применены TDD и verification-loop через RED PostgreSQL-сценарий,
+проверку закреплённых OpenAPI/mirror и контроль подписи ar2 в transport test.
+Отдельный read-only agent проверил границы новой записи и совместимость
+DOC-091. APPROVE, 0 HIGH/CRITICAL. Рекомендация покрытия изменённого
+повтора реализована. Формирование выбора Manager Runtime и чтение Worker
+остаются за пределами этого review.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#подписанный-выбор-проекции-консультации).
+
+## G03 · ADR-301/302 · 2026-11-29
+
+Применены инструкции ECC `tdd-workflow` и `verification-loop` через
+pytest, закреплённые проверки проекта и дифф. Red подтвердил отложенный
+терминальный переход и отказ PostgreSQL при отсутствии точного
+`resultRef`. Два отдельных read-only агента независимо проверили
+S24 Backend/SQL и S25 Python/Temporal до чтения отчётов автора.
+S25 review выявил два HIGH в промежуточных вариантах. Перенос повторов
+в recovery Activity и подтверждение канонической отмены исправили их.
+Финальные проверки обеих дельт дали APPROVE, 0 открытых HIGH/CRITICAL.
+Serena и Context7 отсутствовали в каталоге текущей сессии. Для навигации
+применены `rg` и прямое чтение. Новых зависимостей, модельных запросов,
+MCP и Claude slash commands не запускалось.
+[Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#принятие-результата-консультации-и-outbox) ·
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#восстановление-review-при-отложенном-завершении-operation).
+
+## G03 · ADR-299/300
+
+- Verification-loop применён к двум обнаруженным сбоям на Linux Compose.
+  Native Temporal проверен на реальных Workflow Task и replay. SBOM и Trivy
+  определили точный набор обновлений Debian для трёх образов.
+- Независимый read-only security review проверил разрешённые marker payload,
+  pinning пакетов, Compose selectors и границу секретов. После повторного
+  review закрыты замечания к выбору стека и проверке образов по тегам.
+  [Журнал ревью](reviews/G03_2026_11_28_REVIEWS.md#adr-300--образы-и-проверка-секретов-compose).
+
+## G03 · ADR-298
+
+- Planner и architect работали в read-only режиме. Сверили точные
+  refs SQL/Temporal, принадлежность child Workflow и существующую
+  поставку input/budget. Сохранили инфраструктуру Go и wire refs.
+- Security/PostgreSQL reviewer проверил миграции, ACL, source locks,
+  Policy horizon и границы fail-closed. General/Python reviewer
+  проверил configured Gate, composed host, запись scope и методы
+  criteria. Исправления перепроверены теми же независимыми ролями.
+- TDD и verification-loop применены через реальные PostgreSQL fixtures,
+  fail-first тесты старого Gate и устаревшей/чужой заявки, targeted
+  runtime и статические проверки. Результаты в отчёте S24.
+
+## G03 · ADR-297
+
+- Blind-first general/compatibility review сверило штатные entry points,
+  поведение native dispatch и регрессионные сценарии. После блокировки
+  Run добавлена отдельная проверка reservation.
+- Blind-first security/PostgreSQL review сверило точность полномочий,
+  актуальность исходного Gate и конкурирующие операции. Старт
+  переиспользует каноническую проверку источника, обе Operation берутся
+  в порядке UUID. При повторном review уточнена транзакция test fixture.
+- Детерминированные проверки Ruff, mypy, import-linter, Postgres
+  Testcontainers и validators выполнены основным исполнителем.
+  [Журнал ревью](reviews/G03_2026_11_28_REVIEWS.md#adr-297--полномочия-при-первом-старте).
+
+## G03 · ADR-296
+
+Независимые read-only code/SQL concurrency и security reviewers проверили
+привязку назначения, транзакции вокруг Policy, возраст и права.
+Проверяются PostgreSQL сценарии и смежный Worker Execution Host.
+[Review](reviews/G03_2026_11_28_REVIEWS.md#adr-296--допуск-производного-workerrun).
+
+## G03 · ADR-295
+
+Два независимых read-only Codex reviewer проверили архитектуру,
+Python, security, Temporal versioning и fail-closed. Исправлены
+сопоставление outcomes с типом запроса и подтверждённый выход до модели.
+Применены штатные PostgreSQL/Temporal проверки и native Docker build.
+[Review](reviews/G03_2026_11_28_REVIEWS.md#adr-295--решение-manager-по-координации).
+
+## G03 · ADR-294
+
+Общее/Python, Temporal replay, security и fail-closed review выполнено
+независимыми Codex reviewers в read-only режиме. Целевые тесты покрывают
+tenant/assignment сканера, потерю подтверждения, дубликаты, поздний сигнал
+и временный отказ чтения. Serena и Context7 отсутствуют в каталоге сессии.
+[Review](reviews/G03_2026_11_28_REVIEWS.md#adr-294--доставка-и-чтение-статуса-координации).
+
+## G03 · ADR-293
+
+Общее/Python, Temporal compatibility, security и silent-failure review выполнено
+двумя независимыми Codex reviewers в режиме чтения. Замечания исправлены
+в фазах readiness, no-retry Gateway и native allowlist. Read-only planner
+уточнил зависимости S24. `verification-loop` применён штатными Make,
+PostgreSQL, Temporal и native Docker проверками. Serena и Context7 отсутствуют
+в каталоге Codex сессии. Навигация по коду выполнена локальным чтением и `rg`.
+[Исправления review](reviews/G03_2026_11_28_REVIEWS.md#adr-293--readiness-в-manager-runtime).
+
+## G03 · ADR-292
+
+Применены планирование причинности S25, Python/PostgreSQL поведенческие проверки,
+review совместимости и `verification-loop` через Makefile и целевые тесты.
+Два независимых read-only Codex reviewers разобрали lifecycle, Python, SQL,
+авторизацию, скрытые отказы и совместимость Temporal. Замечания по нескольким
+попыткам и повторам закрыты. Результаты ограничены этим срезом. Нативные
+Claude commands, глобальная установка ECC и внешние MCP не использовались.
+[Запись review](reviews/G03_2026_11_28_REVIEWS.md#adr-292--завершение-после-rework).
+
+## G03 · ADR-291
+
+Применены поведенческие PostgreSQL проверки отдельно для разрешения
+фазы, конкурентных блокировок и повтора решения. Два независимых
+read-only Codex reviewer применили общее и профильное review.
+[Замечания и исправления](reviews/G03_2026_11_28_REVIEWS.md#adr-291--отдельная-фаза-qa).
+
+## G03 · ADR-289/290 · 2026-11-28
+
+Цикл RED–GREEN воспроизвёл отсутствие нового назначения после истечения
+lease. `verification-loop` применён через штатные команды для Ruff, mypy,
+import contracts, тестов, контрактов и security scan. Общий и профильный
+Codex reviewers независимо проверили lifecycle, изоляцию, гонки Policy и
+совместимость миграции. [Review](reviews/G03_2026_11_28_REVIEWS.md).
+Отдельно применена компетенция planner через read-only разбор S25.
+Подтверждены разрыв в QA readiness selection и причинные условия
+завершения Task/Operation после REWORK.
+Serena и Context7 отсутствовали в каталоге сессии, навигация выполнена
+локальным чтением и `rg`. Нативные Claude команды не запускались.
+
+## G03 · ADR-288 · S25
+
+ECC `tdd-workflow` применён к отсутствовавшему dispatch REWORK. До реализации
+целевой сценарий завершился отсутствием назначения. `postgres-patterns`
+применён к RLS scope, причинной истории и блокировкам Plan/Run.
+Два отдельных read-only Codex reviewer выполнили blind-first профильное
+security/code и тестовое review. Закрыты HIGH по границе PlanItem и MEDIUM
+по продвижению cursor после сбоя отдельного кандидата. Нативные Claude
+команды и hooks не применялись. Serena и Context7 отсутствуют в текущем
+каталоге Codex. Навигация выполнена через `rg` и чтение исходников.
+[Review G03](reviews/G03_2026_11_27_CHECKPOINT_REVIEWS.md#adr-288--s25--rework-gate-и-первый-вход) · [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-gate-и-dispatch-повторной-попытки)
+
+## G03 · ADR-287 · S25
+
+ECC `tdd-workflow` применён к проверке устаревшей readiness assessment
+и отдельным grant/budget. `postgres-patterns` применён к tenant joins,
+lineage, фиксации границ транзакций и роли приложения. Независимый Codex
+reviewer `task_completion_review` выполнил blind-first code/security review
+и повторную сверку исправлений. Нативные Claude команды не выполнялись.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#подготовка-повторной-попытки-primary).
+
+## G03 · ADR-286 · S25
+
+ECC `tdd-workflow` применён к финишу Operation: RED в signed QA/PRIMARY
+PG сценарии, затем положительная проверка и отрицательный случай
+несопоставленной задачи. `plan_completion_review` проверил границу
+Policy, SQL locks и Temporal convergence в read-only blind-first review.
+Добавлен ограниченный повтор существующего status read.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#завершение-operation-по-принятым-задачам).
+
+## G03 · ADR-285 · S25
+
+Применён ECC `tdd-workflow` для подписанного QA Result и перехода в
+REVIEW_PENDING. Агент `qa_review_projection` выполнил отдельное blind-first
+review Backend, миграции и Runtime. Два HIGH касались восстановления
+квитанции и парной активации полномочия/отдельного builder; исправления
+проверяются PostgreSQL, Temporal replay и контролем native binding.
+Serena/Context7 отсутствуют в effective tools, навигация через `rg`.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#принятие-результата-qa-run-по-ncp-33a).
+
+## G03 · ADR-284 · S25
+
+ECC `tdd-workflow` применён в цикле RED → GREEN для Task completion,
+позднего QA и stale Task. Агент `task_completion_review` выполнил
+независимое blind-first чтение кода, SQL, миграции и тестов с компетенциями
+code/database/security, затем повторно проверил исправления. Закрыты два
+HIGH по траектории Task и повторному выбору PRIMARY. Оставшийся HIGH
+касается штатного terminal QA. Serena/Context7 отсутствовали в доступном
+каталоге Codex, навигация выполнялась через `rg`. Полный G7 G03 открытый.
+[Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доменное-завершение-task-plan-v2).
+
+## G03 · возобновление · 2026-11-27
+
+ECC `tdd-workflow` применён для воспроизведения сбоя PostgreSQL listener,
+исправления теста и повтора связанного набора. Из database-reviewer
+применён checklist конкурентного доступа для сопоставления отказа
+с транзакционным revalidate. Serena/Context7 отсутствовали в каталоге
+инструментов Codex, локальные Superpowers skills не найдены в проверенных
+каталогах. Использованы `rg` и чтение; внешних запросов с проектным контентом
+не было. Независимое review общего производственного diff остаётся отдельным
+гейтом. [Результаты проверки](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#возобновление-и-проверка-qa-listener).
+
+## G03 · остановочный checkpoint · 2026-11-27
+
+Продолжение применяет прочитанные ECC code/backend/database/security/TDD/LLM checklist
+и отдельные bounded задачи Codex agents, разрешённые AGENTS§7. Исполнители и независимые
+scope разделены в [review](reviews/G03_2026_11_27_CHECKPOINT_REVIEWS.md); авторское
+тестирование не называется независимым review. Полный G7 всей группы ещё не выполнен.
+Serena/Context7 отсутствовали в effective tools; использованы rg/локальное чтение,
+проектные данные наружу не передавались. Claude slash commands не запускались.
+Final fast2353 и целевые PostgreSQL/Temporal/native проверки сохранены в
+[checkpoint](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md). На просьбе владельца
+новые задачи остановлены, Task/Plan completion остался только обсуждённым дизайном.
+
+## G03 · ADR-276 · OpenCode · S22
+
+Serena `find_symbol` нашла `_facts` и границу вызова Rules. Brainstorming
+сверил повтор с ранее принятыми ADR-270/273; TDD воспроизвёл две регрессии
+до реализации и при исправлении findings, verification-before-completion
+подтвердил 45 целевых PostgreSQL-тестов и `pre-push-fast`. Context7
+сверил поведение `Draft202012Validator.check_schema` по jsonschema 4.26.0,
+без проектных данных. Независимый read-only reviewer проверил историю
+retry, удержание grant и доступность сканера; findings и ограничения
+зафиксированы в отчёте. Итоговый объединённый diff ещё не принят.
+[Отчёт](increments/S22_readiness_gate_REPORT.md#явная-повторная-оценка-primary).
+
+## G03 · ADR-275 · OpenCode · S22
+
+Serena: после проверки четырёх доступных read-only инструментов
+`get_symbols_overview` выделил `RulesApplicationService` и S18 `FACT_SCHEMA`;
+`initial_instructions` отсутствовал в разрешённом каталоге. Для продолжения
+использовано локальное чтение. Нового library/API-вопроса для Context7
+в этом срезе не возникло. Superpowers: brainstorming и writing-plans
+помогли ограничить план существующим fail-closed путём; systematic-debugging
+и test-driven-development — воспроизвести регрессии выборки, Rules и
+бюджета на PostgreSQL; verification-before-completion — проверить итоговый
+diff статикой и PostgreSQL. Независимые профильные reviewers и
+финальный verification-loop остаются в общем цикле G03.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#первый-fail-closed-gate-в-plan-v2).
+
+## G03 · ADR-274 · OpenCode · S22/S23
+
+Отдельный read-only explore-агент проследил фактический путь и подтвердил
+место остановки producer: создание PRIMARY, grant и budget существуют как
+Backend-команды, но не связаны штатной композицией. Он предложил начать с
+идемпотентного grant+budget, не создавая синтетический READY. Второй
+explore-запуск для S24/S25 был недоступен из-за лимита модели и не считается
+выполненным; этот scope восстановлен основным исполнителем по коду.
+Навигация основным исполнителем использовалась без новых MCP или глобальных
+настроек.
+
+Явно загружены и применены `tdd-workflow`, `python-patterns`, `python-testing`,
+`error-handling` и `eval-harness`: заданы поведенческие критерии до кода,
+проведены RED для идемпотентности grant, отсутствующей Policy и producer,
+затем GREEN и рефакторинг с mypy/Ruff. Отдельные независимые review не
+запускались; самопроверка и explore-агент таким review не являются.
+Проверки: 12 профильных PostgreSQL, 9 manager/readiness, `make pre-push-fast`
+(2141 passed). [Отчёт S22](increments/S22_readiness_gate_REPORT.md#opencode--идемпотентный-grant-и-подготовка-budget).
+
+## G03 · ADR-273 · S22/S23
+
+Read-only planner сверил архитектурный путь первой оценки,
+ошибок и предусловия допуска. TDD, Python Testing и Verification
+Loop применены к PostgreSQL, Temporal и AsyncAPI. Независимые
+blind-first code/security и Python/PostgreSQL review выявили
+пробел в восстановлении после ошибки и проверке ресурсов grant.
+Оба исправления перепроверены.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#первый-gate-из-подтверждённого-preparing).
+
+## G03 · ADR-272 · S22/S23
+
+Read-only planner сверил причинность подготовки и порядок
+блокировок ledger. TDD, Python Testing и Verification Loop
+применены к переходу, бюджету и контрактам. Независимые
+blind-first code/security и Python/PostgreSQL проверили
+неизменяемость лимита, повтор и границу резерва. Замечания MEDIUM
+по алиасам фикстуры и негативному сценарию устранены и перепроверены.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#переход-primary-к-подготовке-и-фиксация-лимита).
+
+## G03 · ADR-271 · S22/S23
+
+Read-only planner и architect сверили NCP-27, точную привязку Task,
+границу кандидата и дальнейшие переходы. TDD, Python Testing
+и Verification Loop применены к PostgreSQL и AsyncAPI.
+Независимые blind-first code/security и Python/PostgreSQL проверили
+блокировки, повтор, provenance и транзакционный аудит. MEDIUM по
+независимому черновику исправлен и перепроверен.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подготовка-корневого-primary-из-решения-manager).
+
+## G03 · ADR-270 · S22/S23
+
+Read-only planner сверил DOC-055, существующие переходы и границы
+повторного использования grant и бюджета. TDD, Python Testing и
+Verification Loop применены к PostgreSQL и контрактам событий.
+Независимые blind-first code/security и Python/test reviewers
+проверили сериализацию, неизменность назначения, ссылки grant
+и откат новой оценки. Исправления прошли повторное review.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#повторная-оценка-заблокированного-primary).
+
+## G03 · ADR-269 · S22/S23
+
+Read-only planner сверил точность grant и порядок блокировок.
+Python Testing, TDD и Verification Loop применены к PostgreSQL
+сценариям отказа и повтору первой оценки после создания бюджета.
+Независимые blind-first code/security и Python/test reviews выявили
+блокировку восстановления при незавершённой подготовке бюджета.
+Исправление перепроверено отдельным reviewer. Для комплексного
+G7 штатной цепочки G03 действует прежний scope.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#проверка-grant-и-бюджетной-записи-в-первичном-gate).
+
+## G03 · ADR-268 · S22/S23
+
+Read-only planner сверил порядок блокировок и условия положительного
+Gate. Python Testing и Verification Loop применены к реальным строкам
+WorkerDefinition, Context и источников. Независимое blind-first review
+выявило необходимость отдельной проверки пустой acceptance schema и
+уточнения fixture неизменяемого Context. Обе проверки добавлены.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#сверка-workerdefinition-и-context-в-первичном-gate).
+
+## G03 · ADR-267 · S22/S23
+
+Read-only planner сверил границы фактических проверок и отказа по
+полномочиям. Python Testing и Verification Loop применены к точной
+привязке Plan, состояниям и отсутствию предшественников, drift Task
+и существующему допуску lease. Независимое blind-first review
+проверило блокировки и происхождение вердиктов. Замечание LOW
+закрыто повторной проверкой хеша, графа и утверждённого набора.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#факты-plan-и-предшественников-из-postgresql).
+
+## G03 · ADR-266 · S22/S23
+
+Read-only planner проверил установку лимита до Gate и границу
+резервирования. Python Testing и Verification Loop применены к
+действующему grant, несовпадениям tenant, лимита и назначения,
+конкурентному повтору и откату аудита.
+Blind-first review проверило порядок блокировок, срок grant и
+отдельную границу расхода. CRITICAL, HIGH и MEDIUM не обнаружены.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#подготовка-бюджета-worker-в-ожидании-plan-v2).
+
+## G03 · ADR-265 · S22/S23
+
+Read-only planner сверил порядок блокировок и определил зависимость
+бюджета от RUNNING. Python Testing и Verification Loop применены к
+сценариям ожидания, READY, блокировки и отката в PostgreSQL.
+Blind-first security/code review проверило назначение, событие,
+lease и бюджет. CRITICAL, HIGH и MEDIUM не обнаружены. Повторное
+review нашло пограничное время в тесте истечения credential.
+Тест теперь отсчитывает TTL от момента проверки.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#возобновление-plan-v2-после-успешного-gate).
+
+## G03 · ADR-264 · S22/S23
+
+Read-only planner сверил модель переходов, контракт событий и
+DB-полномочия. Python Testing и Verification Loop применены для
+подписанной материализации, PostgreSQL, миграции, RLS и статических
+проверок. Blind-first review проверило привязку Plan/Task и порядок
+блокировок. Замечание MEDIUM по задержке страницы устранено через
+пропуск занятых строк и проверки конкуренции в PostgreSQL.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#подготовка-задач-plan-v2).
+
+## G03 · ADR-263 · S22/S23
+
+Read-only planner сверил передачу major до назначения и восстановление
+Start по digest. Python Testing применён к запуску consumer, запрету
+недопустимых значений и повторам. Verification Loop применён для
+статики, тестов, сканирования секретов и diff. Независимое blind-first
+review проверило происхождение версии и повторы. Замечание LOW
+по дубликатам ключей JSON исправлено и покрыто сценарием запуска.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#выбор-версии-plan-workflow-при-обработке-утверждения).
+
+## G03 · ADR-262 · S22/S23
+
+Read-only planner оценил materialization Plan v2 и выбрал привязку
+подписанного решения к первичной оценке с учётом блокировок и совместимости.
+Blind-first reviewer проверил версии, tenant scope и порядок блокировок.
+Замечание MEDIUM по отсутствующей записи закрыто проверкой сохранённого
+действия NCP-27 у назначения. Python Testing применён к PostgreSQL
+сценариям выдачи и запрета. Verification Loop применён к статике,
+быстрому набору, сканированию секретов и diff.
+[Отчёт S22](increments/S22_readiness_gate_REPORT.md#потребление-подписанного-решения-в-первичном-gate).
+
+## G03 · ADR-261 · S22/S23
+
+Read-only planner проверил повторное чтение фактов, сроки существующего
+lease и обработку уже подтверждённого входа. Python Testing применён к
+регрессии подписанного запроса с PostgreSQL. Verification Loop применён
+к статике, тестам, сканированию секретов и diff. Независимый blind-first
+reviewer проверил код и безопасность цепочки первого старта и повтора,
+включая проверки границ срока. CRITICAL и HIGH не обнаружены.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#повторное-получение-фактов-gate-после-допуска-модели).
+
+## G03 · ADR-259/260 · дополнительное review
+
+Независимые архитектурный, security/database и QA reviewers проследили
+штатные входы S22–S25. Проверены условия появления более нового
+решения Manager, возможность пропустить назначенный Review и
+семантический PASS с блокерами. Исправления закрывают конкретные
+пограничные случаи. Отдельно записаны условия активации реальных
+Workflow и модели. [Отчёт review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#приёмка-штатной-цепочки-g03).
+
+## G03 · NCP-27–29 · ADR-256–258
+
+Read-only planner/architect применены отдельно для точной передачи
+решения перед Gate, rework и native координации. Они выделили границы
+доверия, обязательный собственный Gate, несовпадение статусов
+материализованной Task и готового dispatch, а также ограничение native
+frontend на одну команду Workflow Task. Применены python-testing и
+verification-loop к подписанным сценариям, миграциям, проверкам ролей,
+контрактам, статике и Go. Независимое blind-first общее и профильное
+review выявило сохранение диагностической совместимости, полноту
+signed rework evidence, одинаковый отказ для недоступного Context,
+диапазон taskVersion и точную SQL-привязку append-only записей.
+[Замечания, исправления и граница review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#ncp-2729--проверка-подписанных-границ).
+
+## G03 · S24 · ADR-255
+
+ECC python-testing, error-handling и verification-loop применены
+для согласования ранней проверки и подготовки исполнения, а также
+проверки отказа через подписанный маршрут. Независимое blind-first
+review проверяло immutable Context и изоляцию.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-255).
+
+## G03 · S24 · ADR-254
+
+ECC python-testing, error-handling и verification-loop применены к
+проверке кандидатов и конкурентных блокировок. Независимое
+blind-first review выявило проверку только исходной Operation.
+Добавлены явная проверка и блокировка целевой Operation.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-254).
+
+## G03 · S24 · ADR-253
+
+ECC python-testing и verification-loop применены к TLS и PostgreSQL.
+Независимое blind-first review выявило недостаточную проверку
+вложенного содержания. Общая модель DOC-007 и расширенные тесты
+закрывают замечание.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-253).
+
+## G03 · S24 · ADR-252
+
+ECC python-testing, error-handling и verification-loop применены для
+проверки маршрута, изоляции проекта и срока привязки. Независимое
+read-only review проверило исходное событие, привязку и роль DOC-090.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-252).
+
+## G03 · S24 · ADR-251
+
+ECC python-testing, error-handling и verification-loop применены к
+проверке несовместимой сохранённой записи до Policy и регрессии штатного
+подписанного пути. Независимое read-only review проверило источники
+канонического checksum и границы проверки.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-251).
+
+## G03 · S24 · ADR-250
+
+ECC python-testing и verification-loop применены к тесту конкурентных
+блокировок и отрицательным сценариям Policy. Независимое read-only
+review выявило возможный ложноположительный результат из-за отдельного
+Platform resolver. В тест добавлена точка синхронизации после его UoW.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-250).
+
+## G03 · S22/S25 · ADR-249
+
+Применены ECC python-testing, error-handling и verification-loop
+к атомарности, конкуренции и отрицательному Gate. Независимое
+blind-first review выявило нарушение хронологии событий двух
+агрегатов. Исправление покрыто PostgreSQL тестом.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s22s25--adr-249).
+
+## G03 · S25 · ADR-248
+
+ECC python-testing, error-handling и verification-loop применены
+к параллельному повтору, проверке изоляции транзакции и lineage закрытой
+Operation. Независимое blind-first review выявило зависимость повтора
+от свежего snapshot. Добавлена проверка READ COMMITTED и отрицательный
+сценарий PostgreSQL.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-248).
+
+## G03 · S25 · ADR-247
+
+Применены ECC python-testing, error-handling и verification-loop к
+конкурентному повтору, отказу транзакции, evidence и границам tenant.
+Независимый read-only blind-first review выполнен для привязки решения
+и безопасного повторного применения.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-247).
+
+## G03 · S25 · ADR-246
+
+В проверке подключения listener использованы ECC python-testing,
+tdd-workflow и verification-loop для параметризации штатного сценария
+и проверки lifecycle. `g03_qa_result_review` независимо проверил границы
+сценария и воспроизводимость. Пробу PostgreSQL перевели на async UoW
+по замечанию о дедлайне. Независимое review полного S25 остаётся в общем
+цикле G03.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#проверка-lifespan-delivery-control).
+
+Применены ECC error-handling, python-testing и verification-loop при
+изоляции сбоя отдельного результата, тестировании подписанной отправки
+и повторов на PostgreSQL. Независимый `g03_qa_result_review` провёл
+blind-first read-only review привязки, полномочий, конкурентности и
+ограничений listener. Замечание по доступности закрыто ограничением
+времени обработки события и отдельным regression test.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-246).
+
+## G03 · S23/S25 · ADR-245
+
+Независимый `g03_qa_first_review` провёл blind-first read-only
+review авторитетной lineage, границ blind-first, SQL rollback и
+совместимости. Подходы ECC python-testing и verification-loop
+использованы для подписанных HTTP/PostgreSQL сценариев и проверок.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23s25--adr-245).
+
+## G03 · S23 · ADR-244
+
+Применены ECC python-testing, error-handling и verification-loop
+для проверок HTTP, PostgreSQL, изоляции транзакций и отказов.
+Независимый `g03_first_input_review` провёл blind-first
+проверку первого входа, model admission и порядка блокировок.
+После двух исправлений выполнено повторное review.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-244).
+
+## G03 · S23 · ADR-243
+
+Применены ECC python-patterns, python-testing и verification-loop
+к детерминированному рендерингу, резервированию и проверкам PostgreSQL.
+Независимый `g03_primary_budget_review` выполнил blind-first read-only
+проверку границы, привязок запроса, DDL и порядка блокировок.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-243).
+
+## G03 · S23 · ADR-242
+
+Применены `python-testing`, `error-handling` и
+`verification-loop` к негативным HTTP/PostgreSQL сценариям,
+двухшаговой сверке модели, миграции и аудиту SQL-прав.
+Независимый blind-first `g03_primary_read_review` проверил
+границу данных, миграцию, неизменность QA и блокировки.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-242).
+
+## G03 · S23 · ADR-241
+
+Локально применены `python-patterns`, `python-testing`,
+`error-handling` и `verification-loop` к границам PostgreSQL,
+типизированному отказу и проверкам над реальной БД. Независимый
+`g03_primary_envelope_review` выполнил слепой read-only анализ
+контрактов, области данных, start/receipt и совместимости.
+Повторное review проверило две исправленные находки.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-241).
+
+## G03 · S22/S23 · ADR-240
+
+Локально применены `python-patterns` для типизации и композиции UoW,
+`python-testing` для PostgreSQL-фикстуры и негативных исходов,
+`verification-loop` для статических проверок, тестов и контроля diff.
+Независимый `g03_dispatch_review` покрыл роли общего, Python, database и
+security review в одном read-only задании с повтором после исправлений.
+Claude slash commands не запускались.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s22s23--adr-240) ·
+[Проверки](increments/S22_readiness_gate_REPORT.md#первичное-назначение-worker-в-одной-транзакции).
+
+## G03 · S23 · ADR-239
+
+Использованы ECC python-testing и verification-loop для replay, SQL
+GUC/RLS, ar2, повторной доставки и проверки конкретного отказа
+native schedule. Независимый `g03_review` проверил mTLS, scope,
+монотонное устаревание, окно отказа и повтор после ошибки RPC.
+Замечания привели к дополнительным проверкам версий Task/Gate,
+статуса WorkerDefinition, runner фоновой отправки и сквозному
+тесту реального отказа. [Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-239).
+
+## G03 · S24 · ADR-238
+
+Контроллер и контракт проверены по python-testing и verification-loop.
+Независимый blind-first `g03_review` рассмотрел согласованность
+ar2, tenant, scope, commit/retry, worker isolation и ACL.
+[Ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-238).
+
+## G03 · S23/S24 · ADR-236/237
+
+`g03_review` независимо проверил authorization, сохранённую историю,
+отмену, повтор и производную lineage. Применены ECC python-testing
+к повтору с тем же Result, запросу координации и отмене, verification-loop
+к полному профилю локальных проверок и изолированному native Compose.
+Оставшиеся findings и их границы зафиксированы в [ревью](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23s24--adr-236237).
+
+## G03 · S22/S23 · ADR-234/235
+
+Координатор применил ECC python-testing к RED/GREEN проверки перехода,
+nonce и точных ссылок и verification-loop к scope, статике, контрактам
+и PostgreSQL. Независимый агент `g03_review` выполнил blind-first
+read-only review кода, контракта, SQL, traceability запуска и рисков
+перехода. Повторное review покрыло 0106. Замечания по штатной композиции
+сохраняют блокировку сквозной приёмки.
+[Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#подтверждённый-старт-и-чтение-назначения-plan-v2).
+
+## G03 · S23 · ADR-233
+
+Координатор воспроизвёл дефект тестом, применил ECC python-testing и
+verification-loop. `authority_review` и `qa_review` проверили отмену,
+точный ticket и различие состояний receipt. По замечаниям добавлены
+закрытие при отмене commit acknowledgement и защита от повторной отмены.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-233).
+
+## G03 · S23 · ADR-232
+
+Координатор применил verification-loop к PostgreSQL, gateway и
+schema-сценариям. `authority_review` проверил блокировки, RLS и
+границу авторизации. `qa_review` проверил совместимость поведения
+обычного профиля и тесты для observed-профиля.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-232).
+
+## G03 · S23 · ADR-231
+
+Координатор применил verification-loop к paired ledger, ролям,
+миграции и регрессиям. `authority_review` выполнил независимый
+security/database review. `qa_review` проверил совместимость rollout и
+покрытие подмен резерва. Неизменяемость отпечатка дополнена защитой от
+TRUNCATE.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-231).
+
+## G03 · S23 · ADR-230
+
+Координатор применил ECC python-testing и verification-loop.
+`authority_review` проверил источники данных, точный запрос и отказы.
+`qa_review` проверил совместимость обычного Worker, повторы и тесты.
+Добавлены типизированный отказ для некорректного JSON и проверка реальных
+сообщений Worker, переданных шлюзу.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-230).
+
+## G03 · S25 · ADR-229
+
+Координатор применил pytest-параметризацию и verification-loop к
+PostgreSQL, проверкам контрактов, статике и diff. `qa_review` проверил
+Python-код, границы адаптера и HTTP-сценарий с реальным реестром.
+`authority_review` проверил раскрытие данных, сроки и отзыв профиля.
+Замечания закрыты узкой структурой фактов и финальной SQL-сверкой.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-229).
+
+## G03 · S23 · ADR-228
+
+Координатор применил ECC python-testing и verification-loop к
+предтранспортной проверке и PostgreSQL-регрессиям. `authority_review`
+проверил границу разрешений, классификацию ошибок Gateway и порядок claim.
+`readiness_review` независимо проверил порядок блокировок, изоляцию проверки
+бюджета и сверку сроков. По результатам добавлены отказ для неполного
+порта и PostgreSQL-регрессия с observed claim.
+[Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-228).
+
+## G03 · S23 · ADR-227
+
+`authority_review` и `readiness_review` проверили внутренний порт, неизменяемость запроса и отсутствие второго пути к резерву. `qa_review` подготовил интеграционные сценарии. Координатор применил verification-loop к PostgreSQL, статическим и контрактным проверкам.
+
+## G03 · S23 · ADR-226
+
+- `authority_review` и `readiness_review` независимо проверили границу
+  модельной Policy, точную попытку и запрос, lifecycle locks и rollback
+  после ожидания бюджета. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-226).
+- `qa_review` разработал шесть PostgreSQL-регрессий на реальной подписи,
+  ролях и persisted QA. Координатор добавил подмену входа, срока, запроса
+  и сценарий ожидания месячного lock, применил ECC python-testing и
+  verification-loop к проверкам и отчёту.
+
+## G03 · S23 · ADR-225
+
+- `authority_review` и `readiness_review` независимо проверили модель
+  состояния, lifecycle locks, полномочия, закрытие prepared receipt и
+  развилки при отмене и неоднозначном commit. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-225).
+- `qa_review` подготовил PostgreSQL-регрессии точного ticket, повторов,
+  совместимости прежнего пути и гонки claim/abort. Координатор добавил
+  реальные ролевые, audit rollback и upgrade сценарии и применил
+  python-testing и verification-loop для проверки среза.
+
+## G03 · S23 · ADR-224
+
+- `authority_review` и `readiness_review` независимо сверили семантику
+  `RUNNING` и `worker_run.started` с DOC-055/061 и NCP-22. Провели
+  read-only review точного маршрута Worker, повторов, egress и резерва.
+- `qa_review` подготовил unit-регрессии шлюза под ECC python-testing.
+  Координатор добавил сценарии observed-допуска и отклонения ответа
+  Worker, применил verification-loop к типам, тестам, scan и diff.
+  [Review и ограничения](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s23--adr-224).
+
+## G03 · S25 · ADR-223
+
+- `authority_review` и `readiness_review` независимо разобрали scope
+  NCP-22 и DOC-088, затем проверили Python-авторизацию, SQL-проекцию,
+  сроки, egress и переходы между транзакциями. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-223).
+- `qa_review` подготовил PostgreSQL/ASGI сценарий с реальным Policy,
+  OpenAPI-валидацией и штатным Worker-клиентом. Координатор дополнил
+  проверки лимитов, Result ID и обновления БД.
+- ECC python-testing и verification-loop применены для сценариев отказа,
+  ревизии результатов, статических проверок и сверки рабочего diff.
+
+## G03 · S25 · ADR-222
+
+- `authority_review` и `readiness_review` оценили хранение и повтор по DOC-007,
+  DOC-068 и DOC-088. В отдельном review проверили авторизацию, гонки,
+  происхождение полей и ACL. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-222).
+- `qa_review` подготовил отдельный PostgreSQL-тест реального подписанного
+  повтора с Policy, нативной выдачей и точным ID существующего результата.
+  Проверки raw SQL и перехода между миграциями выполнены координатором.
+- Использованы ECC python-testing и verification-loop для фикстур, проверки
+  типов, ролевых отказов, регрессий и контроля diff.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#повторная-выдача-сохранённого-входа-qa).
+
+## G03 · S25 · ADR-221
+
+- `authority_review` и `readiness_review` сверили сценарий с DOC-002/007/088,
+  проверили SQL, provenance полей и транзакцию первого старта независимо.
+  [Результаты review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-221).
+- `qa_review` подготовил PostgreSQL-фикстуру с утверждённым Plan,
+  сохранённым Review, действующим Gate и native receipt. Координатор
+  проверил сценарий первого старта и совместимость текущих путей.
+- Python testing и verification-loop применены для проверки
+  типизации, изменения области входа, целевого PostgreSQL и регрессий.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#сборка-blind-first-входа-qa).
+
+## G03 · S25 · ADR-220
+
+- `authority_review` и `readiness_review` сверили DOC-002/007/068/088,
+  scope миграции, порядок блокировок, SQL-роли и условия повтора.
+  Независимое review выявило потребность в сверке нормализованных ресурсов
+  и тестах защищённого повтора. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-220).
+- `qa_review` параллельно расширил тестовый сценарий Plan v2, добавил
+  проверки подмены scope, повтора под Worker Backend и upgrade.
+- PostgreSQL patterns, Python testing и verification-loop применены к
+  append-only scope, RLS, миграциям и совместимости.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#привязка-защищённого-допуска-qa-к-review).
+
+## G03 · S25 · ADR-219
+
+- `authority_review` применил planner, architect и security review к
+  DOC-002/007/088, границе QA-назначения, ошибкам разбора и статусам.
+- `qa_review` применил TDD, Python review, code review и анализ тестов.
+  `readiness_review` параллельно подготовил PostgreSQL-регрессию в
+  отдельном тестовом файле. Интеграцию и прогон выполнил координатор.
+- Использованы Python testing и verification-loop. Инструкции LangChain
+  по изоляции thread и восстановлению применены к повторному запуску QA
+  после сохранения результата. [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#результат-независимого-qa-из-langgraph).
+- `authority_review` сверил имеющийся v1 replay и тестовую native v2
+  композицию по официальному Temporal Developer Skill. Выделен сценарий
+  восстановления после commit QA Result и до ответа Activity с новым
+  Worker процессом. [Temporal Developer Skill](https://github.com/temporalio/skill-temporal-developer).
+
+## G03 · S25 · ADR-218
+
+- `authority_review` сверил план с DOC-006/055/061 и ADR-029. Подтвердил
+  отдельную запись Manager Review и проверку сохранённого `LOW` в пределах
+  доверенного Backend.
+- `readiness_review` и `qa_review` провели независимую read-only проверку
+  SQL, Python, ACL и конкурентности. Находки об архивных ресурсах и
+  совпадении ID покрыты регрессиями. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-218).
+- PostgreSQL patterns, Python testing и verification-loop применены для
+  проверки RLS, порядка блокировок, upgrade и совместимости. Собственный
+  source verification intent в тестах представляет доверенный Backend.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#доработка-в-режиме-standard).
+
+## G03 · S25 · ADR-217
+
+- `authority_review` сверил переход с DOC-006/055/061, разделение
+  решения Manager и QA evidence, общий предикат и совместимость 0093.
+- `readiness_review` и `qa_review` независимо проверили guard,
+  ACL, raw-пути, порядок timestamps и транзакцию. Перенесена проверка
+  findings на вставку события, сохранено время старта, дополнительные
+  EventSpec refs отклоняются сразу. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-217).
+- PostgreSQL patterns, Python testing, TDD и verification-loop применены
+  через red/green, проверки PostgreSQL, миграций и прав, Ruff, mypy,
+  contract и schema drift.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#запись-решения-о-доработке).
+
+## G03 · S25 · ADR-216
+
+- `authority_review` сверил scope с DOC-055/061 и ADR-034, новый
+  Run, ссылки на прежний Result и точную границу Manager Review.
+- `readiness_review` и `qa_review` независимо проверили tenant,
+  неизменяемость, Operation, Outbox и Gate. После ревью добавлены
+  guard двух проектных событий, проверка записанных findings до
+  terminal decision и регрессии частичной записи. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s25--adr-216).
+- PostgreSQL patterns, Python testing, TDD и verification-loop применены
+  в red/green, реальном PostgreSQL, Ruff, mypy, миграциях и schema drift.
+  Применимые проверки выполнены инструментами проекта.
+  [Отчёт S25](increments/S25_independent_qa_rework_REPORT.md#отдельный-run-для-доработки).
+
+## G03 · S24 · ADR-215
+
+- `authority_review` сверил общий счётчик с DOC-006/088, безопасный
+  порядок блокировок, совместимость и точную замену выражения 0089.
+- `readiness_review` и `qa_review` независимо проверили RLS,
+  роли, атомарность, условие успешного завершения и тесты. Добавлена
+  смешанная гонка Backend и подписанного DOC-088. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-215).
+- PostgreSQL patterns, Python testing, TDD и verification-loop применены
+  в красном и зелёном PostgreSQL-прогонах, тестах миграции и ролей,
+  Ruff, mypy и drift. Применимые проверки выполнены инструментами проекта.
+  [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#общий-лимит-незакрытых-заявок).
+
+## G03 · S24 · ADR-214
+
+- `authority_review` сверил план с DOC-002/006/008/061, точную
+  связь Gate и результата, порядок и границу штатной приёмки.
+- `readiness_review` и `qa_review` независимо проверили роли,
+  целостность PostgreSQL, обратную совместимость, Python-валидацию
+  и тесты. Исправлены молчаливый пропуск некорректного завершения
+  и ожидания cross-tenant теста. [Review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-214).
+- PostgreSQL patterns, Python testing, TDD и verification-loop применены
+  в точечных тестах PostgreSQL, Ruff, mypy, контрактных проверках и drift.
+  Claude slash-команды заменены локальными проверками проекта.
+  [Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#событие-успешного-завершения-координации).
+
+## G03 · S24 · ADR-213
+
+- `authority_review` применил роли planner и architect к DOC-006/008,
+  последовательности на границе миграции и сохранению проверки 0089.
+- `readiness_review` и `qa_review` независимо проверили код,
+  PostgreSQL, безопасность и негативные сценарии. Замечания по аудиту
+  и времени закрыты триггером и проверены повторно. Существующая граница
+  доверенного Backend отражена в [review](reviews/G03_COORDINATION_AND_QA_REVIEW.md#s24--adr-213).
+- PostgreSQL patterns, Python testing, TDD и verification-loop применены
+  через проверки red/green, Ruff, mypy, PostgreSQL, AsyncAPI, drift и diff.
+  Claude slash-команды в Codex недоступны. Результаты их применимых
+  проверок получены локальными инструментами проекта.
+  [Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#события-решений-manager-и-policy).
+
+## G03 · S23/S24 · ADR-212
+
+- `authority_review` сверил границу DOC-088, NCP-21/22, прежние правила
+  S24 и атомарность Outbox под Worker Backend-ролью.
+- `qa_review` реализовал 0089 и запустил профильные PostgreSQL проверки.
+- `readiness_review` независимо проверил точное полномочие, составной FK,
+  HMAC, лимиты и время. Замечание MEDIUM закрыто серверным временем
+  приёма до Policy, сверкой в SQL и регрессией задержанного `ALLOW`.
+- TDD и verification использованы для signed HTTP, PostgreSQL, replay
+  реального Temporal receipt и drift. [Проверки S24](increments/S24_manager_worker_coordination_REPORT.md#вложенная-заявка-через-workernotice).
+
+## G03 · S24 · ADR-211
+
+- `authority_review` сопоставил AsyncAPI, привязку Outbox и карту полномочий
+  Manager. Зафиксированы закрытая схема метаданных, серверный stream ID и
+  граница NCP-24. Второй раунд проверил дельту кода и схемы.
+- `qa_review` применил PostgreSQL/persistence к 0088 и проверил переход
+  с 0087, deferred guard, точный источник и конфликт идентификаторов.
+- `readiness_review` независимо проверил целостность, роли, RLS,
+  совместимость Outbox и условия отката.
+- TDD и verification покрыли красную и зелёную проверку AsyncAPI `$ref`,
+  реальную выдачу записи диспетчерской роли, rollback и отказ подмены.
+  [Отчёт S24](increments/S24_manager_worker_coordination_REPORT.md#атомарное-событие-заявки-координации).
+
+## G03 · S23 · ADR-210
+
+- `authority_review` проверил нормативный scope Notice, порядок блокировок,
+  grants и границу S24. Ревью выявило открытый SHA-256 тела до записи.
+  Для 0087 внедрены отдельные HMAC ключа и тела под `key_id`.
+- `qa_review` разработал 0087 в ограниченной задаче PostgreSQL и проверил
+  прямой SQL. Независимая проверка выполнена другими ролями.
+- `readiness_review` независимо сверил auth, current receipt/Gate/grant,
+  FORCE RLS, ротацию, payload и обратную совместимость listener. Реализован
+  явный opt-in для `STORE_NOTICE`.
+- TDD и Python verification покрыли подписанный клиент, HTTP, реальные
+  PostgreSQL роли, откат при отказе аудита, профили миграций и native TLS.
+  [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#защищённая-запись-workernotice).
+
+## G03 · S22 · ADR-209
+
+- `authority_review` применил архитектурное исследование к штатному
+  первому входу Worker. Установлены доступные источники и открытые входы
+  для Rules, Tools, Runtime, Policy и семантической оценки Manager.
+- `readiness_review` независимо проверил RLS, неизменяемость, совместимость
+  хеша, блокировки и отказ Plan v2 без точного снимка. Замечание к формату
+  хешей закрыто общей валидацией записи и загрузки.
+- Python/TDD и PostgreSQL verification использованы для воспроизведения
+  расхождения, теста повторного допуска, сохранения истории при upgrade
+  и сверки DDL. [Проверки S22](increments/S22_readiness_gate_REPORT.md#точная-сверка-оценки-ready).
+
+## G03 · S23 · ADR-208
+
+- `authority_review` проверил архитектуру закрытого первого старта и
+  атомарной записи, затем независимо проверил код 0084. Отдельная задача
+  использовала эту PostgreSQL-компетенцию для 0085.
+- `readiness_review` независимо проверил 0083, гранты и API wiring.
+  Усилены проверка exact grant и блокировка активных Context ресурсов
+  на уровне PostgreSQL.
+- `qa_review` реализовал и проверил 0084 в отдельной ECC-задаче.
+  Интеграция и независимое review выполнены разными исполнителями.
+- TDD, профильные PostgreSQL и native Temporal регрессии проверяют
+  область evidence, откат, точный повтор и выходной контракт.
+  [Отчёт S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#допуск-входных-ссылок-и-транзакционная-запись-результата).
+
+## G03 · S22–S25 · ADR-202–206
+
+| Роль или порядок проверки | Цель и фактическое применение |
+|---|---|
+| planner / architect | Сверка Scope, NCP-21/22, DOC-007/055/068/088 и разбиение на Gate/Context, checkpoint, budget, coordination и QA. Применено в задачах отдельным агентам и итоговой интеграции. |
+| tdd-guide / python-testing | `readiness_review` реализовал PostgreSQL ledger и атомарную привязку Run/product; `authority_review` добавлял coordination regression, включая воспроизводимую гонку Policy; `qa_review` реализовал S25, включая реальные tenant роли. LangGraph pending writes продемонстрировали отдельную race с commit родителя. |
+| code-reviewer / security-reviewer / silent-failure-hunter | `qa_review` независимо проверил S23 checkpoints и S24 guard/Policy. Исправлены аудит после эффекта, расхождение lease/grant, stale Context, потеря DENY и гонка. Открыто удостоверяемое происхождение Policy в S24. Поведенческие тесты исключают ложный PASS для перечисленных защит. |
+| architect / code-reviewer | `readiness_review` независимо изучил S25 и отдельный HTTP transport. В S25 выявлены и устранены поздняя привязка SQL, раскрытие по архивированному evidence и потерянная эскалация подтверждённого конфликта. |
+| python-review / verification-loop / quality-gate | Строгие Ruff/mypy/import-linter, быстрый слой, контракты, secret scan, PostgreSQL и изолированный Temporal. Точные команды и среда приведены в [S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#автономное-продолжение-g03) и [review](reviews/G03_COORDINATION_AND_QA_REVIEW.md). |
+
+Claude slash-команды в Codex не запускались. Их локальные проверки выполнены
+командами репозитория и отдельными review-задачами. Отдельный полный
+test-coverage и проверка единой штатной цепочки входят в групповую приёмку.
+
+## G03 · S23 · ADR-201
+
+Два независимых read-only проверяющих сверили план с NCP-21/22 и DOC-088
+(`planner`, `architect`), затем проверили SQL ACL, первый вход, повтор,
+версию Policy и закрытый отказ (`code-reviewer`, `security-reviewer`,
+`database-reviewer`). Устранены замечания по продлению ar2 в промежуточном
+объекте и маскированию ошибок адаптера. PostgreSQL и native probe
+проверили обе ветки. Полный состав review и verification-loop относится
+к общему diff группы. [Ревью](reviews/S23_WORKER_INPUT_POLICY_REVIEW.md).
+
+## G03 · S22/S23 · ADR-200
+
+Два read-only агента выполнили планирование (`planner`, `architect`),
+а затем независимо проверили SQL, полномочия и совместимость
+(`code-reviewer`, `security-reviewer`, `database-reviewer`). Сверили
+источники фактов PostgreSQL и живой Policy. Применён red → green для
+отзыва grant. По замечанию ревью точная ссылка на grant включена в
+digest snapshot. Unit-тест отдельно проверяет ID и scope hash. В
+PostgreSQL проверены обе очередности гонки отзыва и истечение grant под
+блокировкой. Полный набор review и verification-loop этапа выполняется
+на общем diff группы. [Ревью](reviews/S23_DISPATCH_GRANT_REVALIDATION_REVIEW.md).
+
+## G03 · S23 · ADR-199
+
+Два отдельных read-only агента сверили план по ролям `planner` и
+`architect`, затем выполнили независимую проверку кода как
+`code-reviewer`, `security-reviewer` и `database-reviewer`. На планировании
+проверили источники Policy/Gate, минимальный доступ роли и момент
+исполнения deferred constraints. Ревью охватило ACL, порядок блокировок,
+срок ar2, точность lease и пределы native fixture. Замечания по SQL-аудиту,
+сверке lease и окну гонки исправлены. Проверки Ruff, mypy, PostgreSQL и
+native Compose выполнены локально. Общие gates и полный состав review
+этапа остаются для итогового diff. [Ревью](reviews/S23_WORKER_FIRST_INPUT_LOCK_REVIEW.md).
+
+## G03 · S23 · ADR-198
+
+`planner` и `architect` сопоставили порядок блокировок с первичным
+стартом, cancellation, регистрацией receipt и вставкой Result.
+`tdd-workflow` использован для проверки финального повторного чтения.
+Два независимых read-only review по `code-reviewer`,
+`security-reviewer` и `database-reviewer` проверили READ COMMITTED, ACL,
+циклы блокировок и результат в новом снимке после ожидания. По finding
+добавлен тест истечения ar2 во время ожидания.
+[Ревью](reviews/S23_WORKER_RESUME_LOCK_REVIEW.md).
+
+## G03 · S23 · ADR-197
+
+`planner` и `architect` сверили повтор со статусами native issuance,
+Readiness Gate и обязательными полями DOC-088. `tdd-workflow` воспроизвёл
+отказ повторного входа после состоявшегося старта. Два независимых
+read-only review по `code-reviewer`, `security-reviewer` и
+`database-reviewer` проверили срок и tenant scope, ACL, версии, lease и
+восстановление точного Result. Конкурентный Result перед фактической
+выдачей входа зафиксирован как условие HTTP-интеграции.
+[Ревью](reviews/S23_WORKER_INPUT_RESUME_REVIEW.md).
+
+## G03 · S23 · ADR-196
+
+`planner` и `architect` разобрали ar2, требования DOC-088 и SQL-права.
+`tdd-workflow` воспроизвёл возможность выпуска ar2 `READ_INPUT` без
+доказательства попытки. Профильные независимые read-only review
+`code-reviewer`, `security-reviewer`, `database-reviewer` проверили
+проверку подписи, срок, exact receipt/lease и сетевую изоляцию.
+Проверенный срок внесён в результат Backend, глубокий JSON отклоняется,
+список получателей тестового секрета проверяется явно.
+[Ревью](reviews/S23_WORKER_INPUT_AUTHORITY_REVIEW.md).
+
+## G03 · S23 · ADR-195
+
+`planner` и `architect` проверили DOC-088, текущие receipt и границы
+ролей NCP-22. `tdd-workflow` воспроизвёл первый старт без proof в
+PostgreSQL и использован для проверки отказа после 0067. Независимое
+read-only review по `security-reviewer`, `code-reviewer` и
+`database-reviewer` проверило lock order, ACL и сроки. По findings
+закреплены верхняя граница lease и тест двух конкурирующих транзакций.
+[Ревью](reviews/S23_WORKER_START_ISSUANCE_REVIEW.md).
+
+## G03 · S23 · ADR-194
+
+`planner` и `architect` сопоставили версию назначения с хешем входа,
+совместимостью Outbox и replay. `tdd-workflow` использован для допуска
+Plan v2 в PostgreSQL. Два независимых read-only review по
+`security-reviewer`, `code-reviewer` и `database-reviewer` проверили
+Go, SQL ACL и привязку Run. По findings добавлены ограничение Worker
+dispatch до Plan v2, проверка upgrade с существующими v1 назначениями
+и повтор Start v2 после потери ответа. [Ревью](reviews/S23_PLAN_WORKFLOW_MAJOR_REVIEW.md).
+
+## G03 · S23 · ADR-193
+
+`planner` и `architect` сопоставили NCP-22 с закреплёнными схемами Go
+и Python SDK. `tdd-workflow` применён к расписанию, выдаче и ответам.
+Независимое read-only review по `security-reviewer`, `code-reviewer` и
+`database-reviewer` выявило семантику outage, пустой heartbeat envelope
+при failure и обновление smoke для старта SDK. Правки покрыты тестами Go
+и PostgreSQL. Перед штатным включением требуется защита вывода task
+token из Rust SDK при гонках. [Отчёт](increments/S23_worker_run_lifecycle_langgraph_REPORT.md).
+
+## G03 · S23 · ADR-192
+
+`planner` и `architect` использованы через отдельный read-only анализ
+native command matrix, Worker polling и совместимости Plan histories.
+Независимые blind-first ревью Backend diff применили компетенции
+`security-reviewer` и `database-reviewer` к Policy binding, FORCE RLS,
+сериализации issuance и подтверждению Result. Найденные ошибки
+обработки повторов и audit scope исправлены в 0063–0064. Тестовые
+фикстуры отделяют real PostgreSQL от синтетических данных Policy/Gate.
+[Доказательства и ограничения](increments/S23_worker_run_lifecycle_langgraph_REPORT.md#adr-192--допуск-и-выдача-worker-activity).
+
+## G03 · S23 · G-134
+
+`tdd-workflow`, `python-testing` и `verification-loop` применены к
+системной инструкции Worker и существующему валидатору evidence.
+Регрессионный тест сначала выявил отсутствие правила в запросе модели,
+затем проверил, что инструкция использует классификации из валидатора.
+Общее независимое review остаётся в приёмке S23. [Отчёт](increments/S23_worker_run_lifecycle_langgraph_REPORT.md).
+
+## G03 · S23 · NCP-22 вариант A
+
+Применены проектные инструкции `tdd-workflow`, `python-testing` и
+`verification-loop` для роли, nonce и миграции. Независимые
+`security-reviewer` и `database-reviewer` проверили ACL, FORCE RLS, replay,
+expiry, provisioning и обратное членство. Замечания учтены и повторно
+проверены. [Ревью](reviews/G03_WORKER_BACKEND_ROLE_REVIEW.md).
+
+## G03 · S22/S23 · локальный допуск и отмена
+
+`planner` и `architect` применены при выборе локального среза допуска и
+разборе границы полномочий. `tdd-workflow`, `python-patterns` и
+`python-testing` использованы для PostgreSQL RED/GREEN. `verification-loop`
+применён к Ruff, mypy, import-linter, pytest, скану секретов и diff.
+Отдельные read-only blind-first reviewers применили `code-reviewer`,
+`python-reviewer`, `type-design-analyzer`, `pr-test-analyzer`, `architect`
+и `security-reviewer`. Найденный старт со старым lease исправлен в 0060.
+Проверяющие подтвердили исправление и выявили недостающую нормативную
+границу для production wiring. Claude slash commands не запускались.
+Полный G7 группы ожидает общей композиции. [Ревью](reviews/G03_WORKER_FIRST_START_REVIEWS.md).
+
+## G03 · S22 · детерминированная агрегация
+
+Read-only `planner` и `architect` сверили зависимости, канонические
+расхождения и границу отдельного среза S22. Исполнитель применил
+`tdd-workflow`, `python-patterns` и `python-testing` к реестру и отказам,
+затем `verification-loop` к Ruff, mypy, архитектурным проверкам, тестам
+и diff. Независимые code/Python/type/test и security/silent-failure
+reviewers проверили конечные хеши и дали APPROVE для агрегатора.
+Следующие blind-first code/security проходы проверили SQL, миграции,
+историю, lease, серверную проверку схемы и ссылок результата, worker ar2,
+checkpoint saver и ошибки Activity. Находки исправлялись в основном diff.
+Claude slash commands в Codex не запускались. Полное review группы ожидает
+композиции. [Отчёт](increments/S22_readiness_gate_REPORT.md),
+[независимое review](reviews/S22_READINESS_AGGREGATION_REVIEWS.md).
+
 ## G02 · регрессия проверки cutover
 
 `verification-loop` применён к точному Git diff, локальному cutover и
@@ -714,3 +2271,10 @@ securityreview. Roottechnical38CI+922.37shealth evidence doesnotcoverthisdraft.
   и перепроверили исправления. Итог 0 CRITICAL/HIGH локального scope.
   [Review](reviews/G02_S17_S20_REVIEWS.md). Профильное review развёрнутого
   стека остаётся частью общей приёмки. Claude slash commands не запускались.
+
+
+## G03 · продолжение Codex 2026-11-27
+
+[Состав ролей, фактическое применение и findings](groups/G03_AUTHORITATIVE_GATE_AND_REVIEW_PROGRESS.md#независимое-review-и-ecc).
+Разделяет исполнение и независимое review: автор не подтверждает свой модуль.
+Общий G7 и финальная приёмка открыты; targeted tests не заменяют их.

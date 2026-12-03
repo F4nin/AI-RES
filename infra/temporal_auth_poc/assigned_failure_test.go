@@ -263,11 +263,11 @@ func TestWorkflowFailureRequiresExactHistoryReceipt(t *testing.T) {
 			}}},
 		}
 	}
-	if client.allowWorkflowCompletion(t.Context(), request(2)) {
+	if accepted, _ := client.allowWorkflowCompletion(t.Context(), request(2)); accepted {
 		t.Fatal("unwitnessed failure was allowed with only a real workflow task receipt")
 	}
 	allowed := request(3)
-	if !client.allowWorkflowCompletion(t.Context(), allowed) {
+	if accepted, _ := client.allowWorkflowCompletion(t.Context(), allowed); !accepted {
 		t.Fatal("witnessed failure was rejected")
 	}
 	encoded, err := proto.Marshal(allowed)

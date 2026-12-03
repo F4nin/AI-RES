@@ -21,6 +21,7 @@ from ai_res.worker_contracts import (
     WorkerRunEnvelopeModel,
     load_worker_contracts,
 )
+from ai_res.worker_contracts.output import WorkerOutputContracts
 
 SCHEMA = Path(__file__).resolve().parents[3] / "contracts" / "json-schema" / "worker" / "AI_RES_Worker_Contracts_v1.1.schema.json"
 # Fake secrets are assembled at run time: the repository secret scanner (and a reader) must not meet a literal one in the source.
@@ -66,6 +67,12 @@ def contracts() -> WorkerContracts:
     return WorkerContracts.from_file(SCHEMA)
 
 
+@pytest.mark.parametrize("reference", ["https://example.invalid/result", "#/$defs/missing", "#/title"])
+def test_output_contract_registration_rejects_unresolved_schema_refs(reference):
+    with pytest.raises(ValueError, match="schema"):
+        WorkerOutputContracts({("result", "1"): {"title": "Fixture", "$ref": reference}})
+
+
 def _bad(kind: str, point: ValidationPoint, payload: dict, contracts: WorkerContracts) -> ContractViolation:
     with pytest.raises(ContractViolation) as exc:
         contracts.check(kind, payload, point)
@@ -85,6 +92,16 @@ def test_valid_envelope_is_accepted_and_typed(contracts, point):
 def test_valid_result_and_notice_are_accepted(contracts, point):
     assert isinstance(contracts.check("result", result(), point), WorkerResultModel)
     contracts.check("notice", notice(), point)
+
+
+@pytest.mark.parametrize("point", RESULT_POINTS)
+def test_qa_pass_requires_empty_blockers(contracts, point):
+    payload = result(workerRole="QUALITY_ASSURANCE", outcome="PASS", blockers=["Evidence is unavailable."])
+    rejected = _bad("result", point, payload, contracts)
+    assert rejected.reason is Reason.SCHEMA_REJECTED
+    assert rejected.errors == ["blockers: QA_PASS_REQUIRES_EMPTY"]
+    contracts.check("result", payload | {"outcome": "FAIL"}, point)
+    contracts.check("result", payload | {"blockers": []}, point)
 
 
 # ---- unknown major: rejected in all four points ------------------------------------------------------------------------------------------------------
@@ -185,6 +202,13 @@ def test_long_text_is_scanned_completely(contracts):
     assert _bad("result", ValidationPoint.RESULT_RECEIPT, hidden, contracts).reason is Reason.FORBIDDEN_CONTENT
     boundary = result(summary="x" * 7990 + " password=hunter2hunter2")  # straddles a window edge
     assert _bad("result", ValidationPoint.RESULT_RECEIPT, boundary, contracts).reason is Reason.FORBIDDEN_CONTENT
+
+
+@pytest.mark.parametrize("prefix", ["ar1", "ar2"])
+def test_bare_platform_credential_is_rejected_even_across_the_old_scan_boundary(contracts, prefix):
+    credential = ".".join((prefix, "a" * 600, "b" * 86))
+    payload = result(summary=("x" * 7500) + " " + credential)
+    assert _bad("result", ValidationPoint.RESULT_RECEIPT, payload, contracts).reason is Reason.FORBIDDEN_CONTENT
 
 
 def test_notice_with_secret_is_rejected(contracts):

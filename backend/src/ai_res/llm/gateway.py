@@ -24,9 +24,11 @@ from typing import Any, TypeVar
 import jsonschema
 from opentelemetry import metrics, trace
 
-from ai_res.llm.admission import ObservedAdmissionCall, ObservedAdmissionPort, ObservedIdentityInvalid
-from ai_res.llm.budget import BudgetLedgerPort, Reservation, worst_case_cost
+from ai_res.llm.admission import ObservedAdmissionCall, ObservedAdmissionPort, ObservedIdentityInvalid, try_close_observed_preparation
+from ai_res.llm.budget import BudgetLedgerPort, DispatchCheckedBudgetLedgerPort, RequestBoundBudgetLedgerPort, Reservation, worst_case_cost
 from ai_res.llm.errors import (
+    BudgetNotEstablished,
+    BudgetUnenforceable,
     CapabilityNotSupported,
     CircuitOpen,
     DataClassificationNotAllowed,
@@ -36,6 +38,7 @@ from ai_res.llm.errors import (
     InvalidRequest,
     LLMError,
     ModelProfileNotApproved,
+    ModelProfileNotFound,
     ProviderTimeout,
     ProviderUnavailable,
 )
@@ -67,6 +70,14 @@ _meter = metrics.get_meter("ai_res.llm")
 _REQUESTS = _meter.create_counter("ai_res.llm.requests", description="LLM gateway calls by provider and outcome code")
 _TOKENS = _meter.create_counter("ai_res.llm.tokens", description="Provider-reported tokens by provider and direction")
 _LATENCY = _meter.create_histogram("ai_res.llm.duration", unit="s", description="Gateway call duration by provider and outcome code")
+
+
+class _PreDispatchCancelled(asyncio.CancelledError):
+    """The observed admission stopped before entering the provider transport."""
+
+
+def estimate_model_tokens(text: str, bytes_per_token: float) -> int:
+    return math.ceil(len(text.encode("utf-8")) / bytes_per_token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +199,7 @@ class GovernedLLMGateway:
             return EmbeddingResponse(identity=_identity(p), vectors=r.vectors, usage=r.usage, latency_ms=0, provider_request_ref=r.provider_request_ref,
                                      redactions=redactions), r.usage
 
-        async def attempt(p: ModelProfile) -> tuple[EmbeddingResponse, Usage]:
+        async def attempt(p: ModelProfile, _reservation: Reservation) -> tuple[EmbeddingResponse, Usage]:
             return await asyncio.wait_for(run(p), timeout=min(request.timeout_seconds, p.timeout_seconds))
 
         return await self._governed("embed", request.budget_scope, profiles, tokens, 0, attempt)
@@ -200,7 +211,7 @@ class GovernedLLMGateway:
 
     # ---- internals ----
     def _estimate(self, text: str) -> int:
-        return math.ceil(len(text.encode("utf-8")) / self._policy.bytes_per_token_estimate)
+        return estimate_model_tokens(text, self._policy.bytes_per_token_estimate)
 
     def _require(self, p: ModelProfile, need: frozenset[Capability], classification: str) -> None:
         if not need <= p.capabilities:
@@ -242,8 +253,23 @@ class GovernedLLMGateway:
         tokens = sum(self._estimate(m.content) for m in messages) + sum(self._estimate(json.dumps(x, default=str)) for x in (schema, tools) if x is not None)
         if tokens + request.limits.max_output_tokens > primary.context_window_tokens:
             raise InputExceedsContextWindow("input plus output limit exceeds the context window of the profile")
-        profiles = [primary, *self._fallbacks(registry, primary, request.data_classification, need, tokens, now, request.limits.max_output_tokens)]
+        profiles = [primary]
+        if not request.require_exact_profile:
+            profiles.extend(self._fallbacks(registry, primary, request.data_classification, need, tokens, now, request.limits.max_output_tokens))
         return _Prepared(messages, redactions, profiles, schema, tools, tokens)
+
+    def _revalidate_exact_profile(self, profile: ModelProfile, request: LLMRequest) -> None:
+        if not request.require_exact_profile:
+            return
+        now = self._clock()
+        try:
+            current = self._registry().resolve(request.model_profile_id, now)
+        except ModelProfileNotFound:
+            raise ModelProfileNotFound("the assigned model profile is not registered") from None
+        except Exception:
+            raise ModelProfileNotApproved("the assigned model profile could not be revalidated") from None
+        if current != profile or current.approved_at is None or current.approved_at.tzinfo is None or current.approved_at > now:
+            raise ModelProfileNotApproved("the assigned model profile is no longer approved for this call")
 
     async def _begin_observed(self, profile: ModelProfile, request: LLMRequest) -> ObservedAdmissionCall | None:
         if profile.identity_mode is not ProfileIdentityMode.FLASH_OBSERVED:
@@ -259,6 +285,34 @@ class GovernedLLMGateway:
             raise
         except Exception:
             raise ModelProfileNotApproved("observed admission refused or is unavailable") from None
+
+    async def _claim_exact_observed(self, profile: ModelProfile, request: LLMRequest, call: ObservedAdmissionCall) -> None:
+        if not request.require_exact_profile:
+            return
+        if self._admission is None:
+            raise GatewayUnconfigured("observed dispatch authority is not configured")
+        try:
+            self._revalidate_exact_profile(profile, request)
+            await self._admission.claim_dispatch(call)
+        except (Exception, asyncio.CancelledError) as error:
+            await try_close_observed_preparation(self._admission.abort_before_dispatch(call))
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise ModelProfileNotApproved("observed dispatch was not authorized") from None
+        # A registry change during claim may deny dispatch. The durable claim now requires reconciliation.
+        self._revalidate_exact_profile(profile, request)
+
+    async def _prepare_observed(self, profile: ModelProfile, request: LLMRequest) -> ObservedAdmissionCall | None:
+        try:
+            self._revalidate_exact_profile(profile, request)
+            admitted = await self._begin_observed(profile, request)
+            if admitted is not None:
+                await self._claim_exact_observed(profile, request, admitted)
+            return admitted
+        except asyncio.CancelledError:
+            if request.require_exact_profile:
+                raise _PreDispatchCancelled() from None
+            raise
 
     async def _finalize_observed(self, call: ObservedAdmissionCall, observation: IdentityObservation | None,
                                  request: LLMRequest) -> None:
@@ -280,10 +334,11 @@ class GovernedLLMGateway:
         prep = self._prepare(request)
         messages, redactions, profiles, schema, tools, tokens = prep.messages, prep.redactions, prep.profiles, prep.schema, prep.tools, prep.tokens
 
-        async def attempt(p: ModelProfile) -> tuple[LLMResponse, Usage]:
+        async def attempt(p: ModelProfile, reservation: Reservation) -> tuple[LLMResponse, Usage]:
             started = self._monotonic()
             timeout = min(request.limits.timeout_seconds, p.timeout_seconds)
-            admitted = await self._begin_observed(p, request)
+            admitted = await self._prepare_observed(p, request)
+            await self._verify_model_dispatch(request, p, reservation)
             call = TransportCall(request_id=request.request_id, profile=p, messages=messages, max_output_tokens=request.limits.max_output_tokens,
                                  timeout_seconds=timeout, response_schema=schema, tool_definitions=tools, traceparent=request.traceparent,
                                  managed_versions=admitted.managed_versions if admitted is not None else None)
@@ -308,7 +363,7 @@ class GovernedLLMGateway:
             if schema is not None:
                 self._validate_output(schema, resp.output)
 
-        return await self._governed("chat", request.budget_scope, profiles, tokens, request.limits.max_output_tokens, attempt, validate)
+        return await self._governed("chat", request.budget_scope, profiles, tokens, request.limits.max_output_tokens, attempt, validate, request=request)
 
     @staticmethod
     def _validate_output(schema: object, output: object) -> None:
@@ -320,7 +375,8 @@ class GovernedLLMGateway:
             raise InvalidProviderOutput("structured output does not match the response schema") from None  # never echo the provider's value
 
     async def _governed(self, kind: str, scope: str, profiles: list[ModelProfile], in_tokens: int, max_out: int,
-                        attempt: Callable[[ModelProfile], Awaitable[tuple[R, Usage]]], validate: Callable[[R], None] = lambda _: None) -> R:
+                        attempt: Callable[[ModelProfile, Reservation], Awaitable[tuple[R, Usage]]], validate: Callable[[R], None] = lambda _: None,
+                        *, request: LLMRequest | None = None) -> R:
         last: LLMError | None = None
         tried = profiles[0]
         with _tracer.start_as_current_span(f"llm.{kind}", record_exception=False, set_status_on_exception=False) as span:
@@ -328,13 +384,16 @@ class GovernedLLMGateway:
             attempts = 0
             try:
                 for index, profile in enumerate(profiles):
-                    max_attempts = self._policy.retry_max_attempts if profile.retry_class is RetryClass.BOUNDED else 1
+                    max_attempts = (
+                        self._policy.retry_max_attempts
+                        if profile.retry_class is RetryClass.BOUNDED and (request is None or request.allow_transport_retry) else 1
+                    )
                     for n in range(1, max_attempts + 1):
                         if not self._breaker.allow(profile.id):
                             last = last or CircuitOpen("circuit is open for this profile")  # a real earlier failure stays the reported cause
                             break
                         try:
-                            reservation = await self._reserve(scope, profile, in_tokens, max_out)
+                            reservation = await self._reserve(scope, profile, in_tokens, max_out, request=request)
                         except LLMError:
                             self._breaker.release_probe(profile.id)
                             if index > 0 and last is not None:
@@ -347,13 +406,14 @@ class GovernedLLMGateway:
                         attempts += 1
                         error: LLMError
                         try:
-                            response, usage = await attempt(profile)
+                            response, usage = await attempt(profile, reservation)
                         except TimeoutError:
                             error = ProviderTimeout("provider call exceeded its deadline", possibly_billed=self._conservative_usage_on_error())
                         except LLMError as exc:
                             error = exc
-                        except asyncio.CancelledError:
-                            await self._finish_unknown(reservation, self._conservative_usage_on_error())
+                        except asyncio.CancelledError as cancelled:
+                            await self._finish_unknown(reservation, not isinstance(cancelled, _PreDispatchCancelled)
+                                                       and self._conservative_usage_on_error())
                             self._breaker.release_probe(profile.id)
                             raise
                         except Exception as exc:  # a transport that did not map its failure: never leak its text, treat as unavailability
@@ -398,10 +458,28 @@ class GovernedLLMGateway:
                 self._record(span, tried, exc.code.value, None, started, attempts)
                 raise
 
-    async def _reserve(self, scope: str, profile: ModelProfile, in_tokens: int, max_out: int) -> Reservation:
+    async def _reserve(self, scope: str, profile: ModelProfile, in_tokens: int, max_out: int, *, request: LLMRequest | None = None) -> Reservation:
         cost = worst_case_cost(profile.cost_rates, in_tokens, max_out)
-        return await self._ledger.reserve(scope, tokens=in_tokens + max_out, cost=cost,
-                                          currency=profile.cost_rates.currency if profile.cost_rates else None)
+        currency = profile.cost_rates.currency if profile.cost_rates else None
+        if isinstance(self._ledger, RequestBoundBudgetLedgerPort):
+            if not isinstance(self._ledger, DispatchCheckedBudgetLedgerPort):
+                raise BudgetUnenforceable("this model budget requires dispatch verification")
+            if request is None:
+                raise BudgetNotEstablished("this model budget requires a bound completion request")
+            return await self._ledger.reserve_model_request(request, profile, tokens=in_tokens + max_out, cost=cost, currency=currency)
+        return await self._ledger.reserve(scope, tokens=in_tokens + max_out, cost=cost, currency=currency)
+
+    async def _verify_model_dispatch(self, request: LLMRequest, profile: ModelProfile, reservation: Reservation) -> None:
+        if isinstance(self._ledger, DispatchCheckedBudgetLedgerPort):
+            try:
+                await self._ledger.verify_model_dispatch(request, profile, reservation)
+            except asyncio.CancelledError:
+                raise _PreDispatchCancelled() from None
+            except BudgetNotEstablished:
+                raise BudgetNotEstablished("model dispatch was not authorized") from None
+            except Exception:
+                raise BudgetUnenforceable("model dispatch verification was unavailable") from None
+            self._revalidate_exact_profile(profile, request)
 
     def _conservative_usage_on_error(self) -> bool:
         """Transport-only capability: a lost response/cancellation can conceal provider spend. Test doubles do not opt in."""
@@ -463,7 +541,7 @@ class GovernedLLMGateway:
             raise CircuitOpen("circuit is open for this profile")
         started = self._monotonic()
         try:
-            reservation = await self._reserve(request.budget_scope, profile, prep.tokens, request.limits.max_output_tokens)
+            reservation = await self._reserve(request.budget_scope, profile, prep.tokens, request.limits.max_output_tokens, request=request)
         except BaseException:
             self._breaker.release_probe(profile.id)
             raise
@@ -471,7 +549,7 @@ class GovernedLLMGateway:
         settled, received, ended, verdict = False, False, False, False
         provider_time = 0.0
         outcome = "OK"
-        possibly_billed = self._conservative_usage_on_error()
+        possibly_billed = not request.require_exact_profile and self._conservative_usage_on_error()
         iterator: AsyncIterator[StreamChunk] | None = None
         admitted: ObservedAdmissionCall | None = None
         buffered: list[StreamChunk] = []
@@ -483,11 +561,13 @@ class GovernedLLMGateway:
         try:
             if profile.identity_mode is ProfileIdentityMode.FLASH_OBSERVED and buffer_limit < 1:
                 raise GatewayUnconfigured("observed streaming requires a bounded transport")
-            admitted = await self._begin_observed(profile, request)
+            admitted = await self._prepare_observed(profile, request)
+            await self._verify_model_dispatch(request, profile, reservation)
             call = TransportCall(request_id=request.request_id, profile=profile, messages=prep.messages,
                                  max_output_tokens=request.limits.max_output_tokens, timeout_seconds=timeout,
                                  tool_definitions=prep.tools, traceparent=request.traceparent,
                                  managed_versions=admitted.managed_versions if admitted is not None else None)
+            possibly_billed = self._conservative_usage_on_error()
             iterator = self._transport.stream(call).__aiter__()
             while True:
                 remaining = timeout - provider_time
@@ -511,7 +591,10 @@ class GovernedLLMGateway:
                                 or chunk.provider_request_ref != observation.provider_request_ref):
                             raise ObservedIdentityInvalid()
                     else:
-                        chunk = StreamEnd(_identity(profile), chunk.finish_reason, chunk.usage, chunk.provider_request_ref)
+                        identity = _identity(profile)
+                        if request.require_exact_profile and chunk.identity is not None and chunk.identity != identity:
+                            raise InvalidProviderOutput("provider stream reported a different model profile", possibly_billed=True)
+                        chunk = StreamEnd(identity, chunk.finish_reason, chunk.usage, chunk.provider_request_ref)
                     settled = True  # decided before the await: a cancellation inside it must not trigger a second settlement
                     await self._settle_quietly(reservation, chunk.usage.total, self._cost(profile, chunk.usage))
                     self._breaker.success(profile.id)

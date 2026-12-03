@@ -22,9 +22,9 @@ createProject, updateProjectMetadata, createEpic, createTask (ADR-012), register
 
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §4 Increment 4
 - `docs/architecture/AI_RES_Public_API_v1.3.yaml` — POST/PATCH операции кроме 202-операций
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §3, §5; Дополнение v1.7
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §3, §5; Дополнение v1.7
 - `docs/architecture/AI_RES_PostgreSQL_Physical_Model_and_Transactions_v1.2.md` — §8 Транзакционные алгоритмы (TX-01, TX-02)
-- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.4.md` — §8
+- `docs/architecture/AI_RES_Operation_WorkerRun_Event_Model_v1.5.md` — §8
 - `docs/architecture/AI_RES_Requirements_Lifecycle_v2.7.md` — §13, §14, §16
 - `docs/architecture/AI_RES_Source_and_Context_Lifecycle_v1.3.md` — §5, §13 (upload безопасность)
 - `docs/architecture/AI_RES_Operation_and_Readiness_Gate_Architecture_Decision_v1.6.md` — Дополнение v1.2

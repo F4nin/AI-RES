@@ -10,11 +10,34 @@ from ai_res.modules.iam.platform_credentials import PlatformAction
 from ai_res.modules.operations.cancellation import request_cancellation
 from ai_res.modules.operations.execution_authority import OperationAssignments, assigned_input_digest
 from ai_res.modules.operations.repository import OperationRepository
-from ai_res.orchestration.contracts import MANAGER_INTAKE_WORKFLOW, workflow_id_for
+from ai_res.orchestration.contracts import CONTRACT_VERSION, MANAGER_INTAKE_WORKFLOW, PLAN_WORKFLOW_CONTRACT_VERSION, workflow_id_for
 
 from .test_repositories import ORG_A, ORG_B, PRJ_A, PRJ_B, engine_for, new_operation, spec, world  # noqa: F401
 
 pytestmark = pytest.mark.postgres
+
+
+async def test_start_input_resolves_major_from_exact_tenant_assignment(world, engine_for):  # noqa: F811
+    api = create_session_factory(engine_for("ai_res_api"))
+    operation = new_operation()
+    async with UnitOfWork(api) as uow:
+        await uow.with_tenant(ORG_A, PRJ_A)
+        await OperationRepository(uow.session).create(operation, spec())
+        bindings = OperationAssignments(uow.session)
+        request = await bindings.register(
+            operation.id, namespace="blue", actions=frozenset({PlatformAction.ACKNOWLEDGE_START}),
+            contract_version=PLAN_WORKFLOW_CONTRACT_VERSION,
+        )
+        locator = replace(request, contract_version=CONTRACT_VERSION)
+        assert await bindings.start_input(locator, namespace="blue", operation_type="PLAN_EXECUTION") == request
+        assert await bindings.start_input(locator, namespace="red", operation_type="PLAN_EXECUTION") is None
+        assert await bindings.start_input(locator, namespace="blue", operation_type="MANAGER_MESSAGE") is None
+        assert await bindings.start_input(
+            replace(locator, assignment_id=str(uuid4())), namespace="blue", operation_type="PLAN_EXECUTION",
+        ) is None
+    async with UnitOfWork(api) as uow:
+        await uow.with_tenant(ORG_B, PRJ_B)
+        assert await OperationAssignments(uow.session).start_input(locator, namespace="blue", operation_type="PLAN_EXECUTION") is None
 
 
 async def test_platform_resolves_only_server_owned_binding_and_actions(world, engine_for):  # noqa: F811
@@ -163,9 +186,9 @@ async def test_reconcile_closed_workflow_from_accepted_exact_binding(world, engi
         ).fetchone() == (1,)
 
 
-@pytest.mark.parametrize("operation_type", ["MANAGER_MESSAGE", "PLAN_EXECUTION"])
+@pytest.mark.parametrize(("operation_type", "major"), [("MANAGER_MESSAGE", 1), ("PLAN_EXECUTION", 1), ("PLAN_EXECUTION", 2)])
 @pytest.mark.parametrize("authority", ["current", "revoked_during_observation", "missing_cancel_action"])
-async def test_reconcile_confirmed_cancellation_before_ack(world, engine_for, operation_type, authority):  # noqa: F811
+async def test_reconcile_confirmed_cancellation_before_ack(world, engine_for, operation_type, major, authority):  # noqa: F811
     from sqlalchemy import text
 
     from ai_res.application.reconcile_operations import reconcile_bound_start_page
@@ -178,7 +201,7 @@ async def test_reconcile_confirmed_cancellation_before_ack(world, engine_for, op
         await OperationRepository(uow.session).create(operation, spec())
         assignments = OperationAssignments(uow.session)
         action = PlatformAction.ACKNOWLEDGE_START if authority == "missing_cancel_action" else PlatformAction.CONFIRM_CANCELLATION
-        request = await assignments.register(operation.id, namespace="isolated-test", actions=frozenset({action}))
+        request = await assignments.register(operation.id, namespace="isolated-test", actions=frozenset({action}), contract_version=major)
         assignment, run = UUID(request.assignment_id), uuid4()
         assert await assignments.bind_run(assignment, operation.id, run)
         pending = await request_cancellation(uow.session, operation.id, actor_id=uuid4(), correlation_id=operation.correlation_id)
@@ -190,6 +213,7 @@ async def test_reconcile_confirmed_cancellation_before_ack(world, engine_for, op
 
         async def observe(self, binding):
             assert (binding.assignment_id, binding.workflow_run_id) == (assignment, run)
+            assert binding.workflow_contract_version == major
             if self.revoke:
                 async with UnitOfWork(factory) as uow:
                     await uow.with_tenant(ORG_A, PRJ_A)

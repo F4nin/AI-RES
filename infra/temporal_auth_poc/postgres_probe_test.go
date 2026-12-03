@@ -3,22 +3,46 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pborman/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	shardpb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/activityissuance"
 	"go.temporal.io/server/common/auth"
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/membership/static"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/service/history/api/consultationactivity"
 	"go.temporal.io/server/temporal"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
 // This entry point is available only in a test binary and accepts only the disposable fixture profile.
@@ -54,11 +78,7 @@ func TestServeNativePostgresProbe(t *testing.T) {
 	if networked {
 		privateFixtureIP(t, "postgres")
 		privateFixtureIP(t, "platform-api")
-		hosts := make(map[primitives.ServiceName]static.Hosts, len(cfg.Services))
-		for name, service := range cfg.Services {
-			address := net.JoinHostPort(service.RPC.BindOnIP, strconv.Itoa(service.RPC.GRPCPort))
-			hosts[primitives.ServiceName(name)] = static.SingleLocalHost(address)
-		}
+		hosts := fixtureHosts(cfg)
 		options := []temporal.ServerOption{temporal.WithStaticHosts(hosts)}
 		if os.Getenv("G02_PROBE_PAGINATE_HISTORY") == "1" {
 			options = append(options, temporal.WithDynamicConfigClient(dynamicconfig.StaticClient{
@@ -66,7 +86,12 @@ func TestServeNativePostgresProbe(t *testing.T) {
 				dynamicconfig.HistoryMaxPageSize.Key():     1,
 			}))
 		}
-		if err := serveNativeProbeWith(cfg, root, true, "https://platform-api:8443", options...); err != nil {
+		var check func(context.Context, []byte, activityissuance.Start) bool
+		handoff := os.Getenv("G02_PROBE_HANDOFF") == "1"
+		if handoff || os.Getenv("G02_PROBE_CONSULTATION") == "1" {
+			check = historyProbe(t, cfg, root, hosts, handoff)
+		}
+		if err := serveNativeProbeWith(cfg, root, true, "https://platform-api:8443", check, options...); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -85,6 +110,382 @@ func TestServeNativePostgresProbe(t *testing.T) {
 	if err := serveNativeProbe(cfg, root, true); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func fixtureHosts(cfg *config.Config) map[primitives.ServiceName]static.Hosts {
+	hosts := make(map[primitives.ServiceName]static.Hosts, len(cfg.Services))
+	for name, service := range cfg.Services {
+		address := net.JoinHostPort(service.RPC.BindOnIP, strconv.Itoa(service.RPC.GRPCPort))
+		hosts[primitives.ServiceName(name)] = static.SingleLocalHost(address)
+	}
+	return hosts
+}
+
+const fixturePeerIP = "127.0.0.2"
+
+// TestServeNativeHistoryPeer runs in a separate OS process of the same
+// disposable fixture. Only the History listener is started.
+func TestServeNativeHistoryPeer(t *testing.T) {
+	if os.Getenv("G02_NATIVE_HISTORY_PEER") != "1" {
+		t.Skip("started explicitly by the networked HANDOFF fixture")
+	}
+	root := os.Getenv("G02_NATIVE_POSTGRES_FIXTURE_DIR")
+	if root != "/native" || os.Getenv("G02_NATIVE_COMPOSE_CANDIDATE") != "1" ||
+		os.Getenv("G02_NATIVE_COMPOSE_NETWORK") != "1" || os.Getenv("G02_PROBE_HANDOFF") != "1" {
+		t.Fatal("History peer requires the isolated HANDOFF candidate")
+	}
+	cfg, err := config.LoadConfig("poc", root, "")
+	if err != nil {
+		t.Fatal("invalid History peer configuration")
+	}
+	if err := validateBoundPostgresProbe(cfg, true, privateFixtureIP(t, "temporal-workflow")); err != nil {
+		t.Fatal(err)
+	}
+	privateFixtureIP(t, "postgres")
+	history := cfg.Services["history"]
+	history.RPC.BindOnIP = fixturePeerIP
+	cfg.Services["history"] = history
+	server, err := temporal.NewServer(
+		temporal.WithConfig(cfg), temporal.ForServices([]string{"history"}),
+		temporal.WithStaticHosts(fixtureHosts(cfg)), temporal.WithLogger(log.NewNoopLogger()),
+		temporal.WithDynamicConfigClient(dynamicconfig.StaticClient{
+			dynamicconfig.AcquireShardInterval.Key(): time.Hour,
+		}),
+		temporal.InterruptOn(temporal.InterruptCh()),
+	)
+	if err != nil || server.Start() != nil {
+		t.Fatal("could not serve the isolated History peer")
+	}
+}
+
+// Test the new path only in the isolated native probe, using the existing
+// internode certificate and History listener.
+func historyProbe(t *testing.T, cfg *config.Config, root string, hosts map[primitives.ServiceName]static.Hosts, handoff bool) func(context.Context, []byte, activityissuance.Start) bool {
+	t.Helper()
+	internode := cfg.Global.TLS.Internode
+	pair, err := tls.LoadX509KeyPair(internode.Server.CertFile, internode.Server.KeyFile)
+	if err != nil {
+		t.Fatal("could not load fixture internode identity")
+	}
+	ca, err := os.ReadFile(internode.Client.RootCAFiles[0])
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("could not load fixture internode CA")
+	}
+	history := cfg.Services["history"].RPC
+	address := net.JoinHostPort(history.BindOnIP, strconv.Itoa(history.GRPCPort))
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: internode.Client.ServerName,
+		Certificates: []tls.Certificate{pair},
+	}
+	connect := func(target string) historyservice.HistoryServiceClient {
+		connection, err := grpc.NewClient(target, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+		if err != nil {
+			t.Fatal("could not initialize fixture History client")
+		}
+		t.Cleanup(func() { _ = connection.Close() })
+		return historyservice.NewHistoryServiceClient(connection)
+	}
+	client := connect(address)
+	if !handoff {
+		return func(ctx context.Context, raw []byte, start activityissuance.Start) bool {
+			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			_, ok := checkIssuedConsultationActivity(t, ctx, client, raw, start)
+			return ok
+		}
+	}
+	peerAddress := net.JoinHostPort(fixturePeerIP, strconv.Itoa(history.GRPCPort))
+	peer := connect(peerAddress)
+	startPeer := func() (func(), error) { return startHistoryPeer(t, peer, peerAddress) }
+	stopPeer, err := startPeer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var usePeer atomic.Bool
+	primaryHost := membership.NewHostInfoFromAddress(address)
+	peerHost := membership.NewHostInfoFromAddress(peerAddress)
+	historyHosts := hosts[primitives.HistoryService]
+	historyHosts.ProbeLookup = func() membership.HostInfo {
+		if usePeer.Load() {
+			return peerHost
+		}
+		return primaryHost
+	}
+	hosts[primitives.HistoryService] = historyHosts
+	var verifyGeneration sync.Once
+	var generationErr error
+	return func(ctx context.Context, raw []byte, start activityissuance.Start) bool {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		attempt, ok := checkIssuedConsultationActivity(t, ctx, client, raw, start)
+		if !ok {
+			return false
+		}
+		verifyGeneration.Do(func() {
+			generationErr = checkConsultationAfterShardClose(ctx, client, client, attempt, cfg.Persistence.NumHistoryShards, address, address)
+			if generationErr != nil {
+				return
+			}
+			generationErr = checkConsultationAfterShardClose(ctx, client, peer, attempt, cfg.Persistence.NumHistoryShards, address, peerAddress)
+			if generationErr != nil {
+				return
+			}
+			shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, cfg.Persistence.NumHistoryShards)
+			if _, err := peer.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+				generationErr = fmt.Errorf("unload peer before returning the shard: %w", err)
+				return
+			}
+			if _, err := client.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+				generationErr = fmt.Errorf("unload stale primary shard after peer check: %w", err)
+				return
+			}
+			if active, err := consultationactivity.ObserveOnHistory(ctx, client, attempt, 0); err != nil || !active {
+				generationErr = fmt.Errorf("primary did not recover the exact attempt (active %t, error %v)", active, err)
+				return
+			}
+			go func() {
+				if err := exerciseFrontendHistoryRoute(
+					t.Context(), root, client, peer, attempt, shardID, &usePeer, stopPeer, startPeer,
+				); err != nil && t.Context().Err() == nil {
+					t.Errorf("isolated Frontend History routing check failed: %v", err)
+				}
+			}()
+		})
+		if generationErr != nil {
+			t.Errorf("History shard close consultation check failed: %v", generationErr)
+			return false
+		}
+		return true
+	}
+}
+
+func checkIssuedConsultationActivity(
+	t *testing.T, ctx context.Context, client historyservice.HistoryServiceClient, raw []byte, start activityissuance.Start,
+) (consultationactivity.Attempt, bool) {
+	t.Helper()
+	facts, err := tasktoken.NewSerializer().Deserialize(raw)
+	if err != nil {
+		t.Error("could not resolve native start identity")
+		return consultationactivity.Attempt{}, false
+	}
+	attempt := consultationactivity.Attempt{
+		Workflow:         definition.NewWorkflowKey(facts.GetNamespaceId(), facts.GetWorkflowId(), facts.GetRunId()),
+		WorkerRunID:      strings.TrimPrefix(facts.GetActivityId(), workerActivityPrefix),
+		ScheduledEventID: facts.GetScheduledEventId(), Number: facts.GetAttempt(), StartRequestID: start.RequestID, Stamp: start.Stamp,
+	}
+	active, err := consultationactivity.ObserveOnHistory(ctx, client, attempt, 0)
+	if err != nil || !active {
+		t.Errorf("History did not recognize the exact issued start (active %t, error %v)", active, err)
+		return consultationactivity.Attempt{}, false
+	}
+	other := attempt
+	other.StartRequestID = uuid.New()
+	active, err = consultationactivity.ObserveOnHistory(ctx, client, other, 0)
+	if err != nil || active {
+		t.Errorf("History did not reject a different start (active %t, error %v)", active, err)
+		return consultationactivity.Attempt{}, false
+	}
+	active, err = consultationactivity.ObserveOnHistory(ctx, client, attempt, time.Minute)
+	if err != nil || active {
+		t.Errorf("History did not reject an insufficient timer window (active %t, error %v)", active, err)
+		return consultationactivity.Attempt{}, false
+	}
+	return attempt, true
+}
+
+// The Backend fixture can signal route changes and a restart with fixed files.
+// It supplies neither an address nor credentials via the control seam.
+func exerciseFrontendHistoryRoute(
+	ctx context.Context, root string, primary, peer historyservice.HistoryServiceClient,
+	attempt consultationactivity.Attempt, shardID int32, usePeer *atomic.Bool,
+	stopPeer func(), startPeer func() (func(), error),
+) error {
+	defer func() { stopPeer() }()
+	wait := func(name string) error {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(filepath.Join(root, name)); err == nil {
+				return nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	acquire := func(client historyservice.HistoryServiceClient, routeToPeer bool) error {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := client.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+			return err
+		}
+		// Once the new route is visible, no fixture action can close the
+		// target before its persisted range becomes observable.
+		usePeer.Store(routeToPeer)
+		active, err := consultationactivity.ObserveOnHistory(ctx, client, attempt, 0)
+		if err != nil || !active {
+			return fmt.Errorf("expected a live attempt after transfer (active %t, error %v)", active, err)
+		}
+		return nil
+	}
+	if err := wait("consultation-use-peer"); err != nil {
+		return err
+	}
+	defer usePeer.Store(false)
+	if err := acquire(peer, true); err != nil {
+		return err
+	}
+	if err := wait("consultation-stop-peer"); err != nil {
+		return err
+	}
+	stopPeer()
+	if err := os.WriteFile("/history-control/peer-stopped", nil, 0o600); err != nil {
+		return fmt.Errorf("acknowledge stopped History peer: %w", err)
+	}
+	// Keep the same address published while its process is gone. The
+	// Backend must observe a failed call before the fixture can restart it.
+	if err := wait("consultation-start-peer"); err != nil {
+		return err
+	}
+	replacementStop, err := startPeer()
+	if err != nil {
+		return err
+	}
+	stopPeer = replacementStop
+	if err := wait("consultation-use-primary"); err != nil {
+		return err
+	}
+	return acquire(primary, false)
+}
+
+func startHistoryPeer(t *testing.T, peer historyservice.HistoryServiceClient, address string) (func(), error) {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("resolve the isolated History peer binary: %w", err)
+	}
+	cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestServeNativeHistoryPeer$")
+	cmd.Env = append(os.Environ(), "G02_NATIVE_HISTORY_PEER=1")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start the isolated History peer: %w", err)
+	}
+	stop := sync.OnceFunc(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	t.Cleanup(stop)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		readCtx, done := context.WithTimeout(ctx, 200*time.Millisecond)
+		reply, err := peer.GetShard(readCtx, &historyservice.GetShardRequest{ShardId: 1}, grpc.WaitForReady(true))
+		done()
+		if err == nil && strings.HasPrefix(reply.GetShardInfo().GetOwner(), address+"-") {
+			return stop, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stop()
+	return nil, errors.New("isolated History peer did not acquire its initial shard")
+}
+
+// Exercise the native range check with real PostgreSQL persistence. This runs
+// before the first Worker token leaves the disposable HANDOFF probe.
+func checkConsultationAfterShardClose(
+	ctx context.Context, primary, target historyservice.HistoryServiceClient, attempt consultationactivity.Attempt,
+	shardCount int32, primaryAddress, targetAddress string,
+) error {
+	shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, shardCount)
+	readShard := func(client historyservice.HistoryServiceClient) (*shardpb.ShardInfo, error) {
+		reply, err := client.GetShard(ctx, &historyservice.GetShardRequest{ShardId: shardID})
+		if err != nil {
+			return nil, err
+		}
+		info := reply.GetShardInfo()
+		if info.GetShardId() != shardID || info.GetRangeId() <= 0 {
+			return nil, errors.New("History did not return the exact persisted shard range")
+		}
+		return info, nil
+	}
+	describe := &workflowservice.DescribeWorkflowExecutionRequest{Execution: &commonpb.WorkflowExecution{
+		WorkflowId: attempt.Workflow.WorkflowID, RunId: attempt.Workflow.RunID,
+	}}
+	observe := func(client historyservice.HistoryServiceClient, windowID string, duration time.Duration, wantActive bool) error {
+		call := consultationactivity.WithFrontendObservation(ctx, consultationactivity.FrontendObservation{
+			WorkerRunID: attempt.WorkerRunID, ScheduledEventID: attempt.ScheduledEventID,
+			Number: attempt.Number, StartRequestID: attempt.StartRequestID, Stamp: attempt.Stamp,
+			Remaining: duration, Window: consultationactivity.Window{ID: windowID, Receipt: strings.Repeat("a", 64)},
+		})
+		response, routed, err := consultationactivity.ForwardFrontendObservation(call, client, attempt.Workflow.NamespaceID, describe)
+		if err != nil {
+			return err
+		}
+		if !routed || !consultationactivity.IsFrontendDecision(response) ||
+			(response.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING) != wantActive {
+			return fmt.Errorf("expected active=%t for native consultation observation", wantActive)
+		}
+		return nil
+	}
+
+	before, err := readShard(primary)
+	if err != nil || !strings.HasPrefix(before.GetOwner(), primaryAddress+"-") {
+		return fmt.Errorf("primary did not own the original persisted range (error %v)", err)
+	}
+	const duration = 5 * time.Second
+	windowDeadline := time.Now().Add(duration)
+	oldWindow := uuid.New()
+	if err := observe(primary, oldWindow, duration, true); err != nil {
+		return fmt.Errorf("open on the original range: %w", err)
+	}
+	if current, err := readShard(primary); err != nil || current.GetRangeId() != before.GetRangeId() {
+		return fmt.Errorf("range changed during opening (error %v)", err)
+	}
+	// The peer booted first and can still cache its old range. Drop that
+	// context so its next observation acquires a new persisted range.
+	if _, err := target.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+		return fmt.Errorf("unload the target shard context: %w", err)
+	}
+
+	// Opening a different window must load the same live Activity on the
+	// reacquired shard. An RPC failure or terminal Activity cannot pass.
+	freshWindow := uuid.New()
+	if err := observe(target, freshWindow, duration, true); err != nil {
+		return fmt.Errorf("open on the reacquired shard: %w", err)
+	}
+	after, err := readShard(target)
+	if err != nil || after.GetRangeId() <= before.GetRangeId() || !strings.HasPrefix(after.GetOwner(), targetAddress+"-") {
+		return fmt.Errorf("target did not acquire a newer persisted shard range (error %v)", err)
+	}
+	if primaryAddress != targetAddress {
+		// Still able to reach the original process directly with the
+		// unexpired window. Ownership loss must be explicit, not a
+		// generic transport error or an expired-window rejection.
+		err := observe(primary, oldWindow, 0, false)
+		var lost *serviceerror.ShardOwnershipLost
+		if !errors.As(serviceerror.FromStatus(status.Convert(err)), &lost) {
+			return fmt.Errorf("former owner did not report persisted ownership loss (error %v)", err)
+		}
+	}
+	if err := observe(target, oldWindow, 0, false); err != nil {
+		return fmt.Errorf("reject the old window: %w", err)
+	}
+	if err := observe(target, freshWindow, 0, true); err != nil {
+		return fmt.Errorf("confirm the fresh window: %w", err)
+	}
+	if !time.Now().Before(windowDeadline) {
+		return errors.New("test exceeded the original window and did not prove range isolation")
+	}
+	return nil
 }
 
 func privateFixtureIP(t *testing.T, name string) string {

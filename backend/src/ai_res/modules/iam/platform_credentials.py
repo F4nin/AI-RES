@@ -15,12 +15,22 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from ai_res.modules.iam.service_tokens import _unique
 from ai_res.platform.clock import utc_now
 from ai_res.platform.ports import ServiceName
+from ai_res.platform.worker_runtime_contract import (
+    WORKER_CHECKPOINT_ACTIONS as WORKER_CHECKPOINT_ACTIONS,
+)
+from ai_res.platform.worker_runtime_contract import (
+    WorkerPlatformAction as WorkerPlatformAction,
+)
+from ai_res.platform.worker_runtime_contract import (
+    WorkerPlatformRequest as WorkerPlatformRequest,
+)
 
 _PREFIX = "ar2"
 _DOMAIN = b"ai-res-platform-request-v2\x00"
 _AUDIENCE = "PLATFORM_API"
 _AUTH_CONTROL_AUDIENCE = "PLATFORM_AUTH_CONTROL"
 _DELIVERY_AUDIENCE = "BACKEND_ASSIGNED_DELIVERY"
+_WORKER_AUDIENCE = "WORKER_PLATFORM_API"
 _CLAIMS = frozenset({"iss", "aud", "iat", "exp", "nonce", "action", "method", "path", "bodySha256"})
 
 
@@ -31,6 +41,16 @@ class PlatformAction(StrEnum):
     READ_MANAGER_INPUT = "manager.read_input"
     RECORD_MANAGER_DRAFT = "manager.record_draft"
     MATERIALIZE_PLAN_TASKS = "plan.materialize_tasks"
+    READ_WORKER_DISPATCH = "plan.read_worker_dispatch"
+    RECORD_WORKER_READINESS = "plan.record_worker_readiness"
+    READ_WORKER_READINESS_INPUT = "plan.read_worker_readiness_input"
+    READ_COORDINATION_REQUEST = "manager.read_coordination_request"
+    RECORD_COORDINATION_DECISION = "manager.record_coordination_decision"
+    READ_COORDINATION_EVENT = "manager.read_coordination_event"
+    READ_WORKER_RESULT_RECEIPT = "manager.read_worker_result_receipt"
+    READ_WORKER_RESULT_REVIEW = "manager.read_worker_result_review"
+    RECORD_WORKER_RESULT_REVIEW = "manager.record_worker_result_review"
+    RECORD_QA_RESULT_REVIEW = "manager.record_qa_result_review"
 
 
 _ROUTE = {
@@ -40,6 +60,16 @@ _ROUTE = {
     PlatformAction.READ_MANAGER_INPUT: (3, "manager-input"),
     PlatformAction.RECORD_MANAGER_DRAFT: (3, "manager-draft"),
     PlatformAction.MATERIALIZE_PLAN_TASKS: (3, "plan-tasks"),
+    PlatformAction.READ_WORKER_DISPATCH: (4, "worker-dispatch"),
+    PlatformAction.RECORD_WORKER_READINESS: (4, "worker-readiness-decision"),
+    PlatformAction.READ_WORKER_READINESS_INPUT: (4, "worker-readiness-input"),
+    PlatformAction.READ_COORDINATION_REQUEST: (4, "worker-coordination-request"),
+    PlatformAction.RECORD_COORDINATION_DECISION: (4, "worker-coordination-decision"),
+    PlatformAction.READ_COORDINATION_EVENT: (4, "worker-coordination-event"),
+    PlatformAction.READ_WORKER_RESULT_RECEIPT: (4, "worker-result-receipt"),
+    PlatformAction.READ_WORKER_RESULT_REVIEW: (4, "worker-result-review-input"),
+    PlatformAction.RECORD_WORKER_RESULT_REVIEW: (4, "worker-result-review-decision"),
+    PlatformAction.RECORD_QA_RESULT_REVIEW: (4, "qa-result-review-decision"),
 }
 
 
@@ -68,9 +98,15 @@ class PlatformRequest:
 
 class AuthControlAction(StrEnum):
     AUTHORIZE_START = "authorize-start"
+    AUTHORIZE_WORKER_SCHEDULE = "authorize-worker-schedule"
+    REGISTER_WORKER_ACTIVITY = "register-worker-activity"
+    CHECK_WORKER_ACTIVITY_REPLY = "check-worker-activity-reply"
     AUTHORIZE_RECONCILIATION_DESCRIBE = "authorize-reconciliation-describe"
     AUTHORIZE_BOUND_STATUS = "authorize-bound-status"
     AUTHORIZE_BOUND_CANCEL = "authorize-bound-cancel"
+    AUTHORIZE_HANDOFF_SOURCE_STOP = "authorize-handoff-source-stop"
+    AUTHORIZE_PLAN_DISPATCH_WAKE = "authorize-plan-dispatch-wake"
+    AUTHORIZE_PLAN_COORDINATION_NOTICE = "authorize-plan-coordination-notice"
     REGISTER_TASK = "register-task"
     CHECK_TASK = "check-task"
     WORKFLOW_TASK_CONTEXT = "workflow-task-context"
@@ -121,6 +157,16 @@ class VerifiedPlatformCredential:
     expires_at: datetime
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class VerifiedWorkerAttemptCredential(VerifiedPlatformCredential):
+    task_token_digest: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class VerifiedWorkerReadInputCredential(VerifiedWorkerAttemptCredential):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class PlatformCredentialLimits:
     max_ttl: timedelta
@@ -146,7 +192,7 @@ def _decode(encoded: str) -> bytes:
     return data
 
 
-type RequestToSign = PlatformRequest | AuthControlRequest | AssignedDeliveryRequest
+type RequestToSign = PlatformRequest | AuthControlRequest | AssignedDeliveryRequest | WorkerPlatformRequest
 
 
 def _bound_claims(request: RequestToSign) -> dict[str, str]:
@@ -192,14 +238,39 @@ class AssignedDeliveryCredentialIssuer(_RequestSigner):
         return self._issue(request, ttl, ServiceName.OUTBOX_DISPATCHER, _DELIVERY_AUDIENCE, {})
 
 
+class WorkerPlatformCredentialIssuer(_RequestSigner):
+    def issue(
+        self, request: WorkerPlatformRequest, *, assignment_id: UUID, ttl: timedelta, task_token_digest: bytes | None = None,
+    ) -> str:
+        if request.action is WorkerPlatformAction.READ_INPUT:
+            return self._issue_attempt(request, assignment_id, ttl, task_token_digest)
+        if task_token_digest is not None:
+            raise ValueError("Worker attempt proof is limited to the input action")
+        return self._issue(request, ttl, ServiceName.WORKER_RUNTIME, _WORKER_AUDIENCE, {"assignmentId": str(assignment_id)})
+
+    def issue_bound(self, request: WorkerPlatformRequest, *, assignment_id: UUID, ttl: timedelta, task_token_digest: bytes) -> str:
+        return self._issue_attempt(request, assignment_id, ttl, task_token_digest)
+
+    def _issue_attempt(self, request: WorkerPlatformRequest, assignment_id: UUID, ttl: timedelta, task_token_digest: bytes | None) -> str:
+        if not isinstance(task_token_digest, bytes) or len(task_token_digest) != 32:
+            raise ValueError("Worker action requires a SHA-256 attempt proof")
+        extra = {"assignmentId": str(assignment_id), "taskTokenSha256": task_token_digest.hex()}
+        return self._issue(request, ttl, ServiceName.WORKER_RUNTIME, _WORKER_AUDIENCE, extra)
+
+
 class PlatformCredentialVerifier:
     def __init__(
         self, keys: Sequence[Ed25519PublicKey], limits: PlatformCredentialLimits,
         *, auth_control_keys: Sequence[Ed25519PublicKey] = (), delivery_keys: Sequence[Ed25519PublicKey] = (),
+        worker_keys: Sequence[Ed25519PublicKey] = (),
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._keys, self._auth_control_keys = tuple(keys), tuple(auth_control_keys)
         self._delivery_keys = tuple(delivery_keys)
+        self._worker_keys = tuple(worker_keys)
+        other_keys = {key.public_bytes_raw() for key in (*self._keys, *self._auth_control_keys, *self._delivery_keys)}
+        if any(key.public_bytes_raw() in other_keys for key in self._worker_keys):
+            raise ValueError("Worker Platform verification keys require a separate identity")
         self._limits, self._clock = limits, clock
 
     def matches_transport(
@@ -239,6 +310,34 @@ class PlatformCredentialVerifier:
             return None
         return VerifiedAuthControlCredential(ServiceName.TEMPORAL_AUTH_CONTROL, nonce, expires_at)
 
+    def verify_worker(
+        self, token: str, request: WorkerPlatformRequest, *, received_method: str, received_path: bytes, received_query: bytes,
+        require_attempt: bool = False,
+    ) -> VerifiedPlatformCredential | None:
+        if not self.matches_transport(token, request, received_method=received_method, received_path=received_path, received_query=received_query):
+            return None
+        read_input = request.action is WorkerPlatformAction.READ_INPUT
+        needs_proof = read_input or require_attempt
+        claim_names = frozenset({"assignmentId", "taskTokenSha256"} if needs_proof else {"assignmentId"})
+        claims = self._decode_claims(token, self._worker_keys, request, extra=claim_names)
+        if claims is None or claims["iss"] != ServiceName.WORKER_RUNTIME.value or claims["aud"] != _WORKER_AUDIENCE:
+            return None
+        try:
+            nonce, expires_at = self._lifetime(claims)
+            assignment_id = _canonical_uuid(claims["assignmentId"])
+            if needs_proof:
+                digest_hex = claims["taskTokenSha256"]
+                if not isinstance(digest_hex, str) or len(digest_hex) != 64:
+                    return None
+                digest = bytes.fromhex(digest_hex)
+                if digest.hex() != digest_hex:
+                    return None
+                credential_type = VerifiedWorkerReadInputCredential if read_input else VerifiedWorkerAttemptCredential
+                return credential_type(ServiceName.WORKER_RUNTIME, assignment_id, nonce, expires_at, digest)
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+        return VerifiedPlatformCredential(ServiceName.WORKER_RUNTIME, assignment_id, nonce, expires_at)
+
     def verify_delivery(
         self, token: str, request: AssignedDeliveryRequest, *, received_method: str, received_path: bytes, received_query: bytes,
     ) -> VerifiedDeliveryCredential | None:
@@ -270,7 +369,7 @@ class PlatformCredentialVerifier:
                     or any(claims[name] != expected for name, expected in _bound_claims(request).items())):
                 return None
             return claims
-        except (ValueError, TypeError, OverflowError, OSError):
+        except (ValueError, TypeError, OverflowError, OSError, RecursionError):
             return None
 
     def _lifetime(self, claims: dict[str, Any]) -> tuple[UUID, datetime]:

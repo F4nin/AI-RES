@@ -1,11 +1,27 @@
-"""Typed, immutable views of the DOC-007 v1.1 contracts (WORKING). The JSON Schema is authoritative; a parity test keeps these field sets equal to it.
+"""Typed, immutable views of the DOC-007 v1.1 contracts (BASELINED). The JSON Schema is authoritative; a parity test keeps these field sets equal to it.
 Nested objects stay as validated plain data: the schema already checked their shape, and a second hand-written copy of every nested type would only drift."""
 from datetime import datetime
-from typing import Any
+from enum import StrEnum
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
+
+WorkerCapability = Literal[
+    "ELICITATION", "RESEARCH", "BUSINESS_ANALYSIS", "REQUIREMENTS", "SYSTEM_ANALYSIS", "API_INTEGRATION",
+    "MODELING_DIAGRAM_VALIDATION", "QUALITY_ASSURANCE", "TRACEABILITY_CHANGE",
+]
+WORKER_CAPABILITIES: frozenset[str] = frozenset(get_args(WorkerCapability))
+
+
+class QAOutcome(StrEnum):
+    """Independent review verdicts from the process contract."""
+
+    PASS = "PASS"  # noqa: S105 - canonical verification outcome
+    FAIL = "FAIL"
+    NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+    UNABLE_TO_VERIFY = "UNABLE_TO_VERIFY"
 
 
 class _Contract(BaseModel):

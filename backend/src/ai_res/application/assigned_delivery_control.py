@@ -36,8 +36,11 @@ class AssignedDeliveryControl:
         now = utc_now()
         if result["decision"] == "EXPIRED_OR_REPLAY" or now >= credential.expires_at:
             raise ProblemError(ErrorCode.AUTHENTICATION_REQUIRED, "Authentication required.")
-        if result["decision"] != "AUTHORIZED" or now >= result["lease_until"]:
+        if result["decision"] not in {"AUTHORIZED", "CONFIRMED_STOP"} or now >= result["lease_until"]:
             raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Delivery lease is unavailable.")
         row = OutboxRow(**{key: value for key, value in result.items() if key not in {"decision", "lease_until"}})
         self._contract.check_row(row)
-        await self._backend.publish(row)
+        if result["decision"] == "CONFIRMED_STOP":
+            await self._backend.confirm_handoff_stop(row)
+        else:
+            await self._backend.publish(row)

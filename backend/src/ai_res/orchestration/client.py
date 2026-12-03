@@ -9,7 +9,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from opentelemetry.trace import Tracer
-from temporalio.api.common.v1 import WorkflowExecution
+from temporalio.api.common.v1 import Payloads, WorkflowExecution
 from temporalio.api.workflowservice.v1 import SignalWorkflowExecutionRequest
 from temporalio.client import Client
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
@@ -23,13 +23,30 @@ from ai_res.orchestration.contracts import (
     CANCEL_SIGNAL,
     MANAGER_TASK_QUEUE,
     OPERATION_WORKFLOW_TYPE,
+    PLAN_COORDINATION_NOTICE_SIGNAL,
+    PLAN_DISPATCH_WAKE_SIGNAL,
+    PLAN_HANDOFF_CANCEL_SIGNAL,
     AssignedWorkflowInput,
     OperationWorkflowInput,
+    PlanDispatchWake,
+    PlanHandoffCancellation,
     assert_compact,
+    supports_assigned_workflow_major,
     workflow_id_for,
 )
 from ai_res.platform.config import ConfigError, Settings
 from ai_res.platform.export import process_tracer
+
+
+def require_direct_temporal_mtls(client: Client) -> TLSConfig:
+    config = client.service_client.config
+    tls = config.tls
+    if (not isinstance(tls, TLSConfig) or not tls.server_root_ca_cert or not tls.domain
+            or not tls.client_cert or not tls.client_private_key or config.http_connect_proxy_config is not None):
+        raise ConfigError("assigned delivery requires direct Temporal mTLS with an explicit CA and server name")
+    if config.api_key is not None or any(name.lower() == "authorization" for name in config.rpc_metadata):
+        raise ConfigError("assigned Temporal clients accept only mTLS authentication")
+    return tls
 
 
 class StartOutcome(StrEnum):
@@ -92,8 +109,8 @@ class AssignedOperationStarter:
 
     async def start(self, request: AssignedWorkflowInput, operation_type: str) -> AssignedStart:
         workflow_type = ASSIGNED_WORKFLOW_TYPES.get(operation_type)
-        if workflow_type is None:
-            raise ValueError("Operation type has no assigned workflow")
+        if workflow_type is None or not supports_assigned_workflow_major(workflow_type, request.contract_version):
+            raise ValueError("Operation type has no assigned workflow at this major")
         assert_compact(request)
         workflow_id = workflow_id_for(UUID(request.operation.operation_id))
         try:
@@ -149,4 +166,72 @@ class AssignedOperationCanceller:
             workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
             signal_name=CANCEL_SIGNAL,
             request_id=str(assignment_id),
+        ), timeout=self._deadline)
+
+class AssignedPlanDispatchWaker:
+    """Send a staged Backend wake using the exact Run under locked native ingress."""
+
+    def __init__(self, client: Client, *, deadline: timedelta) -> None:
+        if deadline <= timedelta(0):
+            raise ValueError("Dispatch wake deadline must be positive")
+        self._client, self._deadline = client, deadline
+
+    @property
+    def namespace(self) -> str:
+        return self._client.namespace
+
+    async def signal(self, operation_id: UUID, run_id: UUID, wake: PlanDispatchWake) -> None:
+        assert_compact(wake)
+        payloads = await self._client.data_converter.encode([wake])
+        await self._client.workflow_service.signal_workflow_execution(SignalWorkflowExecutionRequest(
+            namespace=self.namespace,
+            workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
+            signal_name=PLAN_DISPATCH_WAKE_SIGNAL,
+            request_id=wake.event_id,
+            input=Payloads(payloads=payloads),
+        ), timeout=self._deadline)
+
+
+
+class AssignedPlanCoordinationNotifier:
+    def __init__(self, client: Client, *, deadline: timedelta) -> None:
+        if deadline <= timedelta(0):
+            raise ValueError("Coordination notification deadline must be positive")
+        self._client, self._deadline = client, deadline
+
+    @property
+    def namespace(self) -> str:
+        return self._client.namespace
+
+    async def signal(self, operation_id: UUID, run_id: UUID, event_id: UUID) -> None:
+        payloads = await self._client.data_converter.encode([{"event_id": str(event_id)}])
+        await self._client.workflow_service.signal_workflow_execution(SignalWorkflowExecutionRequest(
+            namespace=self.namespace,
+            workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
+            signal_name=PLAN_COORDINATION_NOTICE_SIGNAL,
+            request_id=str(event_id),
+            input=Payloads(payloads=payloads),
+        ), timeout=self._deadline)
+
+class AssignedPlanHandoffCanceller:
+    """Send the committed command to one specific Plan Workflow Run."""
+
+    def __init__(self, client: Client, *, deadline: timedelta) -> None:
+        if deadline <= timedelta(0):
+            raise ValueError("HANDOFF cancellation deadline must be positive")
+        self._client, self._deadline = client, deadline
+
+    @property
+    def namespace(self) -> str:
+        return self._client.namespace
+
+    async def signal(self, operation_id: UUID, run_id: UUID, cancellation: PlanHandoffCancellation) -> None:
+        assert_compact(cancellation)
+        payloads = await self._client.data_converter.encode([cancellation])
+        await self._client.workflow_service.signal_workflow_execution(SignalWorkflowExecutionRequest(
+            namespace=self.namespace,
+            workflow_execution=WorkflowExecution(workflow_id=workflow_id_for(operation_id), run_id=str(run_id)),
+            signal_name=PLAN_HANDOFF_CANCEL_SIGNAL,
+            request_id=cancellation.event_id,
+            input=Payloads(payloads=payloads),
         ), timeout=self._deadline)

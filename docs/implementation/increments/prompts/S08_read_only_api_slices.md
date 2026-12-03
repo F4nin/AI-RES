@@ -22,7 +22,7 @@ GET-операции Public API v1.3 для Project, Epic, Task, Requirement(+ve
 
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §4 Increment 3; §5
 - `docs/architecture/AI_RES_Public_API_v1.3.yaml` — GET operations: listProjects, getProject, listEpics, getEpic, listTasks, getTask, listRequirements, listRequirementVersions, listSources, listArtifacts, listArtifactVersions, getWorkerRun
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — §3, §5, §6
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — §3, §5, §6
 - `docs/architecture/AI_RES_Identity_Access_Control_v1.5.md` — §7, §10
 - `docs/architecture/AI_RES_Security_Controls_and_Requirements_v1.2.md` — SEC-001, SEC-002
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).

@@ -17,6 +17,7 @@ with workflow.unsafe.imports_passed_through():
     from ai_res.orchestration.activities import ACK_ACTIVITY, WORKER_RUN_ACTIVITY
     from ai_res.orchestration.client import CancelOutcome, OperationCanceller, OperationStarter, StartOutcome
     from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, WORKER_TASK_QUEUE, OperationWorkflowInput, OperationWorkflowResult, workflow_id_for
+    from ai_res.orchestration.worker_execution import WorkerDispatch, WorkerExecutionReceipt
     from ai_res.orchestration.workers import manager_worker, worker_runtime_worker
     from ai_res.orchestration.workflows import OperationWorkflow
     from tests.integration.temporal.fakes import FakePlatform
@@ -152,6 +153,53 @@ async def test_worker_runtime_registers_but_refuses_worker_runs(client: Client):
     assert isinstance(activity_error, ActivityError)
     cause = activity_error.cause
     assert isinstance(cause, ApplicationError) and cause.type == "WORKER_RUN_EXECUTION_NOT_AVAILABLE" and cause.non_retryable
+
+
+@workflow.defn(name="AssignedWorkerRuntimeProbe")
+class AssignedWorkerProbe:
+    @workflow.run
+    async def run(self, dispatch: WorkerDispatch) -> WorkerExecutionReceipt:
+        return await workflow.execute_activity(
+            WORKER_RUN_ACTIVITY, dispatch, task_queue=WORKER_TASK_QUEUE, result_type=WorkerExecutionReceipt,
+            start_to_close_timeout=timedelta(seconds=10), retry_policy=RetryPolicy(maximum_attempts=1),
+        )
+
+
+async def test_assigned_activity_transports_only_refs_and_replays(client: Client):
+    queue = f"assigned-probe-{uuid.uuid4()}"
+    dispatch = WorkerDispatch(*(uuid.uuid4() for _ in range(5)))
+    receipt = WorkerExecutionReceipt(dispatch.worker_run_id, uuid.uuid4())
+    calls = []
+
+    class AssignedExecutor:
+        async def execute(self, ref: WorkerDispatch) -> WorkerExecutionReceipt:
+            calls.append(ref)
+            return receipt
+
+    async with Worker(client, task_queue=queue, workflows=[AssignedWorkerProbe]), worker_runtime_worker(client, AssignedExecutor()):
+        handle = await client.start_workflow(AssignedWorkerProbe.run, dispatch, id=queue, task_queue=queue)
+        assert await handle.result() == receipt
+        history = await handle.fetch_history()
+    assert calls == [dispatch]
+    await Replayer(workflows=[AssignedWorkerProbe]).replay_workflow(history)
+
+
+async def test_worker_failure_history_contains_only_a_safe_failure(client: Client):
+    queue = f"failing-probe-{uuid.uuid4()}"
+    dispatch = WorkerDispatch(*(uuid.uuid4() for _ in range(5)))
+    private_text = "fixture private evidence sentinel"
+
+    class FailingExecutor:
+        async def execute(self, ref: WorkerDispatch) -> WorkerExecutionReceipt:
+            raise RuntimeError(private_text)
+
+    async with Worker(client, task_queue=queue, workflows=[AssignedWorkerProbe]), worker_runtime_worker(client, FailingExecutor()):
+        handle = await client.start_workflow(AssignedWorkerProbe.run, dispatch, id=queue, task_queue=queue)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        history = await handle.fetch_history()
+    serialized = history.to_json()
+    assert "WorkerExecutionError" in serialized and private_text not in serialized
 
 
 async def test_cancel_requested_before_the_start_is_acknowledged_is_reconciled_to_cancelled(client: Client):

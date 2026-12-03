@@ -11,9 +11,11 @@ from secrets import token_bytes
 from cryptography import x509
 from cryptography.hazmat.primitives.hashes import SHA256
 from google.protobuf.duration_pb2 import Duration
+from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import (
     DescribeNamespaceRequest,
     GetSystemInfoRequest,
+    PollWorkflowTaskQueueRequest,
     RegisterNamespaceRequest,
 )
 from temporalio.service import RPCError, RPCStatusCode
@@ -104,10 +106,17 @@ async def check(*, existing_namespace: bool) -> None:
     print("PASS native runtime and operator namespace RPCs with the provisioned Temporal PostgreSQL stores")
 
     await asyncio.to_thread(check_frontend_certificate_required, root, FRONTEND, PORT, domain=FRONTEND)
-    for role in ("operator-unlisted", "fixture-operator", "worker"):
+    for role in ("operator-unlisted", "fixture-operator"):
         other = await client(root, PORT, role, **args)
         await assert_denied(other.workflow_service.describe_namespace, request)
-    print("PASS frontend requires a client certificate and rejects inactive leaves, fixture SAN and Worker namespace access")
+    worker = await client(root, PORT, "worker", **args)
+    worker_scope = await worker.workflow_service.describe_namespace(request, timeout=TIMEOUT)
+    assert worker_scope.namespace_info.name == NAMESPACE
+    await assert_denied(worker.workflow_service.describe_namespace, DescribeNamespaceRequest(namespace="auth-poc"))
+    await assert_denied(worker.workflow_service.poll_workflow_task_queue, PollWorkflowTaskQueueRequest(
+        namespace=NAMESPACE, task_queue=TaskQueue(name="ai-res-manager"), identity="ai-res-manager-runtime",
+    ))
+    print("PASS certificate admission, exact Worker namespace and no Worker Workflow polling")
 
     for host, port in (("temporal-data", PORT), ("temporal-platform", PORT), (FRONTEND, 7234), (FRONTEND, 7235)):
         socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)

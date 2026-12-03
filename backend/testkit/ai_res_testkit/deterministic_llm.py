@@ -4,6 +4,7 @@
 It is the real `GovernedLLMGateway` (registry, approval, budget, guard, retry, fallback all apply) over a scripted `DeterministicTransport`.
 """
 import hashlib
+import json
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
@@ -85,3 +86,23 @@ class DeterministicLLMGateway(GovernedLLMGateway):
         self.transport = transport or DeterministicTransport()
         self.ledger = ledger or InMemoryBudgetLedger()
         super().__init__(registry=registry, transport=self.transport, ledger=self.ledger, catalog=catalog, policy=policy, **kwargs)
+
+
+class DeterministicWorkerTransport(DeterministicTransport):
+    """Local chat fixture for the protected signed Worker command."""
+
+    conservative_usage_on_error = True
+
+    async def complete(self, call: TransportCall) -> TransportResult:
+        self.calls.append(call)
+        input_data = json.loads(call.messages[1].content)
+        draft: dict[str, Any] = {
+            "summary": "Synthetic governed result", "findings": [], "proposedChanges": [],
+            "questions": [], "blockers": [], "limitations": [],
+        }
+        if input_data["specialization"] == "QUALITY_ASSURANCE":
+            draft.update({
+                "summary": "Synthetic independent review", "outcome": "PASS",
+                "findings": [{"findingId": "F-1", "classification": "FACT", "statement": "Evidence reviewed", "evidenceRefs": input_data["inputRefs"]}],
+            })
+        return TransportResult(output=json.dumps(draft), finish_reason=FinishReason.STOP, usage=Usage(4, 4))

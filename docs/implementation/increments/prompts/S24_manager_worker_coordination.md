@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Add. v1.2 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: PENDING_DEPS.** Исполнять только после перевода всех зависимостей в DONE.
+> **СТАТУС ПРОМПТА: IN_PROGRESS в составе G03.** Для группы применяется §11 AGENTS.md, для отдельного поручения действуют зависимости из §4.
 
 ## 1. Роль и полномочия
 
@@ -21,7 +21,7 @@ CONSULTATION / DELEGATED_SUBTASK / HANDOFF через WorkerCoordinationRequest 
 ## 3. Нормативные источники (обязательно прочитать перед планом)
 
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — Add. v1.2 (все пункты и тесты)
-- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.10.md` — Дополнение «WorkerCoordinationRequest» §1–§7
+- `docs/architecture/AI_RES_API_and_Interaction_Contracts_v1.11.md` — Дополнение «WorkerCoordinationRequest» §1–§7
 - `docs/architecture/AI_RES_Domain_Model_and_Data_Architecture_v1.9.md` — WorkerCoordinationRequest §1–§3
 - `docs/architecture/AI_RES_Requirements_Lifecycle_v2.7.md` — §7.4, §7.5
 - `docs/architecture/AI_RES_Claude_Code_Implementation_Spec_v1.22.md` — §3 Non-negotiable constraints, §8 Test matrix/DoD, §9 Prohibited shortcuts, §10 Delivery report; Addendum v1.22 (приоритет Registry v4.1).

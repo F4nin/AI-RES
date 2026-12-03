@@ -16,20 +16,64 @@ from ai_res.modules.operations.execution_authority import OperationAssignments
 from ai_res.modules.operations.repository import NewOperation, OperationRepository
 from ai_res.modules.tasks.plan_versions import PlanSnapshot
 from ai_res.modules.tasks.repository import NewTask, TaskRepository
-from ai_res.orchestration.contracts import EXECUTION_ASSIGNMENT_REF, START_DESTINATION
+from ai_res.orchestration.contracts import (
+    CONTRACT_VERSION,
+    EXECUTION_ASSIGNMENT_REF,
+    MANAGER_TASK_QUEUE,
+    PLAN_EXECUTION_WORKFLOW,
+    PLAN_WORKFLOW_CONTRACT_VERSION,
+    START_DESTINATION,
+    workflow_id_for,
+)
 from ai_res.platform.ids import new_id
 from ai_res.platform.ports import AuditOutcome, AuditRecord
 from ai_res.platform.problems import ErrorCode, ProblemError
 
-_TASK = AggregateKind("TASK", "work.tasks", "work.task_events", "task_id", {})
+PLAN_TASK_AGGREGATE = AggregateKind("TASK", "work.tasks", "work.task_events", "task_id", {"status": None})
+PLAN_TASKS_MATERIALIZED = "PLAN_TASKS_MATERIALIZED"
 _APPROVALS_PREPARED = metrics.get_meter(__name__).create_counter("ai_res.plan.approval.prepared")
+
+
+async def lock_plan_worker_assignment(
+    session: AsyncSession, *, assignment_id: UUID, operation_id: UUID, organization_id: UUID, project_id: UUID,
+) -> UUID | None:
+    """Lock the exact admitted parent before acquiring the Operation lock."""
+    correlation_id: UUID | None = await session.scalar(text("""
+        SELECT correlation_id FROM platform.operation_execution_assignments
+        WHERE (id,operation_id,organization_id,project_id)=(:id,:operation,:org,:project)
+          AND workflow_type=:workflow_type AND workflow_contract_version=:major
+          AND workflow_run_id IS NOT NULL AND start_admitted AND revoked_at IS NULL
+          AND workflow_id=:workflow AND task_queue=:queue AND CAST(:actions AS text[]) <@ allowed_actions
+        FOR SHARE
+    """), {
+        "id": assignment_id, "operation": operation_id, "org": organization_id, "project": project_id,
+        "workflow_type": PLAN_EXECUTION_WORKFLOW, "major": PLAN_WORKFLOW_CONTRACT_VERSION,
+        "workflow": workflow_id_for(operation_id), "queue": MANAGER_TASK_QUEUE,
+        "actions": [PlatformAction.MATERIALIZE_PLAN_TASKS.value, PlatformAction.READ_WORKER_DISPATCH.value,
+                    PlatformAction.RECORD_WORKER_READINESS.value],
+    })
+    return correlation_id
+
+
+async def is_plan_materialization_wait(session: AsyncSession, operation_id: UUID, correlation_id: UUID) -> bool:
+    """Check the current waiting reason under the caller's Operation lock."""
+    return await session.scalar(text("""
+        SELECT (event_type,schema_version,actor_type,from_status,to_status,reason_code,correlation_id)=
+               ('operation.waiting_for_dependency',1,'MANAGER','RUNNING','WAITING_FOR_DEPENDENCY',:reason,:correlation)
+        FROM operations.operation_events
+        WHERE operation_id=:operation AND to_status IS NOT NULL AND from_status IS DISTINCT FROM to_status
+        ORDER BY aggregate_sequence DESC LIMIT 1
+    """), {"operation": operation_id, "reason": PLAN_TASKS_MATERIALIZED, "correlation": correlation_id}) is True
 
 
 async def prepare_plan_execution(
     session: AsyncSession, organization_id: UUID, project_id: UUID, version_id: UUID, decision_id: UUID, correlation_id: UUID,
-    *, dispatch_namespace: str | None = None, causation_id: UUID | None = None,
+    *, dispatch_namespace: str | None = None, causation_id: UUID | None = None, workflow_contract_version: int = CONTRACT_VERSION,
+    enable_qa_result_review: bool = False, enable_manager_assigned_inputs: bool = False, require_independent_qa: bool = False,
 ) -> UUID:
     """Uses a current authorized tenant context. The dispatcher is attached after transport admission."""
+    if require_independent_qa and (not dispatch_namespace or workflow_contract_version != PLAN_WORKFLOW_CONTRACT_VERSION):
+        raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Independent QA requires an assigned Plan v2 execution.")
     approved = (await session.execute(text("""
         SELECT d.approved_items,v.version_number,p.last_version
         FROM governance.plan_version_decisions d
@@ -45,6 +89,17 @@ async def prepare_plan_execution(
         SELECT operation_id FROM work.plan_executions WHERE decision_id=:decision
     """), {"decision": decision_id})).scalar_one_or_none()
     if exists is not None:
+        if require_independent_qa and not await session.scalar(text("""
+            SELECT EXISTS (
+                SELECT 1 FROM platform.operation_execution_assignments
+                WHERE (organization_id,project_id,operation_id,namespace,workflow_type,workflow_contract_version)=
+                      (:org,:project,:operation,:namespace,:workflow_type,:major)
+                  AND revoked_at IS NULL AND :action=ANY(allowed_actions)
+            )
+        """), {"org": organization_id, "project": project_id, "operation": exists, "namespace": dispatch_namespace,
+               "workflow_type": PLAN_EXECUTION_WORKFLOW, "major": PLAN_WORKFLOW_CONTRACT_VERSION,
+               "action": PlatformAction.RECORD_QA_RESULT_REVIEW.value}):
+            raise ProblemError(ErrorCode.OPERATION_NOT_READY, "Existing Plan execution has no independent QA review assignment.")
         return UUID(str(exists))
     if approved.version_number != approved.last_version:
         raise ProblemError(ErrorCode.VERSION_CONFLICT, "A current approved PlanVersion is required.")
@@ -65,10 +120,21 @@ async def prepare_plan_execution(
                   data={"operationType": "PLAN_EXECUTION"}, dispatch_namespace=dispatch_namespace),
     )
     if assignment is not None and dispatch_namespace is not None:
+        actions = {PlatformAction.ACKNOWLEDGE_START, PlatformAction.RECORD_FAILURE, PlatformAction.CONFIRM_CANCELLATION,
+                   PlatformAction.MATERIALIZE_PLAN_TASKS}
+        if workflow_contract_version == PLAN_WORKFLOW_CONTRACT_VERSION:
+            actions.update({
+                PlatformAction.READ_WORKER_DISPATCH, PlatformAction.RECORD_WORKER_READINESS,
+                PlatformAction.READ_COORDINATION_REQUEST, PlatformAction.RECORD_COORDINATION_DECISION,
+                PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_WORKER_RESULT_REVIEW, PlatformAction.READ_WORKER_RESULT_RECEIPT,
+            })
+            if require_independent_qa or enable_qa_result_review:
+                actions.add(PlatformAction.RECORD_QA_RESULT_REVIEW)
+            if enable_manager_assigned_inputs:
+                actions.update({PlatformAction.READ_WORKER_READINESS_INPUT, PlatformAction.READ_COORDINATION_EVENT})
         await OperationAssignments(session).register(
             operation_id, namespace=dispatch_namespace, assignment_id=assignment,
-            actions=frozenset({PlatformAction.ACKNOWLEDGE_START, PlatformAction.RECORD_FAILURE, PlatformAction.CONFIRM_CANCELLATION,
-                              PlatformAction.MATERIALIZE_PLAN_TASKS}),
+            contract_version=workflow_contract_version, actions=frozenset(actions),
         )
     await session.execute(text("""
         INSERT INTO work.plan_executions(organization_id,project_id,operation_id,plan_version_id,decision_id)
@@ -109,10 +175,16 @@ async def create_approved_task(
     item = next((item for item in snapshot.items if item.id == item_id), None)
     if item is None or any(p not in mapping for p in item.predecessors):
         raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "The PlanItem predecessors have not been materialized.")
+    source_task_id = None
+    if item.delegated_coordination is not None:
+        source_task_id = item.delegated_coordination.source_task_id
+        if source_task_id is None:
+            raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Delegated task provenance is unavailable.")
     tasks = TaskRepository(session)
     task = await tasks.create_task(NewTask(
         bound.organization_id, bound.project_id, operation_id, bound.epic_id, item.task_type, item.title, "PROPOSED", "MANAGER",
         description=item.description, acceptance_criteria=item.acceptance_criteria,
+        derived_from_task_id=source_task_id,
     ))
     for predecessor in item.predecessors:
         await tasks.add_dependency(bound.organization_id, bound.project_id, task.id, mapping[predecessor])
@@ -121,7 +193,7 @@ async def create_approved_task(
         VALUES (:org,:project,:operation,:item,:task)
     """), {"org": bound.organization_id, "project": bound.project_id, "operation": operation_id, "item": item_id, "task": task.id})
     await append_event(
-        session, _TASK, aggregate_id=task.id, organization_id=bound.organization_id, project_id=bound.project_id,
+        session, PLAN_TASK_AGGREGATE, aggregate_id=task.id, organization_id=bound.organization_id, project_id=bound.project_id,
         operation_id=None, expected_version=task.row_version,
         spec=EventSpec("task.created", 1, "USER" if actor_id else "MANAGER", correlation_id or new_id(), (DOMAIN_DESTINATION,),
                        actor_id=actor_id, data={"taskId": str(task.id), "epicId": str(bound.epic_id)}),
@@ -159,7 +231,8 @@ async def create_matching_approved_task(
         snapshot = PlanSnapshot.model_validate(candidate.snapshot)
         approved = frozenset(candidate.approved_items)
         for item in snapshot.items:
-            if item.id in approved and RequestedTask(item.title, item.task_type, item.description, item.acceptance_criteria) == requested:
+            if (item.id in approved and item.delegated_coordination is None
+                    and RequestedTask(item.title, item.task_type, item.description, item.acceptance_criteria) == requested):
                 matches.append((candidate.operation_id, item.id))
     if not matches:
         raise ProblemError(ErrorCode.OPERATION_NOT_READY, "No active approved plan item matches the request.")
@@ -169,7 +242,10 @@ async def create_matching_approved_task(
     return await create_approved_task(session, operation_id, item_id, actor_id=actor_id, correlation_id=correlation_id)
 
 
-async def prepare_approved_plan_event(session: AsyncSession, event_id: UUID, *, dispatch_namespace: str) -> UUID:
+async def prepare_approved_plan_event(
+    session: AsyncSession, event_id: UUID, *, dispatch_namespace: str, workflow_contract_version: int = CONTRACT_VERSION,
+    require_independent_qa: bool = False,
+) -> UUID:
     """Prepare one execution from a committed PlanVersionApproved event in the current tenant UoW."""
     approved = (await session.execute(text("""
         SELECT v.organization_id, v.project_id, e.plan_version_id, d.id AS decision_id, e.correlation_id
@@ -183,12 +259,14 @@ async def prepare_approved_plan_event(session: AsyncSession, event_id: UUID, *, 
         raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Approved plan event not found.")
     return await prepare_plan_execution(
         session, approved.organization_id, approved.project_id, approved.plan_version_id, approved.decision_id, approved.correlation_id,
-        dispatch_namespace=dispatch_namespace, causation_id=event_id,
+        dispatch_namespace=dispatch_namespace, causation_id=event_id, workflow_contract_version=workflow_contract_version,
+        require_independent_qa=require_independent_qa,
     )
 
 
 async def prepare_approved_plan_page(
     factory: async_sessionmaker[AsyncSession], organization_id: UUID, project_id: UUID, *, dispatch_namespace: str, page_size: int,
+    workflow_contract_version: int = CONTRACT_VERSION, require_independent_qa: bool = False,
 ) -> int:
     """Consume committed approvals within a trusted project using the existing decision-to-execution marker."""
     if page_size < 1:
@@ -220,7 +298,10 @@ async def prepare_approved_plan_page(
             """), {"decision": candidate.decision_id})).scalar_one_or_none()
             if existing is not None:
                 continue
-            await prepare_approved_plan_event(uow.session, candidate.event_id, dispatch_namespace=dispatch_namespace)
+            await prepare_approved_plan_event(
+                uow.session, candidate.event_id, dispatch_namespace=dispatch_namespace, workflow_contract_version=workflow_contract_version,
+                require_independent_qa=require_independent_qa,
+            )
         _APPROVALS_PREPARED.add(1)
         prepared += 1
     return prepared

@@ -13,6 +13,7 @@ Lifecycle changes and these DB-only UoWs share a transaction fence (ADR138).
 The fence is released before provider I/O; a ticket is not a dispatch permit.
 Future owner commands must take the lifecycle fence before locking controls.
 """
+import asyncio
 import hashlib
 import hmac
 import json
@@ -27,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.db.cas import canonical_json
 from ai_res.db.session import UnitOfWork
+from ai_res.llm.admission import try_close_observed_preparation
 from ai_res.llm.observed_identity import (
     IdentityExpectation,
     IdentityMismatch,
@@ -85,7 +87,7 @@ class AdmissionTicket:
         _reference(self.request_ref)
 
 
-async def lock_profile_lifecycle(session: AsyncSession, profile_id: UUID) -> None:
+async def lock_profile_lifecycle(session: AsyncSession, profile_id: UUID, *, shared: bool = False) -> None:
     """Acquire the ADR138 fence before profile/control reads in a short DB UoW."""
     if not isinstance(profile_id, UUID):
         raise AdmissionDenied("INVALID_PROFILE")
@@ -104,9 +106,38 @@ async def lock_profile_lifecycle(session: AsyncSession, profile_id: UUID) -> Non
         raise AdmissionDenied("UNSUPPORTED_ISOLATION")
     if not ready["fence_ready"]:
         raise AdmissionDenied("LIFECYCLE_FENCE_UNAVAILABLE")
-    await session.execute(text(
+    lock = (
+        "SELECT platform.lock_model_profile_for_read(:profile)"
+        if shared else
         "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended("
-        "'ai_res.model_profile_lifecycle:' || CAST(:profile AS uuid)::text, 0))"), {"profile": profile_id})
+        "'ai_res.model_profile_lifecycle:' || CAST(:profile AS uuid)::text, 0))"
+    )
+    await session.execute(text(lock), {"profile": profile_id})
+
+
+async def read_admission_expectation(session: AsyncSession, profile_id: UUID, generation: int) -> IdentityExpectation:
+    """Validate the exact current observed-profile expectation inside the caller fence."""
+    row = (await session.execute(text(
+        "SELECT v.profile_version,v.expectation,v.expectation_sha256,p.provider,p.provider_model_id,p.profile_version AS actual_version,"
+        "p.status,p.deprecated_at,p.identity_mode,p.pinned_model_version,clock_timestamp() AS checked_at FROM platform.model_admission_versions v "
+        "JOIN platform.model_profiles p ON p.id=v.profile_id WHERE v.profile_id=:p AND v.generation=:g"),
+        {"p": profile_id, "g": generation})).mappings().first()
+    if row is None:
+        raise AdmissionDenied("ADMISSION_MISSING")
+    if (row["identity_mode"] != "FLASH_OBSERVED" or row["pinned_model_version"] is not None
+            or row["provider"] != "deepseek" or row["provider_model_id"] != "deepseek-flash" or row["status"] != "APPROVED"
+            or row["deprecated_at"] is not None and row["deprecated_at"] <= row["checked_at"]):
+        raise AdmissionDenied("PROFILE_UNAVAILABLE")
+    try:
+        parsed = parse_evidence(json.dumps(row["expectation"]))
+    except InvalidIdentityEvidence:
+        raise AdmissionDenied("ADMISSION_INVALID") from None
+    if (not isinstance(parsed, IdentityExpectation) or parsed.admission_generation != generation
+            or parsed.managed_versions.profile_id != profile_id
+            or parsed.managed_versions.profile_version != row["profile_version"] or row["profile_version"] != row["actual_version"]
+            or not hmac.compare_digest(evidence_hash(parsed), bytes(row["expectation_sha256"]))):
+        raise AdmissionDenied("ADMISSION_INVALID")
+    return parsed
 
 
 class ModelAdmissionGuard:
@@ -124,40 +155,22 @@ class ModelAdmissionGuard:
         return row
 
     async def _expectation(self, session: AsyncSession, profile_id: UUID, generation: int) -> IdentityExpectation:
-        row = (await session.execute(text(
-            "SELECT v.profile_version,v.expectation,v.expectation_sha256,p.provider,p.provider_model_id,p.profile_version AS actual_version,"
-            "p.status,p.deprecated_at,p.identity_mode,p.pinned_model_version,clock_timestamp() AS checked_at FROM platform.model_admission_versions v "
-            "JOIN platform.model_profiles p ON p.id=v.profile_id WHERE v.profile_id=:p AND v.generation=:g"),
-            {"p": profile_id, "g": generation})).mappings().first()
-        if row is None:
-            raise AdmissionDenied("ADMISSION_MISSING")
-        if (row["identity_mode"] != "FLASH_OBSERVED" or row["pinned_model_version"] is not None
-                or row["provider"] != "deepseek" or row["provider_model_id"] != "deepseek-flash" or row["status"] != "APPROVED"
-                or row["deprecated_at"] is not None and row["deprecated_at"] <= row["checked_at"]):
-            raise AdmissionDenied("PROFILE_UNAVAILABLE")
-        try:
-            parsed = parse_evidence(json.dumps(row["expectation"]))
-        except InvalidIdentityEvidence:
-            raise AdmissionDenied("ADMISSION_INVALID") from None
-        if (not isinstance(parsed, IdentityExpectation) or parsed.admission_generation != generation
-                or parsed.managed_versions.profile_id != profile_id
-                or parsed.managed_versions.profile_version != row["profile_version"] or row["profile_version"] != row["actual_version"]
-                or not hmac.compare_digest(evidence_hash(parsed), bytes(row["expectation_sha256"]))):
-            raise AdmissionDenied("ADMISSION_INVALID")
-        return parsed
+        return await read_admission_expectation(session, profile_id, generation)
 
     async def _audit(self, session: AsyncSession, profile_id: UUID, call_id: UUID, event: str, reason: str) -> None:
         await session.execute(text(
             "INSERT INTO platform.model_admission_audit(id,profile_id,call_id,event_type,reason_code) VALUES(:id,:p,:c,:e,:r)"),
             {"id": new_id(), "p": profile_id, "c": call_id, "e": event, "r": reason})
 
-    async def begin(self, profile_id: UUID, managed_versions: ManagedVersions, *, request_ref: str) -> AdmissionTicket:
+    async def begin(self, profile_id: UUID, managed_versions: ManagedVersions, *, request_ref: str,
+                    track_dispatch: bool = False) -> AdmissionTicket:
         """Commit one unresolved receipt and audit before returning. Performs no model call."""
         request_ref = _reference(request_ref)
         try:
             versions = ManagedVersions.from_dict(managed_versions.to_dict())
         except (InvalidIdentityEvidence, AttributeError):
             raise AdmissionDenied("INVALID_MANAGED_VERSIONS") from None
+        ticket = None
         try:
             async with UnitOfWork(self._factory) as uow:
                 s = uow.session
@@ -179,12 +192,45 @@ class ModelAdmissionGuard:
                 digest = evidence_hash(expected)
                 await s.execute(text("UPDATE platform.model_admission_controls SET call_sequence=:n WHERE profile_id=:p"),
                                 {"n": sequence, "p": profile_id})
-                await s.execute(text(
-                    "INSERT INTO platform.model_admission_calls(id,profile_id,generation,call_sequence,request_ref,expected_sha256) "
-                    "VALUES(:id,:p,:g,:n,:r,:h)"), {"id": call_id, "p": profile_id, "g": generation, "n": sequence, "r": request_ref, "h": digest})
+                insert = ("INSERT INTO platform.model_admission_calls(id,profile_id,generation,call_sequence,request_ref,expected_sha256,dispatch_phase) "
+                          "VALUES(:id,:p,:g,:n,:r,:h,'PREPARED')") if track_dispatch else (
+                          "INSERT INTO platform.model_admission_calls(id,profile_id,generation,call_sequence,request_ref,expected_sha256) "
+                          "VALUES(:id,:p,:g,:n,:r,:h)")
+                await s.execute(text(insert), {"id": call_id, "p": profile_id, "g": generation, "n": sequence, "r": request_ref, "h": digest})
                 await self._audit(s, profile_id, call_id, "BEGIN", "RESERVED")
                 ticket = AdmissionTicket(call_id, profile_id, versions.profile_version, generation, sequence, request_ref, digest.hex())
             return ticket
+        except (asyncio.CancelledError, SQLAlchemyError) as error:
+            if track_dispatch and ticket is not None:
+                # Commit may have succeeded even though begin could not return the ticket.
+                await try_close_observed_preparation(self.abort_before_dispatch(ticket))
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise AdmissionUnavailable() from None
+
+    async def claim_dispatch(self, ticket: AdmissionTicket) -> None:
+        """Commit a one-shot claim before this caller may start provider I/O."""
+        await self._transition_dispatch(ticket, claim=True)
+
+    async def abort_before_dispatch(self, ticket: AdmissionTicket) -> None:
+        """Close an exact prepared receipt; an unknown or claimed send stays pending."""
+        await self._transition_dispatch(ticket, claim=False)
+
+    async def _transition_dispatch(self, ticket: AdmissionTicket, *, claim: bool) -> None:
+        if not isinstance(ticket, AdmissionTicket):
+            raise AdmissionDenied("INVALID_TICKET")
+        try:
+            async with UnitOfWork(self._factory) as uow:
+                s = uow.session
+                await s.execute(text("SELECT set_config('app.model_profile_id',:profile,true)"), {"profile": str(ticket.profile_id)})
+                changed = await s.scalar(text("""
+                    SELECT platform.transition_observed_model_dispatch(:profile,:call,:version,:generation,
+                        :sequence,:request_ref,:expectation,:claim,:audit)
+                """), {"profile": ticket.profile_id, "call": ticket.call_id, "version": ticket.profile_version, "generation": ticket.generation,
+                       "sequence": ticket.call_sequence, "request_ref": ticket.request_ref, "expectation": bytes.fromhex(ticket.expected_sha256),
+                       "claim": claim, "audit": new_id()})
+                if changed is not True:
+                    raise AdmissionDenied("DISPATCH_TRANSITION_REFUSED")
         except SQLAlchemyError:
             raise AdmissionUnavailable() from None
 
@@ -222,8 +268,8 @@ class ModelAdmissionGuard:
                 if expected.managed_versions.profile_version != ticket.profile_version or evidence_hash(expected).hex() != ticket.expected_sha256:
                     raise AdmissionDenied("TICKET_BINDING_MISMATCH")
                 row = (await s.execute(text(
-                    "SELECT id,generation,call_sequence,request_ref,expected_sha256,status,observed_sha256 "
-                    "FROM platform.model_admission_calls WHERE profile_id=:p AND id=:id"),
+                    "SELECT id,generation,call_sequence,request_ref,expected_sha256,status,observed_sha256,"
+                    "to_jsonb(c)->>'dispatch_phase' AS dispatch_phase FROM platform.model_admission_calls c WHERE profile_id=:p AND id=:id"),
                     {"p": ticket.profile_id, "id": ticket.call_id})).mappings().first()
                 if (row is None or row["generation"] != ticket.generation or row["call_sequence"] != ticket.call_sequence
                         or row["request_ref"] != ticket.request_ref or bytes(row["expected_sha256"]).hex() != ticket.expected_sha256):
@@ -232,6 +278,8 @@ class ModelAdmissionGuard:
                     if row["status"] == "VALIDATED" and digest is not None and hmac.compare_digest(bytes(row["observed_sha256"]), digest):
                         return
                     raise AdmissionDenied("RESULT_REUSE_MISMATCH")
+                if row["dispatch_phase"] == "PREPARED":
+                    raise AdmissionDenied("DISPATCH_CLAIM_REQUIRED")
                 if parsed is None:
                     refusal = "MALFORMED_OBSERVATION"
                 else:

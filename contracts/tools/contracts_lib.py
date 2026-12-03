@@ -13,7 +13,10 @@ from referencing.jsonschema import DRAFT202012
 CONTRACTS = Path(__file__).resolve().parent.parent
 REPO = CONTRACTS.parent
 # JSON data files in json-schema/ that are not JSON Schemas (explicit allowlist; anything else must declare $schema).
-NON_SCHEMA_DATA = {"AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json"}
+NON_SCHEMA_DATA = {
+    "AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.2.json",
+    "AI_RES_Operation_and_Readiness_Gate_State_Machine_v1.3.json",
+}
 ASYNCAPI_SPEC = CONTRACTS / "node_modules/@asyncapi/specs/schemas/3.1.0.json"
 
 
