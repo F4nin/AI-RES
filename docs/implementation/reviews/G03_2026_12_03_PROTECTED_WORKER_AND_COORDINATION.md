@@ -66,6 +66,16 @@ Backend ожидает 0143 для включения модели и подтв
 | `make infra-verify-digests` | Exit 0, 21 проверенный pin, 0 расхождений. Журнал `/tmp/g03-combined-ci-digests-retry.log`. |
 | Локальный `pre-pr` — PASS по совокупности проверок | По поручению владельца продолжены непроверенные prerequisites после исправления unit-фикстуры. Contracts 82 passed, Renovate 10 passed, backend и инфраструктура подтверждены строками выше. Непрерывный запуск `make pre-pr` завершился на указанной unit-фикстуре, а итоговый статус основан на успешных проверках составляющих. Linux CI проверяет SHA доставки. |
 
+В первом [Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47189192435)
+на `96ac2c5f1e9` native G02 остановился до проверки маршрута. Имя
+локального объекта `delivery` в G03-ветви перекрывало импорт модуля.
+Переименование в `coordination_delivery` меняет только фикстуру.
+`python3 -B -m infra.temporal_auth_poc.compose_candidate --network
+--paginate-history` с локальным образом `g03-window-renewal` прошёл
+на PostgreSQL и native Temporal: 1 passed за 24.43 с, exit 0,
+48.10 с со стартом и уборкой стека. Журнал
+`/tmp/g03-native-linux-shadow-fix-local.log`. Ruff прошёл.
+
 ECC planner и architect проверили границы защищённого запуска и
 восстановления. TDD применён к архивному DENY и Result-won.
 Независимый security review выявил стык native окна с SQL, допуск

@@ -1072,7 +1072,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
 
                 worker = await client(client_dir, native_port, "worker", host=frontend_host, lazy=False, rpc_identity="ai-res-worker-runtime")
                 cancellation = await client(client_dir, native_port, "backend-cancellation", host=frontend_host)
-                delivery = AssignedDeliveryBackend(
+                coordination_delivery = AssignedDeliveryBackend(
                     w.services.factory, start_client=publisher, cancel_client=cancellation, cancel_deadline=timedelta(seconds=2),
                 )
                 assert consultation_key is not None
@@ -1081,7 +1081,7 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
                     from .native_worker_model_scenario import exercise_native_worker_model
 
                     await exercise_native_worker_model(
-                        w, runtime, delivery, control, candidate_history, consultation_client, consultation_key,
+                        w, runtime, coordination_delivery, control, candidate_history, consultation_client, consultation_key,
                         client_dir, native_port, ca, cert, server_key,
                     )
                     return
@@ -1090,12 +1090,12 @@ async def test_native_manager_workflow_with_platform_receipts(iam_world, tmp_pat
 
                     assert terminal_key is not None
                     await exercise_native_consultation(
-                        w, runtime, worker, delivery, control, candidate_history, consultation_client, consultation_key,
+                        w, runtime, worker, coordination_delivery, control, candidate_history, consultation_client, consultation_key,
                         terminal_key, platform_host, ca, cert, server_key, monkeypatch,
                     )
                     return
                 await exercise_native_handoff(
-                    w, runtime, worker, delivery, control, candidate_history,
+                    w, runtime, worker, coordination_delivery, control, candidate_history,
                     CONTRACTS / "asyncapi/AI_RES_Domain_Events_AsyncAPI_v1.6.yaml", platform_host, ca, cert, server_key, monkeypatch,
                     deferred_readiness=deferred_readiness, consultation_client=consultation_client, consultation_key=consultation_key, native_dir=native_dir,
                     terminal_timeout=os.environ.get("G03_PROBE_HANDOFF_TIMEOUT") == "1",
