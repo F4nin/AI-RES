@@ -2,7 +2,7 @@
 
 **Фаза:** E. Knowledge, Change & Governance · **Соответствие Spec:** — (DOC-003, DOC-051; ADR-010) · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: PENDING_DEPS.** Исполнять только после перевода всех зависимостей в DONE.
+> **СТАТУС ПРОМПТА: READY.** S25 закрыт в [G03](../../groups/G03_WORK.md). Старт по поручению владельца.
 
 ## 1. Роль и полномочия
 

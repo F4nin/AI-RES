@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Add. v1.1 Inc. 15 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: IN_PROGRESS в составе G03.** Для группы применяется §11 AGENTS.md, для отдельного поручения действуют зависимости из §4.
+> **СТАТУС ПРОМПТА: DONE.** [Приёмка G03](../../groups/G03_WORK.md).
 
 ## 1. Роль и полномочия
 

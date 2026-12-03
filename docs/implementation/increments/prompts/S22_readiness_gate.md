@@ -2,7 +2,7 @@
 
 **Фаза:** D. Agent execution · **Соответствие Spec:** Spec Add. v1.1 Inc. 13; Add. v1.13–v1.14 · **Roadmap:** `docs/implementation/IMPLEMENTATION_ROADMAP.md`
 
-> **СТАТУС ПРОМПТА: IN_PROGRESS.** Внешние зависимости DONE. NCP-20 и OD-22 утверждены. [Отчёт](../S22_readiness_gate_REPORT.md).
+> **СТАТУС ПРОМПТА: DONE.** [Приёмка G03](../../groups/G03_WORK.md).
 
 ## 1. Роль и полномочия
 

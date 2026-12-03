@@ -1,5 +1,16 @@
 # CONTEXT_HANDOFF — сохранённый checkpoint
 
+## G03 DONE · 2026-12-03
+
+S22–S25 **VERIFIED / DONE** в синтетическом техническом объёме. [PR #40](https://github.com/F4nin/AI-RES/pull/40)
+влит в `main` (`7796e2e540c19931fefbb0f57aeb804664b257d4`), дерево совпадает с проверенным SHA.
+Локальные prerequisites `pre-pr` прошли после продолжения. [Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47195686508) и
+[Contracts](https://github.com/F4nin/AI-RES/actions/runs/47195686760) успешны, включая native Temporal, PostgreSQL, Bifrost и
+сканы образов. Ускорение CI влито вместе с G03.
+Для G05 по-прежнему требуются S28 и S29 из G04. Целевой допуск
+CONSULTATION и реального профиля остаётся по NCP-35 и OD-21.
+[Паспорт и доказательства](groups/G03_WORK.md).
+
 ## G03 · 2026-12-03 · ускоренная доставка
 
 По поручению владельца проверенное разбиение Linux CI перенесено в ветку
