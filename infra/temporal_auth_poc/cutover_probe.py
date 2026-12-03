@@ -16,11 +16,12 @@ from ai_res.orchestration.contracts import MANAGER_TASK_QUEUE, OperationRef, Ope
 from ai_res.orchestration.workers import manager_worker
 from ai_res.orchestration.workflows import OperationWorkflow
 from temporalio.api.common.v1 import WorkflowExecution
-from temporalio.api.enums.v1 import EventType, PendingWorkflowTaskState, TimeoutType, WorkflowExecutionStatus
+from temporalio.api.enums.v1 import TaskQueueType, EventType, PendingWorkflowTaskState, TimeoutType, WorkflowExecutionStatus
 from temporalio.api.history.v1 import History
 from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import (
     DescribeNamespaceRequest,
+    DescribeTaskQueueRequest,
     DescribeWorkflowExecutionRequest,
     GetWorkflowExecutionHistoryRequest,
     PollWorkflowTaskQueueRequest,
@@ -263,21 +264,43 @@ async def rollback(manifest: dict) -> None:
     waiting = Run(**manifest["pending"])
     handle = client.get_workflow_handle(waiting.workflow_id, run_id=waiting.run_id, result_type=OperationWorkflowResult)
     fixture = FakePlatform()
-    try:
-        async with asyncio.timeout(35), manager_worker(client, fixture):
-            result = await handle.result()
-    except TimeoutError:
-        # Report only event names/positions and pending-task metadata. No payloads or tokens.
+    async with manager_worker(client, fixture):
         try:
-            execution = await handle.describe(rpc_timeout=timedelta(seconds=3))
-            task = execution.raw_description.pending_workflow_task
-            pending = f"{PendingWorkflowTaskState.Name(task.state)} attempt {task.attempt}"
-        except RPCError as error:
-            pending = f"Describe returned {error.status.name}"
-        raise AssertionError(
-            f"stock did not finish the original Run: {pending}; ack={fixture.calls['ack']}, fail={fixture.calls['fail']}; "
-            f"history: {event_summary(stored_history(waiting))}"
-        ) from None
+            async with asyncio.timeout(35):
+                result = await handle.result()
+        except TimeoutError:
+            for index in range(4):
+                name = MANAGER_TASK_QUEUE if index == 0 else f"/_sys/{MANAGER_TASK_QUEUE}/{index}"
+                try:
+                    info = await client.workflow_service.describe_task_queue(DescribeTaskQueueRequest(
+                        namespace=NAMESPACE, task_queue=TaskQueue(name=name),
+                        task_queue_type=TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW,
+                        include_task_queue_status=True,
+                    ), timeout=timedelta(seconds=2))
+                    print(f"cutover partition={index} pollers={len(info.pollers)} backlog={info.task_queue_status.backlog_count_hint}", file=sys.stderr)
+                except RPCError as error:
+                    print(f"cutover partition={index} describe={error.status.name}", file=sys.stderr)
+            with postgres("temporal_db") as database:
+                for table in ("transfer_tasks", "tasks", "tasks_v2"):
+                    queue_key = "NULL" if table == "transfer_tasks" else "convert_from(substring(task_queue_id from 17 for octet_length(task_queue_id) - 17), 'UTF8')"
+                    data = database.execute(f"SELECT {queue_key}, task_id FROM {table} WHERE position(%s::bytea in data) > 0", (waiting.run_id.encode(),)).fetchall()
+                    print(f"cutover persisted {table}: {data}", file=sys.stderr)
+            try:
+                execution = await handle.describe(rpc_timeout=timedelta(seconds=3))
+                task = execution.raw_description.pending_workflow_task
+                pending = f"{PendingWorkflowTaskState.Name(task.state)} attempt {task.attempt}"
+            except RPCError as error:
+                pending = f"Describe returned {error.status.name}"
+            summary = (f"stock did not finish the original Run: {pending}; ack={fixture.calls['ack']}, fail={fixture.calls['fail']}; "
+                       f"history: {event_summary(stored_history(waiting))}")
+            try:
+                async with asyncio.timeout(45):
+                    late = await handle.result()
+            except TimeoutError:
+                print("cutover recovery remains pending after extra observation", file=sys.stderr)
+            else:
+                print(f"cutover same Run recovered late: {late.outcome}; ack={fixture.calls['ack']}, fail={fixture.calls['fail']}", file=sys.stderr)
+            raise AssertionError(summary) from None
     assert (result.outcome, result.status) == ("SKELETON_FAILED_CLOSED", "FAILED")
     assert fixture.calls["ack"] == fixture.calls["fail"] == 1
     history = await handle.fetch_history()

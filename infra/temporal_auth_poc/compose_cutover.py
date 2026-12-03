@@ -125,6 +125,14 @@ def main() -> None:
             restored = container_state(stock, "temporal")
             assert restored[0] not in (initial[0], protected[0]) and restored[2] == stock_image and container_state(stock, "postgres") == postgres
             print("PASS stock rollback kept the same stores and namespace and completed the original pending Run without starting another", flush=True)
+        except Exception:
+            logs = run(stock, "logs", "--no-color", "--tail", "500", "temporal", timeout=15).decode(errors="replace")
+            for value in values.values():
+                for line in value.splitlines():
+                    if line:
+                        logs = logs.replace(line, "[redacted]")
+            print(logs, file=sys.stderr, end="")
+            raise
         finally:
             run(native, "down", timeout=60)
 
