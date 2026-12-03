@@ -15,8 +15,20 @@ env:
   UV_VERSION: "0.11.31"
 jobs:
   backend:
+    if: ${{ always() }}
+    needs: [backend-core, backend-bifrost, backend-native]
     runs-on: ubuntu-24.04
-    # Includes cold native candidate builds as well as PostgreSQL integration.
+    timeout-minutes: 5
+    steps:
+      - name: Require each backend job to pass
+        env:
+          CORE: ${{ needs.backend-core.result }}
+          BIFROST: ${{ needs.backend-bifrost.result }}
+          NATIVE: ${{ needs.backend-native.result }}
+        run: test "$CORE" = success && test "$BIFROST" = success && test "$NATIVE" = success
+
+  backend-core:
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -26,12 +38,35 @@ jobs:
       - run: make backend-install
       - run: make backend-check   # ruff, mypy --strict, import-linter
       # PostgreSQL 16 integration tests (Testcontainers, same image digest as Compose): migrations, roles/grants audit, RLS, tenant context, drift
-      - run: make backend-test
+      - run: make backend-test-core
         env:
           # Identify the running test/build if a runner stalls; retain every test.
           PYTEST_ADDOPTS: "-vv --durations=15 -o faulthandler_timeout=180"
       - name: dependency audit (locked runtime set)
         run: make backend-audit
+
+  backend-bifrost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with: { version: "${{ env.UV_VERSION }}" }
+      - run: make backend-install
+      - run: make backend-test-bifrost
+        env:
+          PYTEST_ADDOPTS: "-vv --durations=15 -o faulthandler_timeout=180"
+
+  backend-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with: { version: "${{ env.UV_VERSION }}" }
+      - run: make backend-install
       - name: Build isolated G02 Temporal and test runner
         shell: bash
         run: |

@@ -50,6 +50,19 @@ DEP-01: `make renovate-check` запускает strict validator и behavioral 
 
 `make pre-pr` не заменяет дополнительные jobs CI: `make backend-audit`, `make infra-verify-digests`, hadolint/actionlint и `infra/scripts/supply_chain.sh`. Проверять оба workflow на точном опубликованном SHA, включая counts/skips и security jobs.
 
+Для текущей правки запускай `make pre-push-fast` и нужный интеграционный
+сценарий по файлу или node ID. Например, из корня репозитория:
+
+```sh
+uv run --locked --directory backend pytest -xq tests/integration/postgres/test_model_registry.py
+```
+
+В Linux CI `backend-core`, `backend-bifrost` и `backend-native` выполняются
+параллельно. Итоговый job `backend` требует успеха каждого из них. В
+локальном `make pre-pr` запускается весь backend-набор. Для измерения
+отдельного набора используются `make backend-test-core` и
+`make backend-test-bifrost`. [Профиль и проверка состава](../reviews/CI_2026_12_03_TEST_FEEDBACK.md).
+
 ### Локальные предпосылки и переносимость
 
 Для dev-secrets нужна внешняя CLI `openssl`, способная выполнить используемое в `infra/scripts/secrets_dev.py` преобразование Ed25519 PKCS#8 seed в public key (`openssl pkey -inform DER -pubout -outform DER`). Python/npm lock-файлы эту CLI не фиксируют. В приёмке системный LibreSSL 3.3.6 завершил этот вызов ошибкой, а тот же неизменённый тест с уже установленным OpenSSL 3.6.3 прошёл. Проверять `openssl version` и разрешение команды через PATH; при необходимости выбрать установленную совместимую CLI только для процесса запуска. Не записывать путь конкретного Mac в проектный config и не менять глобальный PATH как побочный эффект.

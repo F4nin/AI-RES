@@ -15,7 +15,7 @@ contracts-baseline:
 	rm -rf baseline.new && mkdir -p baseline.new && cp -R openapi asyncapi json-schema baseline.new/ && \
 	rm -rf baseline && mv baseline.new baseline
 
-.PHONY: backend-install backend-check backend-test backend-test-unit db-snapshot
+.PHONY: backend-install backend-check backend-test backend-test-core backend-test-bifrost backend-test-unit db-snapshot
 
 backend-install:
 	cd backend && uv sync --locked
@@ -26,6 +26,16 @@ backend-check:
 # Includes PostgreSQL integration tests (needs Docker; Testcontainers). Skipping them is NOT evidence.
 backend-test:
 	cd backend && uv run --locked pytest -q
+
+# Complementary CI jobs. Keep the unfiltered local pre-pr target above.
+BIFROST_TESTS := $(patsubst backend/%,%,$(wildcard backend/tests/integration/test_*bifrost*.py))
+
+backend-test-core:
+	cd backend && uv run --locked pytest -q $(addprefix --ignore=,$(BIFROST_TESTS))
+
+backend-test-bifrost:
+	@test -n "$(BIFROST_TESTS)" || { echo "No Bifrost integration test files found" >&2; exit 1; }
+	cd backend && uv run --locked pytest -q $(BIFROST_TESTS)
 
 # Fast subset without Docker (graph, config, tenant-context argument safety, import rules, event envelope vs AsyncAPI).
 backend-test-unit:

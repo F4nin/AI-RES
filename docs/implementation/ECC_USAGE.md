@@ -1,5 +1,12 @@
 # ECC_USAGE — использование Everything Claude Code
 
+## Ускорение backend-проверок CI · 2026-12-03
+
+Независимый read-only code review проверил разделение pytest-наборов,
+обязательные backend jobs, native evidence и teardown PostgreSQL-фикстур.
+Замечание о пустом Bifrost-наборе закрыто и проверено с exit 2.
+Smoke, ревью и выводы PoC связаны с веткой по [отчёту](reviews/CI_2026_12_03_TEST_FEEDBACK.md).
+
 ## G02 · регрессия проверки cutover
 
 `verification-loop` применён к точному Git diff, локальному cutover и

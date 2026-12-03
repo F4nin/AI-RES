@@ -42,8 +42,10 @@ async def api(world: Pg, tmp_path: Path) -> AsyncIterator[AsyncEngine]:
     pw.write_text(world.passwords["ai_res_api"])
     engine = create_runtime_engine(load_settings({"AI_RES_ENVIRONMENT": "test", "AI_RES_DB_HOST": world.host, "AI_RES_DB_PORT": str(world.port), "AI_RES_DB_USER": "ai_res_api",
                                                   "AI_RES_DB_PASSWORD_FILE": str(pw), "AI_RES_DB_SSLMODE": "disable", "AI_RES_DB_APPLICATION_NAME": "test-s06", "AI_RES_DB_POOL_SIZE": "4"}))
-    yield engine
-    await engine.dispose()
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 def uow(engine: AsyncEngine) -> UnitOfWork:
