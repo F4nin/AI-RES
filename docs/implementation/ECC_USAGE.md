@@ -1,5 +1,13 @@
 # ECC_USAGE — использование Everything Claude Code
 
+## G03 · Системные пакеты образов · 2026-12-03
+
+Независимый read-only security reviewer проверил ограниченность обновления
+Debian и Alpine, наличие точных пинов для amd64/arm64 и сохранение
+непривилегированного запуска, file capabilities и Compose hardening.
+Блокирующих замечаний нет. Отдельно выполнены 18 runtime-проверок и
+SBOM/Trivy четырёх собранных образов. [Проверки](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
+
 ## G03 · Ускорение Linux CI · 2026-12-03
 
 Независимый read-only review проверил перенос CI-разделения в G03,

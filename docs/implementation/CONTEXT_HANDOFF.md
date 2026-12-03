@@ -7,6 +7,10 @@ G03. Итоговый `backend` требует Core, Bifrost и Native Temporal.
 Локальный `pre-pr` — PASS по совокупности проверок после продолжения:
 backend 4 514 passed и 4 skipped, инфраструктура 396 passed, LLM PoC
 19 passed. Повтор runtime убран из Makefile. G03 IN_PROGRESS до Linux CI.
+В первом Linux CI найдено перекрытие импорта в native-фикстуре и 10 HIGH
+в системных пакетах четырёх образов. Native-сценарий после исправления
+прошёл локально. Обновлённые по ADR-344 образы прошли 18 целевых
+runtime-тестов и скан с 0 исправляемых HIGH/CRITICAL.
 [Отчёт и журналы](reviews/G03_2026_12_03_PROTECTED_WORKER_AND_COORDINATION.md).
 
 ## G03 · 2026-12-03 · защищённое исполнение и координация

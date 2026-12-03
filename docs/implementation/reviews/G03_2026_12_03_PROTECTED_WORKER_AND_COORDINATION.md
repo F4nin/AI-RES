@@ -92,9 +92,29 @@ review timerfd подтвердило открытие с новым покол�
 на точном SHA. G03 использует синтетическую модель по OD-21.
 
 Отдельный Linux CI ветки ускорения тестов на `a4a9e5d78f1d` выявил Go/Python
-registry drift и блокирующие findings в образах старой базы. У G03 уже
-есть исправления части образов по ADR-300. Нужен SBOM/Trivy итоговых
-образов G03 с актуальным сканером. [Linux CI базы](https://github.com/F4nin/AI-RES/actions/runs/47175164539).
+registry drift и блокирующие findings в образах старой базы.
+[Linux CI базы](https://github.com/F4nin/AI-RES/actions/runs/47175164539).
+
+На SHA `96ac2c5f1e9` прошли Linux contracts, infra-static, 80 Bifrost
+тестов, 148 инфраструктурных runtime-тестов и 19 проверок LLM PoC.
+Скан остановил приёмку по 10 HIGH-находкам в API, Caddy, MinIO и mc.
+После согласованного [ADR-344](../decisions/ADR-344-container-base-package-refresh.md)
+эти четыре образа пересобраны на Darwin arm64. Syft сформировал непустой
+SPDX для каждого образа. Trivy с теми же digest, порогом и исключениями,
+что и в `infra/scripts/supply_chain.sh`, сообщил 0 HIGH/CRITICAL с
+доступным исправлением на все четыре образа, exit 0. Журналы сборок
+`/tmp/g03-package-check-build-{api,caddy,minio}.log`, SBOM и JSON скана
+`/tmp/g03-package-check-scan.RvhBZ0`. Установленные версии проверены
+через `dpkg-query -W zlib1g` и `apk list --installed`.
+
+Изолированный Compose с четырьмя новыми образами поднялся.
+`AI_RES_REQUIRE_STACK=1 uv run --locked pytest tests/runtime/test_stack.py -q -rs -k …`
+дал 18 passed, 101 deselected, 6.05 с, exit 0. Срез включает HTTPS,
+атрибуты hardening, непривилегированные процессы, API и MinIO init.
+Hadolint с CI-порогом `error` прошёл, две прежние рекомендации для
+MinIO-подготовки сохранились. Независимый security review подтвердил
+пины для amd64/arm64 и сохранение file capabilities и Compose hardening.
+Журнал runtime `/tmp/g03-package-check-runtime.log`.
 
 Доставка ускоренного CI включена в `feat/g03-worker-execution` по поручению
 владельца. Исходный замер разбиения выполнен в [ветке ускорения](CI_2026_12_03_TEST_FEEDBACK.md).

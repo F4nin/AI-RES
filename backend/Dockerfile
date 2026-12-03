@@ -11,7 +11,7 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS runtime
-# Debian Bookworm LTS security updates for CVE-2025-6020 and CVE-2026-124851.
+# Debian Bookworm LTS security updates for CVE-2025-6020, CVE-2026-124851 and CVE-2026-85091.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         libpam-modules=1.5.2-6+deb12u3 \
@@ -19,6 +19,7 @@ RUN apt-get update \
         libpam-runtime=1.5.2-6+deb12u3 \
         libpam0g=1.5.2-6+deb12u3 \
         libzstd1=1.5.4+dfsg2-5+deb12u1 \
+        zlib1g=1:1.2.13.dfsg-1+deb12u1 \
  && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 aires && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin aires \
  # No package installer at runtime: pip/setuptools of the base image vendor libraries (msgpack, urllib3, ...) flagged by the image scan, and nothing needs them.
