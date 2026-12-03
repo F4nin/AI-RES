@@ -6,6 +6,8 @@
   `conceal=True` raises the same 404 as a genuinely missing object so a denial does not reveal that the object exists (IDOR, security.md).
 * Engine outage/timeout/garbage: 503 POLICY_ENGINE_UNAVAILABLE, never an allow.
 """
+import asyncio
+import math
 from dataclasses import replace
 from uuid import UUID
 
@@ -17,7 +19,7 @@ from ai_res.modules.audit.writer import SqlAuditWriter
 from ai_res.platform.ports import AuditOutcome, AuditRecord, Effect, PolicyDecision, PolicyDecisionPort, PolicyRequest, decide_or_fail
 from ai_res.platform.problems import ErrorCode, ProblemError
 from ai_res.policy.config import PolicyConfig
-from ai_res.policy.engine import REASON_RESOURCE_NOT_VISIBLE
+from ai_res.policy.engine import REASON_RESOURCE_NOT_VISIBLE, PolicyEngine
 
 
 class PolicyEnforcer:
@@ -61,6 +63,37 @@ class PolicyEnforcer:
         if rule is None or rule.audit_allow:
             await SqlAuditWriter(session).write(self._audit_record(request, decision))
 
+    async def evaluate_in_session(self, request: PolicyRequest, *, session: AsyncSession) -> PolicyDecision:
+        """Evaluate and audit both outcomes on the caller's connection.
+
+        The caller must prohibit protected reads on refusal and finish the
+        read transaction before reporting that refusal, so its audit commits.
+        """
+        engine = self._engine
+        timeout = self._timeout
+        if (not isinstance(engine, PolicyEngine) or not isinstance(timeout, (int, float))
+                or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0):
+            raise ProblemError(ErrorCode.POLICY_ENGINE_UNAVAILABLE, "Transaction-bound policy decision unavailable.")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            async with asyncio.timeout_at(deadline):
+                decision = await engine.decide_in_session(request, session=session)
+            if loop.time() >= deadline or not isinstance(decision, PolicyDecision):
+                raise ValueError("invalid or expired policy decision")
+        except Exception:
+            raise ProblemError(ErrorCode.POLICY_ENGINE_UNAVAILABLE, "Policy decision unavailable.") from None
+        try:
+            if decision.effect is Effect.ALLOW:
+                await self.record_allow(request, decision, session=session)
+            else:
+                anchor = replace(request, project_id=None) if decision.reason_code == REASON_RESOURCE_NOT_VISIBLE else request
+                record = self._denial_record(anchor, decision, request.project_id if anchor is not request else None)
+                await SqlAuditWriter(session).write(record)
+        except Exception:
+            raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "Audit unavailable; action not performed.") from None
+        return decision
+
     async def decide(self, request: PolicyRequest, *, conceal: bool = False) -> PolicyDecision:
         """Ask the engine; return the ALLOW decision or audit the refusal (own transaction) and raise. Needs no caller connection."""
         decision = await decide_or_fail(self._engine, request, timeout_seconds=self._timeout)
@@ -83,9 +116,12 @@ class PolicyEnforcer:
             async with UnitOfWork(self._factory) as uow:
                 org = UUID(request.organization_id)
                 await uow.with_tenant(org, UUID(request.project_id) if request.project_id else None)
-                record = self._audit_record(request, decision)
-                if probed_project is not None:
-                    record = replace(record, details={**(record.details or {}), "probedProjectId": probed_project})  # forensics: which id was tried
-                await SqlAuditWriter(uow.session).write(record)
+                await SqlAuditWriter(uow.session).write(self._denial_record(request, decision, probed_project))
         except Exception as exc:  # the request is denied either way; a failed denial row must not turn into an allow or hide the 403 behind a 500
             raise ProblemError(ErrorCode.DEPENDENCY_UNAVAILABLE, "Audit unavailable; action not performed.") from exc
+
+    def _denial_record(self, request: PolicyRequest, decision: PolicyDecision, probed_project: str | None) -> AuditRecord:
+        record = self._audit_record(request, decision)
+        if probed_project is not None:
+            return replace(record, details={**(record.details or {}), "probedProjectId": probed_project})
+        return record

@@ -7,7 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_res.db.cas import canonical_json
-from ai_res.modules.context.manifest import ContextManifest
+from ai_res.modules.context.manifest import RETRIEVAL_SCHEMA_VERSION, ContextManifest
 from ai_res.modules.context.types import ContextItemKind
 from ai_res.platform.ids import new_id
 from ai_res.platform.problems import ErrorCode, ProblemError
@@ -50,12 +50,21 @@ class ContextRepository:
                                        "VALUES (:i,:o,:p,'Explicit context',:v,1,:a)"),
                                   {"i": package_id, "o": org, "p": project, "v": version_id, "a": actor_id})
         else:
+            if manifest.retrieval is not None:
+                raise ValueError("Retrieved context requires a new package.")
             if type(expected_version) is not int or expected_version < 1:
                 raise ValueError("existing package requires a positive expected_version")
-            row = (await self._s.execute(text("SELECT last_version_number FROM context.context_packages WHERE id=:i AND organization_id=:o AND project_id=:p FOR UPDATE"),
-                                               {"i": package_id, "o": org, "p": project})).first()
+            row = (await self._s.execute(text("""
+                SELECT p.last_version_number, v.builder_manifest->>'schemaVersion' AS schema_version
+                FROM context.context_packages AS p
+                LEFT JOIN context.context_package_versions AS v ON v.id=p.current_version_id
+                WHERE p.id=:i AND p.organization_id=:o AND p.project_id=:p
+                FOR UPDATE OF p
+            """), {"i": package_id, "o": org, "p": project})).first()
             if row is None:
                 raise not_found()
+            if row.schema_version == RETRIEVAL_SCHEMA_VERSION:
+                raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Retrieved context requires a new package.")
             if row[0] != expected_version:
                 raise ProblemError(ErrorCode.VERSION_CONFLICT, "The resource was modified; reload and retry.")
             number = int(row[0]) + 1
@@ -73,6 +82,12 @@ class ContextRepository:
         return ContextPackageSnapshot(package_id, version_id, number, manifest)
 
     async def load(self, org: UUID, project: UUID, version_id: UUID) -> ContextPackageSnapshot:
+        return await self._load(org, project, version_id, retrieved=False)
+
+    async def load_retrieved(self, org: UUID, project: UUID, version_id: UUID) -> ContextPackageSnapshot:
+        return await self._load(org, project, version_id, retrieved=True)
+
+    async def _load(self, org: UUID, project: UUID, version_id: UUID, *, retrieved: bool) -> ContextPackageSnapshot:
         row = (await self._s.execute(text("SELECT context_package_id,version_number,content_digest,builder_manifest FROM context.context_package_versions "
                                            "WHERE id=:i AND organization_id=:o AND project_id=:p"), {"i": version_id, "o": org, "p": project})).mappings().first()
         if row is None:
@@ -80,7 +95,9 @@ class ContextRepository:
         if row["builder_manifest"] is None:
             raise ProblemError(ErrorCode.STATE_TRANSITION_NOT_ALLOWED, "Context manifest unavailable; rebuild the package.")
         try:
-            manifest = ContextManifest.from_dict(row["builder_manifest"])
+            manifest = ContextManifest.from_dict(row["builder_manifest"], allow_retrieval=retrieved)
+            if retrieved and manifest.retrieval is None:
+                raise ValueError("retrieval evidence is missing")
             if manifest.organization_id != org or manifest.project_id != project or bytes.fromhex(manifest.content_hash) != bytes(row["content_digest"]):
                 raise ValueError("manifest integrity mismatch")
             actual = (await self._s.execute(text("SELECT item_kind,source_version_id,requirement_version_id,artifact_version_id,rule_version_id,inclusion_role,locator,provenance "

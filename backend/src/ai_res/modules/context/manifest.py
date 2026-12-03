@@ -5,10 +5,13 @@ from dataclasses import dataclass
 from typing import Any, Self
 from uuid import UUID
 
+from ai_res.modules.context.retrieval_evidence import LexicalContextEvidence
 from ai_res.modules.context.types import ContextItemKind, ContextRef, ResolvedRef
 
 SCHEMA_VERSION = "1.0"
 BUILDER_VERSION = "explicit-refs-v1"
+RETRIEVAL_SCHEMA_VERSION = "1.1"
+RETRIEVAL_BUILDER_VERSION = "lexical-refs-v1"
 _MANIFEST_KEYS = frozenset({"schemaVersion", "builderVersion", "organizationId", "projectId", "items"})
 _ITEM_KEYS = frozenset({"kind", "versionId", "objectId", "versionNumber", "contentDigest"})
 
@@ -41,6 +44,7 @@ class ContextManifest:
     organization_id: UUID
     project_id: UUID
     items: tuple[ResolvedRef, ...]
+    retrieval: LexicalContextEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.organization_id, UUID) or not isinstance(self.project_id, UUID):
@@ -49,13 +53,28 @@ class ContextManifest:
             raise ValueError("manifest requires a nonempty tuple of resolved references")
         if len({item.ref for item in self.items}) != len(self.items):
             raise ValueError("manifest references must be unique")
+        if self.retrieval is not None:
+            if not isinstance(self.retrieval, LexicalContextEvidence):
+                raise ValueError("invalid lexical context evidence")
+            anchor = self.retrieval.fragments[0]
+            if (len(self.items) != 1 or self.items[0].ref != ContextRef(ContextItemKind.SOURCE_VERSION, anchor.source_version_id)
+                    or self.items[0].object_id != anchor.source_id):
+                raise ValueError("retrieval evidence requires its exact source version")
         object.__setattr__(self, "items", tuple(sorted(self.items, key=lambda item: (item.ref.kind.value, str(item.ref.version_id)))))
+
+    @property
+    def schema_version(self) -> str:
+        return SCHEMA_VERSION if self.retrieval is None else RETRIEVAL_SCHEMA_VERSION
+
+    @property
+    def builder_version(self) -> str:
+        return BUILDER_VERSION if self.retrieval is None else RETRIEVAL_BUILDER_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON object; mutation cannot change the sealed value."""
-        return {
-            "schemaVersion": SCHEMA_VERSION,
-            "builderVersion": BUILDER_VERSION,
+        content: dict[str, Any] = {
+            "schemaVersion": self.schema_version,
+            "builderVersion": self.builder_version,
             "organizationId": str(self.organization_id),
             "projectId": str(self.project_id),
             "items": [{
@@ -66,6 +85,9 @@ class ContextManifest:
                 "contentDigest": item.content_digest,
             } for item in self.items],
         }
+        if self.retrieval is not None:
+            content["retrieval"] = self.retrieval.to_dict()
+        return content
 
     @property
     def content_hash(self) -> str:
@@ -73,12 +95,20 @@ class ContextManifest:
         return hashlib.sha256(canonical).hexdigest()
 
     @classmethod
-    def from_dict(cls, value: object) -> Self:
+    def from_dict(cls, value: object, *, allow_retrieval: bool = False) -> Self:
         """Reject unsupported versions, extra fields and malformed refs without echoing data."""
-        if not isinstance(value, dict) or value.keys() != _MANIFEST_KEYS:
+        if not isinstance(value, dict):
             raise ValueError("invalid context manifest fields")
-        if value["schemaVersion"] != SCHEMA_VERSION or value["builderVersion"] != BUILDER_VERSION:
+        retrieval = None
+        version = value.get("schemaVersion"), value.get("builderVersion")
+        if allow_retrieval and version == (RETRIEVAL_SCHEMA_VERSION, RETRIEVAL_BUILDER_VERSION):
+            if value.keys() != _MANIFEST_KEYS | {"retrieval"}:
+                raise ValueError("invalid context manifest fields")
+            retrieval = LexicalContextEvidence.from_dict(value["retrieval"])
+        elif version != (SCHEMA_VERSION, BUILDER_VERSION):
             raise ValueError("unsupported context manifest version")
+        elif value.keys() != _MANIFEST_KEYS:
+            raise ValueError("invalid context manifest fields")
         if not isinstance(value["items"], list):
             raise ValueError("manifest items must be an array")
-        return cls(_identifier(value["organizationId"]), _identifier(value["projectId"]), tuple(_resolved_item(item) for item in value["items"]))
+        return cls(_identifier(value["organizationId"]), _identifier(value["projectId"]), tuple(_resolved_item(item) for item in value["items"]), retrieval)

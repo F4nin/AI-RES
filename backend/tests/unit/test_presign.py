@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from ai_res.modules.sources.presign import StorageCredentials, checksum_header, presign_url
+from ai_res.modules.sources.presign import StorageCredentials, checksum_header, presign_url, signed_get
 
 CREDS = StorageCredentials("AKIA" + "IOSFODNN7EXAMPLE",  # the public AWS documentation example; split so the secret scanner does not flag a known token format
                            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
@@ -38,3 +38,11 @@ def test_invalid_input_is_refused(kwargs: dict[str, object]) -> None:
     args.update(kwargs)
     with pytest.raises(ValueError):  # noqa: PT011 - every refusal is a ValueError by contract
         presign_url("PUT", str(args["base_url"]), str(args["path"]), {}, CREDS, region="us-east-1", now=args["now"], expires_seconds=args["expires_seconds"])  # type: ignore[arg-type]
+
+
+def test_get_header_signature_matches_published_aws_vector() -> None:
+    url, headers = signed_get(
+        "https://examplebucket.s3.amazonaws.com", "/test.txt", {"range": "bytes=0-9"}, CREDS, region="us-east-1", now=AT,
+    )
+    assert url == "https://examplebucket.s3.amazonaws.com/test.txt"
+    assert headers["authorization"].endswith("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
