@@ -217,7 +217,26 @@ func historyProbe(t *testing.T, cfg *config.Config, root string, hosts map[primi
 	}
 	hosts[primitives.HistoryService] = historyHosts
 	var verifyGeneration sync.Once
-	var generationErr error
+	verifyRoutes := func(attempt consultationactivity.Attempt) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if err := verifyFixtureHistoryGeneration(ctx, client, peer, attempt, cfg.Persistence.NumHistoryShards, address, peerAddress); err != nil {
+			t.Errorf("History shard close consultation check failed: %v", err)
+			if err := os.WriteFile("/history-control/generation-failed", nil, 0o600); err != nil {
+				t.Error("could not acknowledge failed History generation check")
+			}
+			return
+		}
+		if err := os.WriteFile("/history-control/generation-ready", nil, 0o600); err != nil {
+			t.Error("could not acknowledge the History generation check")
+			return
+		}
+		if err := exerciseFrontendHistoryRoute(t.Context(), root, client, peer, attempt,
+			common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, cfg.Persistence.NumHistoryShards),
+			&usePeer, stopPeer, startPeer); err != nil && t.Context().Err() == nil {
+			t.Errorf("isolated Frontend History routing check failed: %v", err)
+		}
+	}
 	return func(ctx context.Context, raw []byte, start activityissuance.Start) bool {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -226,41 +245,35 @@ func historyProbe(t *testing.T, cfg *config.Config, root string, hosts map[primi
 			return false
 		}
 		verifyGeneration.Do(func() {
-			generationErr = checkConsultationAfterShardClose(ctx, client, client, attempt, cfg.Persistence.NumHistoryShards, address, address)
-			if generationErr != nil {
-				return
-			}
-			generationErr = checkConsultationAfterShardClose(ctx, client, peer, attempt, cfg.Persistence.NumHistoryShards, address, peerAddress)
-			if generationErr != nil {
-				return
-			}
-			shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, cfg.Persistence.NumHistoryShards)
-			if _, err := peer.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
-				generationErr = fmt.Errorf("unload peer before returning the shard: %w", err)
-				return
-			}
-			if _, err := client.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
-				generationErr = fmt.Errorf("unload stale primary shard after peer check: %w", err)
-				return
-			}
-			if active, err := consultationactivity.ObserveOnHistory(ctx, client, attempt, 0); err != nil || !active {
-				generationErr = fmt.Errorf("primary did not recover the exact attempt (active %t, error %v)", active, err)
-				return
-			}
-			go func() {
-				if err := exerciseFrontendHistoryRoute(
-					t.Context(), root, client, peer, attempt, shardID, &usePeer, stopPeer, startPeer,
-				); err != nil && t.Context().Err() == nil {
-					t.Errorf("isolated Frontend History routing check failed: %v", err)
-				}
-			}()
+			// Keep the exact issuance witness above. The separate shard fault
+			// probe runs while the fixture can heartbeat the admitted Activity.
+			go verifyRoutes(attempt)
 		})
-		if generationErr != nil {
-			t.Errorf("History shard close consultation check failed: %v", generationErr)
-			return false
-		}
 		return true
 	}
+}
+
+func verifyFixtureHistoryGeneration(
+	ctx context.Context, primary, peer historyservice.HistoryServiceClient, attempt consultationactivity.Attempt,
+	shardCount int32, primaryAddress, peerAddress string,
+) error {
+	if err := checkConsultationAfterShardClose(ctx, primary, primary, attempt, shardCount, primaryAddress, primaryAddress); err != nil {
+		return err
+	}
+	if err := checkConsultationAfterShardClose(ctx, primary, peer, attempt, shardCount, primaryAddress, peerAddress); err != nil {
+		return err
+	}
+	shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, shardCount)
+	if _, err := peer.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+		return fmt.Errorf("unload peer before returning the shard: %w", err)
+	}
+	if _, err := primary.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+		return fmt.Errorf("unload stale primary shard after peer check: %w", err)
+	}
+	if active, err := consultationactivity.ObserveOnHistory(ctx, primary, attempt, 0); err != nil || !active {
+		return fmt.Errorf("primary did not recover the exact attempt (active %t, error %v)", active, err)
+	}
+	return nil
 }
 
 func checkIssuedConsultationActivity(
@@ -402,8 +415,8 @@ func startHistoryPeer(t *testing.T, peer historyservice.HistoryServiceClient, ad
 	return nil, errors.New("isolated History peer did not acquire its initial shard")
 }
 
-// Exercise the native range check with real PostgreSQL persistence. This runs
-// before the first Worker token leaves the disposable HANDOFF probe.
+// Exercise the native range check with real PostgreSQL persistence and a
+// live source Activity in the disposable HANDOFF probe.
 func checkConsultationAfterShardClose(
 	ctx context.Context, primary, target historyservice.HistoryServiceClient, attempt consultationactivity.Attempt,
 	shardCount int32, primaryAddress, targetAddress string,

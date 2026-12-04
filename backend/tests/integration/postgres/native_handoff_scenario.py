@@ -259,6 +259,7 @@ async def exercise_native_handoff(
     submit_successor_result = asyncio.Event()
     result_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
     qa_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
+    qa_fixture_checked = asyncio.Event()
     review_checks: Counter[tuple[str, str, str]] = Counter()
 
     class ObservedReviewControl(ManagerWorkerReviewControl):
@@ -413,6 +414,11 @@ async def exercise_native_handoff(
                 # The remaining variant exercises the final attempt. Leave the
                 # separate History ownership and restart probes to normal HANDOFF.
                 return signed_source_digest
+            async with asyncio.timeout(ACTIVITY_TIMEOUT.total_seconds()):
+                while not Path("/history-control/generation-ready").exists():
+                    if Path("/history-control/generation-failed").exists():
+                        pytest.fail("Native History generation check failed before the route-change assertions.")
+                    await asyncio.sleep(0.05)
             window_id = uuid4()
             assert await consultation_observer.observe(source_observation, window_id=window_id, minimum_remaining_seconds=0) is False
             openings = await asyncio.gather(
@@ -572,6 +578,8 @@ async def exercise_native_handoff(
 
             policy_checks = []
             observations = []
+            observation_clock = asyncio.get_running_loop().time
+            observation_start = observation_clock()
 
             async def authorize_model(attempt, profile, request):
                 purpose = "HANDOFF" if attempt.dispatch == successor else "QA_VERIFICATION" if attempt.dispatch == probe.qa_dispatch else None
@@ -581,14 +589,16 @@ async def exercise_native_handoff(
 
             class ModelLiveness:
                 async def observe(self, binding, *, window_id, minimum_remaining_seconds):
+                    started = observation_clock()
+                    elapsed = round(started - observation_start, 3)
                     try:
                         result = await consultation_observer.observe(
                             binding, window_id=window_id, minimum_remaining_seconds=minimum_remaining_seconds,
                         )
                     except RPCError as error:
-                        observations.append((minimum_remaining_seconds, error.status.name))
+                        observations.append((minimum_remaining_seconds, error.status.name, elapsed, round(observation_clock() - started, 3)))
                         raise
-                    observations.append((minimum_remaining_seconds, result))
+                    observations.append((minimum_remaining_seconds, result, elapsed, round(observation_clock() - started, 3)))
                     return result
 
             def model_diagnostics(dispatch):
@@ -733,18 +743,15 @@ async def exercise_native_handoff(
                 async with httpx.AsyncClient(base_url=endpoint, verify=tls, trust_env=False) as client:
                     attempt_transport = transport(client, dispatch, digest)
                     checkpoint_port = HttpWorkerCheckpointPort(attempt_transport)
-                    input_ready = asyncio.Event()
-
-                    async def keep_liveness():
-                        await input_ready.wait()
-                        await _heartbeat(MODEL_HEARTBEAT_INTERVAL.total_seconds())
-
                     reasoning = WorkerReasoning(
-                        WorkerPlatformModelGateway(attempt_transport), HttpWorkerRunPlatform(attempt_transport, on_input=input_ready.set), contracts,
+                        WorkerPlatformModelGateway(attempt_transport), HttpWorkerRunPlatform(attempt_transport), contracts,
                         lambda assigned: WorkerCheckpointSaver(assigned.worker_run_id, checkpoint_port, page_limit=4, write_wait_seconds=5),
                     )
-                    heartbeat = asyncio.create_task(keep_liveness())
+                    heartbeat = asyncio.create_task(_heartbeat(MODEL_HEARTBEAT_INTERVAL.total_seconds()))
                     try:
+                        # The fixture temporarily changes source facts for negative
+                        # guard checks. Finish those before using the live QA window.
+                        await qa_fixture_checked.wait()
                         receipt = await reasoning.execute(dispatch)
                     except Exception:
                         age = (utc_now() - activity.info().started_time).total_seconds()
@@ -953,6 +960,7 @@ async def exercise_native_handoff(
         await _check_ambiguous_handoff_qa(
             pg, env.engine, control_under_test, item_id, probe.assignment, successor_run, source_run, retired[0],
         )
+        qa_fixture_checked.set()
         async with asyncio.timeout(90):
             qa_receipt = await qa_outcome
         if isinstance(qa_receipt, Exception):
