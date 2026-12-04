@@ -214,7 +214,7 @@ class PlanWorkerResultConsumer:
             return None
         params["run"] = run_id
         parent = (await session.execute(text("""
-            SELECT p.id,p.workflow_run_id,p.correlation_id,w.operation_id,w.task_id
+            SELECT p.id,p.workflow_run_id,p.correlation_id,w.operation_id,w.task_id,w.derivation_reason
             FROM agents.worker_runs w
             JOIN platform.worker_dispatch_assignments a ON (a.worker_run_id,a.evaluation_id)=(w.id,w.started_with_readiness_evaluation_id)
             JOIN platform.operation_execution_assignments p ON (p.organization_id,p.project_id,p.operation_id,p.id)=
@@ -225,7 +225,8 @@ class PlanWorkerResultConsumer:
               AND (w.workflow_id,w.workflow_run_id)=(p.workflow_id,p.workflow_run_id::text)
             FOR SHARE OF p
         """), params)).one_or_none()
-        if parent is None:
+        # The independent QA consumer records the finding with the review transition.
+        if parent is None or stage == "SUBMISSION" and parent.derivation_reason == "INDEPENDENT_REVIEW":
             return None
         params.update(operation=parent.operation_id, task=parent.task_id)
         operation_status = await session.scalar(text("""
@@ -679,7 +680,8 @@ class PlanWorkerResultConsumer:
         # Only frozen SQL fragments vary by the trusted stage.
         table, identifier, predicate = (
             ("agents.worker_run_events", "event_id",
-             "c.event_type='worker_run.result_submitted' AND w.status IN ('RESULT_SUBMITTED','VALIDATING','REVIEW_PENDING')")
+             "c.event_type='worker_run.result_submitted' AND w.status IN ('RESULT_SUBMITTED','VALIDATING','REVIEW_PENDING') "
+             "AND w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW'")
             if stage == "SUBMISSION" else
             ("governance.manager_worker_result_decisions", "id", PENDING_DECISION_SQL)
         )

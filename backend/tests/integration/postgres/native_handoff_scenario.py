@@ -7,6 +7,7 @@ import json
 import secrets
 import socket
 import ssl
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import copy
 from dataclasses import replace
@@ -46,7 +47,7 @@ from ai_res.application.plan_worker_result_consumer import PlanWorkerResultConsu
 from ai_res.application.plan_worker_start_facts import PlanWorkerStartFactsSource
 from ai_res.application.platform_control import PlatformOperationControl
 from ai_res.application.worker_checkpoint_broker import WorkerCheckpointBroker
-from ai_res.application.worker_consultation_delivery import ConsultationNativeReceipt, ConsultationObservation
+from ai_res.application.worker_consultation_delivery import CONSULTATION_MAX_WINDOW_SECONDS, ConsultationNativeReceipt, ConsultationObservation
 from ai_res.application.worker_input_start import WorkerInputStart, WorkerStartPurpose
 from ai_res.application.worker_model_call import WorkerModelCall, WorkerModelCallConfig
 from ai_res.application.worker_qa_input_delivery import QAInputModelRoute, RegisteredQAInputAdmission, WorkerInputDelivery
@@ -79,6 +80,7 @@ from ai_res.orchestration.manager_workflows import BoundWorkflowCall, PlanExecut
 from ai_res.orchestration.platform_port import PlatformTransientError
 from ai_res.orchestration.worker_execution import WorkerExecutionReceipt
 from ai_res.orchestration.workers import worker_runtime_worker
+from ai_res.orchestration.workflows import ACTIVITY_TIMEOUT
 from ai_res.platform.clock import utc_now
 from ai_res.platform.config import Settings
 from ai_res.platform.problems import ErrorCode, ProblemError
@@ -257,6 +259,21 @@ async def exercise_native_handoff(
     submit_successor_result = asyncio.Event()
     result_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
     qa_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
+    qa_fixture_checked = asyncio.Event()
+    review_checks: Counter[tuple[str, str, str]] = Counter()
+
+    class ObservedReviewControl(ManagerWorkerReviewControl):
+        async def execute(self, credential, command, tenant):
+            dispatch = probe.qa_dispatch
+            role = "qa" if dispatch is not None and command.worker_run_id == dispatch.worker_run_id else "author"
+            action = command.action.value
+            try:
+                projection = await super().execute(credential, command, tenant)
+            except ProblemError as error:
+                review_checks[(role, action, error.code.value)] += 1
+                raise
+            review_checks[(role, action, "accepted")] += 1
+            return projection
 
     async def verify_frontend_route_change(observation):
         with pg.connect("temporal", dbname="temporal_db") as connection:
@@ -370,8 +387,18 @@ async def exercise_native_handoff(
             await pollers.enter_async_context(manager_poller)
             await pollers.enter_async_context(worker_poller)
             nonlocal signed_source_digest, source_observation
-            signed_source_digest = await asyncio.wait_for(source_admitted.get(), 10)
             attempt = 2 if terminal_timeout else 1
+            # A failed first delivery can reach its heartbeat timeout before Temporal retries.
+            admission_timeout = ACTIVITY_TIMEOUT.total_seconds() if terminal_timeout else 10
+            try:
+                signed_source_digest = await asyncio.wait_for(source_admitted.get(), admission_timeout)
+            except TimeoutError:
+                receipts = w.rows("""
+                    SELECT attempt FROM platform.worker_activity_receipts
+                    WHERE assignment_id=%s AND workflow_run_id=%s ORDER BY attempt
+                """, dispatch.assignment_id, self.workflow_run)
+                phases = [event.WhichOneof("attributes") for event in history_for(pg, self.workflow_run)[-16:]]
+                raise AssertionError(f"Native source attempt {attempt} did not start. Receipts: {receipts}. History: {phases}.") from None
             rows = w.rows("""
                 SELECT native_start_request_id,native_start_stamp,scheduled_event_id,namespace FROM platform.worker_activity_receipts
                 WHERE token_digest=%s AND assignment_id=%s AND workflow_run_id=%s AND attempt=%s
@@ -387,6 +414,13 @@ async def exercise_native_handoff(
                 # The remaining variant exercises the final attempt. Leave the
                 # separate History ownership and restart probes to normal HANDOFF.
                 return signed_source_digest
+            (native_dir / "consultation-check-generation").touch(exist_ok=False)
+            generation_failure = Path("/history-control/generation-failed")
+            async with asyncio.timeout(ACTIVITY_TIMEOUT.total_seconds()):
+                while not Path("/history-control/generation-ready").exists():
+                    if generation_failure.exists():
+                        pytest.fail(f"Native History generation check failed: {generation_failure.read_text().strip()}")
+                    await asyncio.sleep(0.05)
             window_id = uuid4()
             assert await consultation_observer.observe(source_observation, window_id=window_id, minimum_remaining_seconds=0) is False
             openings = await asyncio.gather(
@@ -546,6 +580,8 @@ async def exercise_native_handoff(
 
             policy_checks = []
             observations = []
+            observation_clock = asyncio.get_running_loop().time
+            observation_start = observation_clock()
 
             async def authorize_model(attempt, profile, request):
                 purpose = "HANDOFF" if attempt.dispatch == successor else "QA_VERIFICATION" if attempt.dispatch == probe.qa_dispatch else None
@@ -555,14 +591,16 @@ async def exercise_native_handoff(
 
             class ModelLiveness:
                 async def observe(self, binding, *, window_id, minimum_remaining_seconds):
+                    started = observation_clock()
+                    elapsed = round(started - observation_start, 3)
                     try:
                         result = await consultation_observer.observe(
                             binding, window_id=window_id, minimum_remaining_seconds=minimum_remaining_seconds,
                         )
                     except RPCError as error:
-                        observations.append((minimum_remaining_seconds, error.status.name))
+                        observations.append((minimum_remaining_seconds, error.status.name, elapsed, round(observation_clock() - started, 3)))
                         raise
-                    observations.append((minimum_remaining_seconds, result))
+                    observations.append((minimum_remaining_seconds, result, elapsed, round(observation_clock() - started, 3)))
                     return result
 
             def model_diagnostics(dispatch):
@@ -574,7 +612,9 @@ async def exercise_native_handoff(
                 return f"Run status, holds, dispatch checks: {counts}. Model Policy: {policy_checks}. Native observations: {observations}."
 
             model_call = WorkerModelCall(
-                authority, delivery, WorkerModelCallConfig(factory, model_transport, authorize_model, ModelLiveness(), 2.5, 3.0, GatewayPolicy()),
+                authority, delivery,
+                WorkerModelCallConfig(factory, model_transport, authorize_model, ModelLiveness(),
+                                      CONSULTATION_MAX_WINDOW_SECONDS, 3.0, GatewayPolicy()),
                 max_response_bytes=4096,
             )
             app = create_worker_checkpoint_app(
@@ -705,18 +745,15 @@ async def exercise_native_handoff(
                 async with httpx.AsyncClient(base_url=endpoint, verify=tls, trust_env=False) as client:
                     attempt_transport = transport(client, dispatch, digest)
                     checkpoint_port = HttpWorkerCheckpointPort(attempt_transport)
-                    input_ready = asyncio.Event()
-
-                    async def keep_liveness():
-                        await input_ready.wait()
-                        await _heartbeat(MODEL_HEARTBEAT_INTERVAL.total_seconds())
-
                     reasoning = WorkerReasoning(
-                        WorkerPlatformModelGateway(attempt_transport), HttpWorkerRunPlatform(attempt_transport, on_input=input_ready.set), contracts,
+                        WorkerPlatformModelGateway(attempt_transport), HttpWorkerRunPlatform(attempt_transport), contracts,
                         lambda assigned: WorkerCheckpointSaver(assigned.worker_run_id, checkpoint_port, page_limit=4, write_wait_seconds=5),
                     )
-                    heartbeat = asyncio.create_task(keep_liveness())
+                    heartbeat = asyncio.create_task(_heartbeat(MODEL_HEARTBEAT_INTERVAL.total_seconds()))
                     try:
+                        # The fixture temporarily changes source facts for negative
+                        # guard checks. Finish those before using the live QA window.
+                        await qa_fixture_checked.wait()
                         receipt = await reasoning.execute(dispatch)
                     except Exception:
                         age = (utc_now() - activity.info().started_time).total_seconds()
@@ -925,6 +962,7 @@ async def exercise_native_handoff(
         await _check_ambiguous_handoff_qa(
             pg, env.engine, control_under_test, item_id, probe.assignment, successor_run, source_run, retired[0],
         )
+        qa_fixture_checked.set()
         async with asyncio.timeout(90):
             qa_receipt = await qa_outcome
         if isinstance(qa_receipt, Exception):
@@ -980,16 +1018,20 @@ async def exercise_native_handoff(
             assert w.rows("SELECT status FROM work.tasks WHERE id=%s", task_id) == [("READY",)], name
             assert w.rows("SELECT count(*) FROM work.task_events WHERE task_id=%s AND event_type='task.completed'", task_id) == [(0,)], name
 
-        # The real Manager Activities review the QA result and then the author's result; nothing is consumed yet.
-        await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=4, timeout_seconds=6)
         reference = BoundWorkflowCall(
             OperationRef(str(qa_dispatch.operation_id), str(ORG_A), str(PRJ_A)),
             str(probe.assignment), workflow_id_for(qa_dispatch.operation_id), str(probe.workflow_run),
         )
-        qa_snapshot = await control.read_worker_result_review(
-            reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
-        )
-        assert qa_snapshot.qa_run_review_id is not None
+        # A submitted QA Result is hidden until the Backend has projected its independent review.
+        with pytest.raises(PlatformWorkerReviewPending):
+            await control.read_worker_result_review(
+                reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
+            )
+        # The real Manager Activities review the QA result and then the author's result; nothing is consumed yet.
+        await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=4, timeout_seconds=6)
+        assert w.rows("""
+            SELECT reviewer_result_id,readiness_evaluation_id FROM governance.worker_review_findings WHERE reviewer_worker_run_id=%s
+        """, qa_dispatch.worker_run_id) == [(qa_receipt.worker_result_id, qa_dispatch.readiness_evaluation_id)]
         try:
             async with asyncio.timeout(120):
                 while not (w.rows("SELECT 1 FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)
@@ -1000,12 +1042,13 @@ async def exercise_native_handoff(
             asked = [str(call.args[0].request_id) for call in review_gateway.chat.await_args_list[-12:]]
             actions = w.rows("SELECT allowed_actions FROM platform.operation_execution_assignments WHERE operation_id=%s", successor.operation_id)
             events = history_for(pg, probe.workflow_run)
-            run_ids = (qa_dispatch.worker_run_id, successor.worker_run_id)
-            exact = tuple(f"worker-run-{run_id}" for run_id in run_ids)
-            review_prefixes = tuple(f"{kind}/{run_id}/" for run_id in run_ids for kind in ("manager-review", "manager-receipt", "manager-qa-recovery"))
             scheduled = {
-                event.event_id for event in events if event.HasField("activity_task_scheduled_event_attributes")
-                and ((activity_id := event.activity_task_scheduled_event_attributes.activity_id) in exact or activity_id.startswith(review_prefixes))
+                event.event_id: (role, kind)
+                for event in events if event.HasField("activity_task_scheduled_event_attributes")
+                for role, run_id in (("qa", qa_dispatch.worker_run_id), ("author", successor.worker_run_id))
+                for kind in ("worker-run", "manager-review", "manager-receipt", "manager-qa-recovery")
+                if (activity_id := event.activity_task_scheduled_event_attributes.activity_id) == f"{kind}-{run_id}"
+                or activity_id.startswith(f"{kind}/{run_id}/")
             }
             phases = [
                 (event.event_id, name) for event in events if (name := event.WhichOneof("attributes")) is not None
@@ -1015,11 +1058,20 @@ async def exercise_native_handoff(
             raise AssertionError(
                 f"Manager review was not recorded: gateway_calls={review_gateway.chat.await_count} gateway_recent={asked} "
                 f"qa={qa_dispatch.worker_run_id} qa_status={qa_status} actions={actions} "
-                f"scheduled={sorted(scheduled)[-12:]} history={phases[-24:]}",
+                f"review_checks={dict(review_checks)} scheduled={sorted(scheduled.items())[-12:]} history={phases[-24:]}",
             ) from None
         decision_id, = w.rows("SELECT id FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)[0]
         assert review_gateway.chat.await_count == 2, review_gateway.chat.await_count
         assert w.rows("SELECT status FROM agents.worker_runs WHERE id=%s", qa_dispatch.worker_run_id) == [("COMPLETED",)]
+        [(qa_decision_id, qa_review_id)] = w.rows("""
+            SELECT id, review_id FROM governance.manager_qa_result_decisions
+            WHERE assignment_id=%s AND workflow_run_id=%s AND worker_run_id=%s AND worker_result_id=%s
+        """, probe.assignment, probe.workflow_run, qa_dispatch.worker_run_id, qa_receipt.worker_result_id)
+        # Wait for the committed opinion above so this extra HTTP read cannot race its second Policy binding check.
+        qa_snapshot = await control.read_worker_result_review(
+            reference, qa_dispatch.worker_run_id, qa_receipt.worker_result_id, max_bytes=100_000,
+        )
+        assert (qa_snapshot.qa_run_decision_id, qa_snapshot.qa_run_review_id) == (qa_decision_id, qa_review_id)
         assert_task_open("before_consumption")
         # A live candidate keeps the Task open although the successor's Run completes.
         with broken("sibling_unstarted_candidate"):
@@ -1234,7 +1286,7 @@ async def exercise_native_handoff(
         )
         deferred_readiness[1].bind(probe.readiness_input_control)
         deferred_readiness[0].bind(ManagerReadinessControl(env.factory, DecisionPolicy(), timeout_seconds=2))
-        deferred_readiness[2].bind(ManagerWorkerReviewControl(env.factory, ReviewPolicy(), timeout_seconds=2, max_projection_bytes=100_000))
+        deferred_readiness[2].bind(ObservedReviewControl(env.factory, ReviewPolicy(), timeout_seconds=2, max_projection_bytes=100_000))
     readiness_gateway = AsyncMock(spec=LLMGatewayPort)
 
     async def readiness_reply(request):

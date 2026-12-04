@@ -89,7 +89,10 @@ func TestServeNativePostgresProbe(t *testing.T) {
 		var check func(context.Context, []byte, activityissuance.Start) bool
 		handoff := os.Getenv("G02_PROBE_HANDOFF") == "1"
 		if handoff || os.Getenv("G02_PROBE_CONSULTATION") == "1" {
-			check = historyProbe(t, cfg, root, hosts, handoff)
+			// Only the cancellation scenario drives the History peer and route changes.
+			// The terminal-timeout scenario still checks each issued Activity against History.
+			testHistoryRouting := handoff && os.Getenv("G03_PROBE_HANDOFF_TIMEOUT") != "1"
+			check = historyProbe(t, cfg, root, hosts, testHistoryRouting)
 		}
 		if err := serveNativeProbeWith(cfg, root, true, "https://platform-api:8443", check, options...); err != nil {
 			t.Fatal(err)
@@ -214,7 +217,33 @@ func historyProbe(t *testing.T, cfg *config.Config, root string, hosts map[primi
 	}
 	hosts[primitives.HistoryService] = historyHosts
 	var verifyGeneration sync.Once
-	var generationErr error
+	verifyRoutes := func(attempt consultationactivity.Attempt) {
+		// Start only after the SDK has received this exact Activity.
+		if err := waitForFixtureSignal(t.Context(), root, "consultation-check-generation"); err != nil {
+			t.Errorf("History generation check was not requested: %v", err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if err := verifyFixtureHistoryGeneration(ctx, client, peer, attempt, cfg.Persistence.NumHistoryShards, address, peerAddress, &usePeer); err != nil {
+			t.Errorf("History shard close consultation check failed: %v", err)
+			if err := os.WriteFile("/history-control/generation-failed.tmp", []byte(err.Error()), 0o600); err != nil {
+				t.Error("could not write failed History generation check")
+			} else if err := os.Rename("/history-control/generation-failed.tmp", "/history-control/generation-failed"); err != nil {
+				t.Error("could not acknowledge failed History generation check")
+			}
+			return
+		}
+		if err := os.WriteFile("/history-control/generation-ready", nil, 0o600); err != nil {
+			t.Error("could not acknowledge the History generation check")
+			return
+		}
+		if err := exerciseFrontendHistoryRoute(t.Context(), root, client, peer, attempt,
+			common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, cfg.Persistence.NumHistoryShards),
+			&usePeer, stopPeer, startPeer); err != nil && t.Context().Err() == nil {
+			t.Errorf("isolated Frontend History routing check failed: %v", err)
+		}
+	}
 	return func(ctx context.Context, raw []byte, start activityissuance.Start) bool {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -223,41 +252,41 @@ func historyProbe(t *testing.T, cfg *config.Config, root string, hosts map[primi
 			return false
 		}
 		verifyGeneration.Do(func() {
-			generationErr = checkConsultationAfterShardClose(ctx, client, client, attempt, cfg.Persistence.NumHistoryShards, address, address)
-			if generationErr != nil {
-				return
-			}
-			generationErr = checkConsultationAfterShardClose(ctx, client, peer, attempt, cfg.Persistence.NumHistoryShards, address, peerAddress)
-			if generationErr != nil {
-				return
-			}
-			shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, cfg.Persistence.NumHistoryShards)
-			if _, err := peer.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
-				generationErr = fmt.Errorf("unload peer before returning the shard: %w", err)
-				return
-			}
-			if _, err := client.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
-				generationErr = fmt.Errorf("unload stale primary shard after peer check: %w", err)
-				return
-			}
-			if active, err := consultationactivity.ObserveOnHistory(ctx, client, attempt, 0); err != nil || !active {
-				generationErr = fmt.Errorf("primary did not recover the exact attempt (active %t, error %v)", active, err)
-				return
-			}
-			go func() {
-				if err := exerciseFrontendHistoryRoute(
-					t.Context(), root, client, peer, attempt, shardID, &usePeer, stopPeer, startPeer,
-				); err != nil && t.Context().Err() == nil {
-					t.Errorf("isolated Frontend History routing check failed: %v", err)
-				}
-			}()
+			// Keep the exact issuance witness above. The separate shard fault
+			// probe runs while the fixture can heartbeat the admitted Activity.
+			go verifyRoutes(attempt)
 		})
-		if generationErr != nil {
-			t.Errorf("History shard close consultation check failed: %v", generationErr)
-			return false
-		}
 		return true
 	}
+}
+
+func verifyFixtureHistoryGeneration(
+	ctx context.Context, primary, peer historyservice.HistoryServiceClient, attempt consultationactivity.Attempt,
+	shardCount int32, primaryAddress, peerAddress string, usePeer *atomic.Bool,
+) error {
+	defer usePeer.Store(false)
+	if err := checkConsultationAfterShardClose(ctx, primary, primary, attempt, shardCount, primaryAddress, primaryAddress, nil); err != nil {
+		return err
+	}
+	// Publish the successor before acquiring its range so ordinary Temporal
+	// requests cannot independently reacquire the old History route.
+	if err := checkConsultationAfterShardClose(ctx, primary, peer, attempt, shardCount, primaryAddress, peerAddress, func() {
+		usePeer.Store(true)
+	}); err != nil {
+		return err
+	}
+	shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, shardCount)
+	if _, err := peer.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+		return fixtureHistoryError("unload peer before returning the shard", err)
+	}
+	usePeer.Store(false)
+	if _, err := primary.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
+		return fixtureHistoryError("unload stale primary shard after peer check", err)
+	}
+	if active, err := consultationactivity.ObserveOnHistory(ctx, primary, attempt, 0); err != nil || !active {
+		return fixtureHistoryError("primary did not recover the exact attempt", err)
+	}
+	return nil
 }
 
 func checkIssuedConsultationActivity(
@@ -294,32 +323,32 @@ func checkIssuedConsultationActivity(
 	return attempt, true
 }
 
-// The Backend fixture can signal route changes and a restart with fixed files.
-// It supplies neither an address nor credentials via the control seam.
+// The Backend fixture signals these operations using fixed files.
+func waitForFixtureSignal(ctx context.Context, root, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(filepath.Join(root, name)); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func exerciseFrontendHistoryRoute(
 	ctx context.Context, root string, primary, peer historyservice.HistoryServiceClient,
 	attempt consultationactivity.Attempt, shardID int32, usePeer *atomic.Bool,
 	stopPeer func(), startPeer func() (func(), error),
 ) error {
 	defer func() { stopPeer() }()
-	wait := func(name string) error {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if _, err := os.Stat(filepath.Join(root, name)); err == nil {
-				return nil
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			select {
-			case <-ticker.C:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-	}
 	acquire := func(client historyservice.HistoryServiceClient, routeToPeer bool) error {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -335,14 +364,14 @@ func exerciseFrontendHistoryRoute(
 		}
 		return nil
 	}
-	if err := wait("consultation-use-peer"); err != nil {
+	if err := waitForFixtureSignal(ctx, root, "consultation-use-peer"); err != nil {
 		return err
 	}
 	defer usePeer.Store(false)
 	if err := acquire(peer, true); err != nil {
 		return err
 	}
-	if err := wait("consultation-stop-peer"); err != nil {
+	if err := waitForFixtureSignal(ctx, root, "consultation-stop-peer"); err != nil {
 		return err
 	}
 	stopPeer()
@@ -351,7 +380,7 @@ func exerciseFrontendHistoryRoute(
 	}
 	// Keep the same address published while its process is gone. The
 	// Backend must observe a failed call before the fixture can restart it.
-	if err := wait("consultation-start-peer"); err != nil {
+	if err := waitForFixtureSignal(ctx, root, "consultation-start-peer"); err != nil {
 		return err
 	}
 	replacementStop, err := startPeer()
@@ -359,7 +388,7 @@ func exerciseFrontendHistoryRoute(
 		return err
 	}
 	stopPeer = replacementStop
-	if err := wait("consultation-use-primary"); err != nil {
+	if err := waitForFixtureSignal(ctx, root, "consultation-use-primary"); err != nil {
 		return err
 	}
 	return acquire(primary, false)
@@ -399,11 +428,11 @@ func startHistoryPeer(t *testing.T, peer historyservice.HistoryServiceClient, ad
 	return nil, errors.New("isolated History peer did not acquire its initial shard")
 }
 
-// Exercise the native range check with real PostgreSQL persistence. This runs
-// before the first Worker token leaves the disposable HANDOFF probe.
+// Exercise the native range check with real PostgreSQL persistence and a
+// live source Activity in the disposable HANDOFF probe.
 func checkConsultationAfterShardClose(
 	ctx context.Context, primary, target historyservice.HistoryServiceClient, attempt consultationactivity.Attempt,
-	shardCount int32, primaryAddress, targetAddress string,
+	shardCount int32, primaryAddress, targetAddress string, publishRoute func(),
 ) error {
 	shardID := common.WorkflowIDToHistoryShard(attempt.Workflow.NamespaceID, attempt.Workflow.WorkflowID, shardCount)
 	readShard := func(client historyservice.HistoryServiceClient) (*shardpb.ShardInfo, error) {
@@ -439,32 +468,35 @@ func checkConsultationAfterShardClose(
 
 	before, err := readShard(primary)
 	if err != nil || !strings.HasPrefix(before.GetOwner(), primaryAddress+"-") {
-		return fmt.Errorf("primary did not own the original persisted range (error %v)", err)
+		return fixtureHistoryError("primary did not own the original persisted range", err)
 	}
 	const duration = 5 * time.Second
 	windowDeadline := time.Now().Add(duration)
 	oldWindow := uuid.New()
 	if err := observe(primary, oldWindow, duration, true); err != nil {
-		return fmt.Errorf("open on the original range: %w", err)
+		return fixtureHistoryError("open on the original range", err)
 	}
 	if current, err := readShard(primary); err != nil || current.GetRangeId() != before.GetRangeId() {
-		return fmt.Errorf("range changed during opening (error %v)", err)
+		return fixtureHistoryError("range changed during opening", err)
 	}
 	// The peer booted first and can still cache its old range. Drop that
 	// context so its next observation acquires a new persisted range.
 	if _, err := target.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: shardID}); err != nil {
-		return fmt.Errorf("unload the target shard context: %w", err)
+		return fixtureHistoryError("unload the target shard context", err)
+	}
+	if publishRoute != nil {
+		publishRoute()
 	}
 
 	// Opening a different window must load the same live Activity on the
 	// reacquired shard. An RPC failure or terminal Activity cannot pass.
 	freshWindow := uuid.New()
 	if err := observe(target, freshWindow, duration, true); err != nil {
-		return fmt.Errorf("open on the reacquired shard: %w", err)
+		return fixtureHistoryError("open on the reacquired shard", err)
 	}
 	after, err := readShard(target)
 	if err != nil || after.GetRangeId() <= before.GetRangeId() || !strings.HasPrefix(after.GetOwner(), targetAddress+"-") {
-		return fmt.Errorf("target did not acquire a newer persisted shard range (error %v)", err)
+		return fixtureHistoryError("target did not acquire a newer persisted shard range", err)
 	}
 	if primaryAddress != targetAddress {
 		// Still able to reach the original process directly with the
@@ -473,19 +505,26 @@ func checkConsultationAfterShardClose(
 		err := observe(primary, oldWindow, 0, false)
 		var lost *serviceerror.ShardOwnershipLost
 		if !errors.As(serviceerror.FromStatus(status.Convert(err)), &lost) {
-			return fmt.Errorf("former owner did not report persisted ownership loss (error %v)", err)
+			return fixtureHistoryError("former owner did not report persisted ownership loss", err)
 		}
 	}
 	if err := observe(target, oldWindow, 0, false); err != nil {
-		return fmt.Errorf("reject the old window: %w", err)
+		return fixtureHistoryError("reject the old window", err)
 	}
 	if err := observe(target, freshWindow, 0, true); err != nil {
-		return fmt.Errorf("confirm the fresh window: %w", err)
+		return fixtureHistoryError("confirm the fresh window", err)
 	}
 	if !time.Now().Before(windowDeadline) {
 		return errors.New("test exceeded the original window and did not prove range isolation")
 	}
 	return nil
+}
+
+func fixtureHistoryError(phase string, err error) error {
+	if err == nil {
+		return errors.New(phase)
+	}
+	return fmt.Errorf("%s (gRPC status %s)", phase, status.Code(err))
 }
 
 func privateFixtureIP(t *testing.T, name string) string {

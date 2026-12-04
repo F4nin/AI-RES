@@ -53,7 +53,11 @@ _READ = text("""
 """ + _SUBMISSIONS + " AND e.event_id=:event FOR SHARE OF p")
 _PAGE_FILTER = """
       AND (CAST(:after AS uuid) IS NULL OR e.event_id>:after)
-      AND w.status IN ('RESULT_SUBMITTED','VALIDATING')
+      AND (w.status IN ('RESULT_SUBMITTED','VALIDATING') OR (
+          w.status='REVIEW_PENDING' AND NOT EXISTS (
+              SELECT 1 FROM governance.worker_review_findings finding WHERE finding.review_id=review.id
+          )
+      ))
       AND EXISTS (SELECT 1 FROM operations.operations op
           WHERE (op.organization_id,op.project_id,op.id)=(w.organization_id,w.project_id,w.operation_id)
             AND op.status IN ('RUNNING','WAITING_FOR_DEPENDENCY'))
@@ -80,22 +84,34 @@ async def record_submitted_qa_review(
         FOR NO KEY UPDATE
     """), params | {"operation": candidate.operation_id}) is None:
         return None
+    # Older result consumers could request review before the independent finding
+    # was recorded. Repair that state only for the original signed submission.
     status = await session.scalar(text("""
-        SELECT status FROM agents.worker_runs
-        WHERE (organization_id,project_id,operation_id,id)=(:org,:project,:operation,:run)
-          AND result_ref->>'id'=:result
-        FOR NO KEY UPDATE
-    """), params | {"operation": candidate.operation_id, "run": candidate.reviewer_run_id, "result": str(candidate.result_id)})
-    if status not in {"RESULT_SUBMITTED", "VALIDATING", "REVIEW_PENDING"}:
+        SELECT w.status FROM agents.worker_runs w
+        WHERE (w.organization_id,w.project_id,w.operation_id,w.id)=(:org,:project,:operation,:run)
+          AND w.result_ref->>'id'=:result
+          AND (w.status IN ('RESULT_SUBMITTED','VALIDATING') OR (
+              w.status='REVIEW_PENDING' AND EXISTS (
+                  SELECT 1 FROM agents.worker_run_events requested
+                  WHERE requested.worker_run_id=w.id
+                    AND requested.event_type='worker_run.review_requested' AND requested.schema_version=1
+                    AND requested.actor_type='SYSTEM' AND requested.from_status='VALIDATING' AND requested.to_status='REVIEW_PENDING'
+                    AND requested.causation_id=:event AND requested.correlation_id=:correlation
+              )
+          ))
+        FOR NO KEY UPDATE OF w
+    """), params | {"operation": candidate.operation_id, "run": candidate.reviewer_run_id,
+                    "result": str(candidate.result_id), "correlation": candidate.correlation_id})
+    if status is None:
         return None
     finding = await record_independent_review(
         session, review_id=candidate.review_id, reviewer_run_id=candidate.reviewer_run_id,
         reviewer_result_id=candidate.result_id, correlation_id=candidate.correlation_id,
     )
-    if status == "REVIEW_PENDING":
-        return finding
     if await _independent_evidence(session, finding.assignment.target, finding.assignment.review_id) != finding:
         raise ProblemError(ErrorCode.ACCESS_DENIED, "The exact QA evidence is no longer available.")
+    if status == "REVIEW_PENDING":
+        return finding
     runs = WorkerRunRepository(session)
     run = await runs.get(candidate.reviewer_run_id)
     assert run is not None

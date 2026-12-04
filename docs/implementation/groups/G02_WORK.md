@@ -1,5 +1,31 @@
 # G02 — Инструменты и планирование Manager
 
+## Тайм-аут возобновления при откате Temporal · 2026-12-04
+
+На merge SHA `7796e2e540c` первоначальная попытка отклонена и её
+`WORKFLOW_TASK_TIMED_OUT` сохранён. После возврата stock Temporal
+исходный Run оставался в `SCHEDULED`, attempt 2, `ack=0`, `fail=0`
+на отметке 35 секунд. В PR тот же Git tree прошёл все фазы.
+[Лог merge](https://github.com/F4nin/AI-RES/actions/runs/47201267196/job/144593245335) ·
+[Лог PR](https://github.com/F4nin/AI-RES/actions/runs/47195686508/job/144573226464).
+
+В исходном тесте новый Worker сразу после отката использовал один poller
+для общей очереди. Сервер Temporal 1.29.7 распределяет задачи по четырём
+партициям `ai-res-manager`, а вызов long poll может длиться до минуты.
+В рамках фикстуры rollback Worker начинает без sticky cache и опрашивает
+все четыре обычные партиции. Те же Workflow и три Activity, лимит 35 с,
+ID исходного Run, ожидаемый исход, однократные `ack` и `fail`, проверка
+закрытых историй и replay сохранены. Изменение ограничено probe.
+[Партиции Temporal](https://github.com/temporalio/temporal/blob/v1.29.7/common/dynamicconfig/shared_constants.go) ·
+[Настройки Python SDK](https://python.temporal.io/temporalio.worker.Worker.html).
+
+`python -B -m infra.temporal_auth_poc.compose_cutover` на изолированном
+Linux arm64 Compose под Docker Desktop, Temporal 1.29.7 и SDK 1.36.0:
+с правкой 3/3, exit 0, 60.78–97.09 с. Восемь локальных прогонов с исходным
+Worker прошли, поэтому журнал merge подтверждает симптом, причина
+сбоя на раннере уточняется. [Короткий Linux-прогон диагностики](https://github.com/F4nin/AI-RES/actions/runs/47205583888).
+Ruff, `git diff --check` и независимое read-only review прошли.
+
 ## Регрессия проверки plaintext при cutover
 
 После PR #36 проверка `compose_cutover` завершилась с кодом 1 на merge
