@@ -414,10 +414,12 @@ async def exercise_native_handoff(
                 # The remaining variant exercises the final attempt. Leave the
                 # separate History ownership and restart probes to normal HANDOFF.
                 return signed_source_digest
+            (native_dir / "consultation-check-generation").touch(exist_ok=False)
+            generation_failure = Path("/history-control/generation-failed")
             async with asyncio.timeout(ACTIVITY_TIMEOUT.total_seconds()):
                 while not Path("/history-control/generation-ready").exists():
-                    if Path("/history-control/generation-failed").exists():
-                        pytest.fail("Native History generation check failed before the route-change assertions.")
+                    if generation_failure.exists():
+                        pytest.fail(f"Native History generation check failed: {generation_failure.read_text().strip()}")
                     await asyncio.sleep(0.05)
             window_id = uuid4()
             assert await consultation_observer.observe(source_observation, window_id=window_id, minimum_remaining_seconds=0) is False
