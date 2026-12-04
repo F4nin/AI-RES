@@ -47,7 +47,7 @@ from ai_res.application.plan_worker_result_consumer import PlanWorkerResultConsu
 from ai_res.application.plan_worker_start_facts import PlanWorkerStartFactsSource
 from ai_res.application.platform_control import PlatformOperationControl
 from ai_res.application.worker_checkpoint_broker import WorkerCheckpointBroker
-from ai_res.application.worker_consultation_delivery import ConsultationNativeReceipt, ConsultationObservation
+from ai_res.application.worker_consultation_delivery import CONSULTATION_MAX_WINDOW_SECONDS, ConsultationNativeReceipt, ConsultationObservation
 from ai_res.application.worker_input_start import WorkerInputStart, WorkerStartPurpose
 from ai_res.application.worker_model_call import WorkerModelCall, WorkerModelCallConfig
 from ai_res.application.worker_qa_input_delivery import QAInputModelRoute, RegisteredQAInputAdmission, WorkerInputDelivery
@@ -80,6 +80,7 @@ from ai_res.orchestration.manager_workflows import BoundWorkflowCall, PlanExecut
 from ai_res.orchestration.platform_port import PlatformTransientError
 from ai_res.orchestration.worker_execution import WorkerExecutionReceipt
 from ai_res.orchestration.workers import worker_runtime_worker
+from ai_res.orchestration.workflows import ACTIVITY_TIMEOUT
 from ai_res.platform.clock import utc_now
 from ai_res.platform.config import Settings
 from ai_res.platform.problems import ErrorCode, ProblemError
@@ -385,8 +386,18 @@ async def exercise_native_handoff(
             await pollers.enter_async_context(manager_poller)
             await pollers.enter_async_context(worker_poller)
             nonlocal signed_source_digest, source_observation
-            signed_source_digest = await asyncio.wait_for(source_admitted.get(), 10)
             attempt = 2 if terminal_timeout else 1
+            # A failed first delivery can reach its heartbeat timeout before Temporal retries.
+            admission_timeout = ACTIVITY_TIMEOUT.total_seconds() if terminal_timeout else 10
+            try:
+                signed_source_digest = await asyncio.wait_for(source_admitted.get(), admission_timeout)
+            except TimeoutError:
+                receipts = w.rows("""
+                    SELECT attempt FROM platform.worker_activity_receipts
+                    WHERE assignment_id=%s AND workflow_run_id=%s ORDER BY attempt
+                """, dispatch.assignment_id, self.workflow_run)
+                phases = [event.WhichOneof("attributes") for event in history_for(pg, self.workflow_run)[-16:]]
+                raise AssertionError(f"Native source attempt {attempt} did not start. Receipts: {receipts}. History: {phases}.") from None
             rows = w.rows("""
                 SELECT native_start_request_id,native_start_stamp,scheduled_event_id,namespace FROM platform.worker_activity_receipts
                 WHERE token_digest=%s AND assignment_id=%s AND workflow_run_id=%s AND attempt=%s
@@ -589,7 +600,9 @@ async def exercise_native_handoff(
                 return f"Run status, holds, dispatch checks: {counts}. Model Policy: {policy_checks}. Native observations: {observations}."
 
             model_call = WorkerModelCall(
-                authority, delivery, WorkerModelCallConfig(factory, model_transport, authorize_model, ModelLiveness(), 2.5, 3.0, GatewayPolicy()),
+                authority, delivery,
+                WorkerModelCallConfig(factory, model_transport, authorize_model, ModelLiveness(),
+                                      CONSULTATION_MAX_WINDOW_SECONDS, 3.0, GatewayPolicy()),
                 max_response_bytes=4096,
             )
             app = create_worker_checkpoint_app(

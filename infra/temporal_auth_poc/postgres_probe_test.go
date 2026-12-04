@@ -89,7 +89,10 @@ func TestServeNativePostgresProbe(t *testing.T) {
 		var check func(context.Context, []byte, activityissuance.Start) bool
 		handoff := os.Getenv("G02_PROBE_HANDOFF") == "1"
 		if handoff || os.Getenv("G02_PROBE_CONSULTATION") == "1" {
-			check = historyProbe(t, cfg, root, hosts, handoff)
+			// Only the cancellation scenario drives the History peer and route changes.
+			// The terminal-timeout scenario still checks each issued Activity against History.
+			testHistoryRouting := handoff && os.Getenv("G03_PROBE_HANDOFF_TIMEOUT") != "1"
+			check = historyProbe(t, cfg, root, hosts, testHistoryRouting)
 		}
 		if err := serveNativeProbeWith(cfg, root, true, "https://platform-api:8443", check, options...); err != nil {
 			t.Fatal(err)
