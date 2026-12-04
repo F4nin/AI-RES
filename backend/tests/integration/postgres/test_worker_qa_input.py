@@ -787,8 +787,10 @@ async def test_worker_qa_input_http_requires_exact_model_admission(world, engine
         assert (parsed.budget_scope, parsed.max_output_tokens, parsed.timeout_seconds) == (budget.key, 128, 2.0)
         assert all(marker not in response.text for marker in (_AUTHOR_RESULT_MARKER, _PLAN_TEXT_MARKER, _TASK_TEXT_MARKER, model.provider_model_id))
 
+        # Model admission has its own deadline. The Worker transport deadline covers the entire request.
         runtime = HttpWorkerRunPlatform(WorkerPlatformTransport(
-            client, issuer, dispatch, task_token_digest=digest, ttl=ttl, timeout_seconds=2, max_response_bytes=32_000,
+            client, issuer, dispatch, task_token_digest=digest, ttl=ttl,
+            timeout_seconds=Settings(environment="test").platform_api_timeout_seconds, max_response_bytes=32_000,
         ))
         worker_input = await runtime.input_for(dispatch)
         assert worker_input.envelope == envelope and worker_input.model_profile_id == model.id and worker_input.budget_scope == budget.key

@@ -85,6 +85,32 @@ Protected QA ожидает завершения отрицательных пр
 `test_configured_rework_has_own_gate_and_protected_input` прошла
 на исходном `3baa465` и `ef96756` (6 passed на каждом, exit 0).
 
+### Регрессия тайм-аута HTTP-теста допуска QA
+
+На `f5d75a8` PR и push полностью прошли на Ubuntu 24.04. В каждом
+Core — 4 437 passed, 4 skipped, Bifrost — 80 passed, live stack —
+148 passed. Все native-сценарии, включая откат, CONSULTATION, защищённый
+модельный вызов и оба HANDOFF, зелёные. Contracts — 82 passed.
+[PR CI](https://github.com/F4nin/AI-RES/actions/runs/47307656667) ·
+[Push CI](https://github.com/F4nin/AI-RES/actions/runs/47307649096).
+
+В полном локальном `make pre-pr` Backend дал 4 516 passed, 4 skipped,
+1 failed. В `test_worker_qa_input_http_requires_exact_model_admission`
+прямой HTTPS-тест через ASGI получил 200. Следующий вызов через
+`HttpWorkerRunPlatform` оборвался в ограничителе времени клиента
+на двух секундах. Суммарный лимит покрывал авторизацию, повторные
+чтения PostgreSQL и обе проверки model admission. Изолированный повтор
+прошёл. При двух контролируемых задержках по 1,1 секунды внутри
+model admission воспроизвёлся тот же сбой, exit 1.
+
+Тестовый клиент теперь берёт тот же лимит 10 секунд из `Settings`,
+который использует штатный Worker. Лимиты серверных проверок,
+отказы при потере допуска и рабочая конфигурация сохраняются. Модуль
+`test_worker_qa_input.py` с той же задержкой дал 7 passed, exit 0.
+`make pre-push-fast infra-scan-secrets` дал 2 421 passed и 0 находок.
+Локальные infra static, live stack и Bifrost PoC после запуска на
+свободной Compose-подсети дали 248, 148 и 19 passed.
+
 ## Регрессия нативной проверки HANDOFF и QA · 2026-12-04
 
 В CI PR #42 на `279d707a86b4` G02 native, включая откат Temporal, прошёл.
