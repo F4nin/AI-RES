@@ -90,17 +90,26 @@ jobs:
               *) exit 1 ;;
             esac
           done <<< "$images"
-      - name: G02 native PostgreSQL and Temporal evidence
-        shell: bash
-        run: |
-          python3 -B -m infra.temporal_auth_poc.compose_candidate --network --paginate-history
-          python3 -B -m infra.temporal_auth_poc.compose_candidate --network --lose-start-response --paginate-history --manager-timeout
-          python3 -B -m infra.temporal_auth_poc.compose_candidate --network --replay-exhausted-start --paginate-history
-          backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_candidate --network --native-runtime
-          backend/.venv/bin/python -B -m infra.temporal_auth_poc.protected_candidate
-          backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_cutover
+      # Each scenario creates its own isolated stack. Collect every result after a successful build.
+      - name: G02 native PostgreSQL and paginated Temporal History
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --paginate-history
+      - name: G02 lost Start response and Manager timeout
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --lose-start-response --paginate-history --manager-timeout
+      - name: G02 replay of quarantined Start
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --replay-exhausted-start --paginate-history
+      - name: G02 standalone native runtime
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_candidate --network --native-runtime
+      - name: G02 protected delivery
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: backend/.venv/bin/python -B -m infra.temporal_auth_poc.protected_candidate
+      - name: G02 stock-to-native Temporal cutover and rollback
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        run: backend/.venv/bin/python -B -m infra.temporal_auth_poc.compose_cutover
       - name: G03 native CONSULTATION
-        # Each scenario creates its own isolated stack. Collect every result after a successful build.
         if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: python3 -B -m infra.temporal_auth_poc.compose_candidate --network --consultation
       - name: G03 protected Worker model call

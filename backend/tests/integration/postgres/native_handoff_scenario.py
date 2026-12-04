@@ -7,6 +7,7 @@ import json
 import secrets
 import socket
 import ssl
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import copy
 from dataclasses import replace
@@ -257,6 +258,20 @@ async def exercise_native_handoff(
     submit_successor_result = asyncio.Event()
     result_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
     qa_outcome: asyncio.Future[WorkerExecutionReceipt | Exception] = asyncio.get_running_loop().create_future()
+    review_checks: Counter[tuple[str, str, str]] = Counter()
+
+    class ObservedReviewControl(ManagerWorkerReviewControl):
+        async def execute(self, credential, command, tenant):
+            dispatch = probe.qa_dispatch
+            role = "qa" if dispatch is not None and command.worker_run_id == dispatch.worker_run_id else "author"
+            action = command.action.value
+            try:
+                projection = await super().execute(credential, command, tenant)
+            except ProblemError as error:
+                review_checks[(role, action, error.code.value)] += 1
+                raise
+            review_checks[(role, action, "accepted")] += 1
+            return projection
 
     async def verify_frontend_route_change(observation):
         with pg.connect("temporal", dbname="temporal_db") as connection:
@@ -991,6 +1006,9 @@ async def exercise_native_handoff(
             )
         # The real Manager Activities review the QA result and then the author's result; nothing is consumed yet.
         await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=4, timeout_seconds=6)
+        assert w.rows("""
+            SELECT reviewer_result_id,readiness_evaluation_id FROM governance.worker_review_findings WHERE reviewer_worker_run_id=%s
+        """, qa_dispatch.worker_run_id) == [(qa_receipt.worker_result_id, qa_dispatch.readiness_evaluation_id)]
         try:
             async with asyncio.timeout(120):
                 while not (w.rows("SELECT 1 FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)
@@ -1001,12 +1019,13 @@ async def exercise_native_handoff(
             asked = [str(call.args[0].request_id) for call in review_gateway.chat.await_args_list[-12:]]
             actions = w.rows("SELECT allowed_actions FROM platform.operation_execution_assignments WHERE operation_id=%s", successor.operation_id)
             events = history_for(pg, probe.workflow_run)
-            run_ids = (qa_dispatch.worker_run_id, successor.worker_run_id)
-            exact = tuple(f"worker-run-{run_id}" for run_id in run_ids)
-            review_prefixes = tuple(f"{kind}/{run_id}/" for run_id in run_ids for kind in ("manager-review", "manager-receipt", "manager-qa-recovery"))
             scheduled = {
-                event.event_id for event in events if event.HasField("activity_task_scheduled_event_attributes")
-                and ((activity_id := event.activity_task_scheduled_event_attributes.activity_id) in exact or activity_id.startswith(review_prefixes))
+                event.event_id: (role, kind)
+                for event in events if event.HasField("activity_task_scheduled_event_attributes")
+                for role, run_id in (("qa", qa_dispatch.worker_run_id), ("author", successor.worker_run_id))
+                for kind in ("worker-run", "manager-review", "manager-receipt", "manager-qa-recovery")
+                if (activity_id := event.activity_task_scheduled_event_attributes.activity_id) == f"{kind}-{run_id}"
+                or activity_id.startswith(f"{kind}/{run_id}/")
             }
             phases = [
                 (event.event_id, name) for event in events if (name := event.WhichOneof("attributes")) is not None
@@ -1016,7 +1035,7 @@ async def exercise_native_handoff(
             raise AssertionError(
                 f"Manager review was not recorded: gateway_calls={review_gateway.chat.await_count} gateway_recent={asked} "
                 f"qa={qa_dispatch.worker_run_id} qa_status={qa_status} actions={actions} "
-                f"scheduled={sorted(scheduled)[-12:]} history={phases[-24:]}",
+                f"review_checks={dict(review_checks)} scheduled={sorted(scheduled.items())[-12:]} history={phases[-24:]}",
             ) from None
         decision_id, = w.rows("SELECT id FROM governance.manager_worker_result_decisions WHERE worker_run_id=%s", successor.worker_run_id)[0]
         assert review_gateway.chat.await_count == 2, review_gateway.chat.await_count
@@ -1244,7 +1263,7 @@ async def exercise_native_handoff(
         )
         deferred_readiness[1].bind(probe.readiness_input_control)
         deferred_readiness[0].bind(ManagerReadinessControl(env.factory, DecisionPolicy(), timeout_seconds=2))
-        deferred_readiness[2].bind(ManagerWorkerReviewControl(env.factory, ReviewPolicy(), timeout_seconds=2, max_projection_bytes=100_000))
+        deferred_readiness[2].bind(ObservedReviewControl(env.factory, ReviewPolicy(), timeout_seconds=2, max_projection_bytes=100_000))
     readiness_gateway = AsyncMock(spec=LLMGatewayPort)
 
     async def readiness_reply(request):

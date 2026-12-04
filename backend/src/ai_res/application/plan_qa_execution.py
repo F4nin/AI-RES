@@ -479,6 +479,7 @@ class PlanQAExecution:
                   AND EXISTS(SELECT 1 FROM work.plan_executions execution JOIN work.plan_versions version ON version.id=execution.plan_version_id
                              WHERE execution.operation_id=w.operation_id AND version.id=:plan AND encode(version.content_hash,'hex')=:hash)
                   AND event.event_type='worker_run.result_submitted' AND event.actor_type='WORKER'
+                  AND w.derivation_reason IS DISTINCT FROM 'INDEPENDENT_REVIEW'
                   AND w.status IN ('RESULT_SUBMITTED','VALIDATING','REVIEW_PENDING','QA_PENDING')
                   AND (CAST(:after AS uuid) IS NULL OR event.event_id>:after)
                 ORDER BY event.event_id LIMIT :limit

@@ -350,6 +350,74 @@ async def _start_signed_qa(database, env, dispatch, *, scheduled_event=40, nativ
     assert issued.envelope["runPurpose"] == "INDEPENDENT_QA" and issued.source_excerpts
 
 
+async def _submit_signed_qa_result(env, dispatch, qa_run, evidence, outcome):
+    payload = valid_result(qa_run, workerRole="QUALITY_ASSURANCE", outcome=outcome)
+    payload["findings"][0]["evidenceRefs"] = evidence
+    body = canonical_json({"assignmentId": str(dispatch.assignment_id), "operationId": str(dispatch.operation_id),
+        "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
+        "idempotencyKey": "qa-execution-review", "result": payload}).encode()
+    request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, qa_run.id, body)
+    digest = dispatch.assignment_id.bytes * 2
+    token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=digest)
+    authorized = await env.authority.authorize_result(qa_run.id, token, body, method="POST", path=request.path.encode(), query=b"")
+    return await WorkerResultSubmission(env.worker, env.authority, env.contracts, env.outputs,
+                                        IdempotencyKeyRing("t1", {"t1": b"t" * 32})).execute(authorized, body)
+
+
+@pytest.mark.parametrize("existing_request", [None, "exact", "other-submission"], ids=[
+    "author-consumer-first", "recover-existing-review", "refuse-unbound-review",
+])
+async def test_protected_qa_submission_has_one_finding_and_review_request(world, engine_for, existing_request):  # noqa: F811
+    env = await _setup(world, engine_for)
+    async with env.execution.running():
+        _, author_event = await _submit(world, env)
+        dispatch = (await env.execution.process_submission(author_event)).dispatch
+        assert dispatch is not None
+        await _start_signed_qa(world, env, dispatch)
+        async with tenant_uow(env.engine) as uow:
+            await uow.with_tenant(ORG_A, PRJ_A)
+            qa_run = await WorkerRunRepository(uow.session).get(dispatch.worker_run_id)
+            evidence = await uow.session.scalar(text("SELECT evidence FROM execution.worker_result_input_scopes WHERE worker_run_id=:run"),
+                                                {"run": dispatch.worker_run_id})
+        assert qa_run is not None
+        result = await _submit_signed_qa_result(env, dispatch, qa_run, evidence, "PASS")
+        with world.connect() as connection:
+            event_id, correlation_id = connection.execute("""
+                SELECT event_id,correlation_id FROM agents.worker_run_events
+                WHERE worker_run_id=%s AND event_type='worker_run.result_submitted'
+            """, (qa_run.id,)).fetchone()
+        cause = author_event if existing_request == "other-submission" else event_id
+        if existing_request is not None:
+            # Recreate the two durable events previously written by the author consumer.
+            async with tenant_uow(env.engine) as uow:
+                await uow.with_tenant(ORG_A, PRJ_A)
+                runs = WorkerRunRepository(uow.session)
+                current = await runs.get(qa_run.id)
+                for status, event_type in (("VALIDATING", "worker_run.validation_completed"), ("REVIEW_PENDING", "worker_run.review_requested")):
+                    assert current is not None
+                    await runs.transition(current, status, EventSpec(
+                        event_type, 1, "SYSTEM", correlation_id, (DOMAIN_DESTINATION,),
+                        causation_id=cause, from_status=current.status, to_status=status,
+                    ))
+                    current = await runs.get(qa_run.id)
+        else:
+            assert await env.execution.process_submission(event_id) is None
+            with world.connect() as connection:
+                assert connection.execute("SELECT status FROM agents.worker_runs WHERE id=%s", (qa_run.id,)).fetchone() == ("RESULT_SUBMITTED",)
+        for _ in range(2):
+            await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=2, timeout_seconds=6)
+        accepted = existing_request != "other-submission"
+        with world.connect() as connection:
+            assert connection.execute("""
+                SELECT reviewer_result_id,readiness_evaluation_id FROM governance.worker_review_findings WHERE reviewer_worker_run_id=%s
+            """, (qa_run.id,)).fetchall() == ([(result, dispatch.readiness_evaluation_id)] if accepted else [])
+            assert connection.execute("""
+                SELECT from_status,to_status,causation_id FROM agents.worker_run_events
+                WHERE worker_run_id=%s AND event_type='worker_run.review_requested'
+            """, (qa_run.id,)).fetchall() == [("VALIDATING", "REVIEW_PENDING", cause)]
+            assert connection.execute("SELECT count(*) FROM audit.audit_events WHERE action='WORKER_REVIEW_FINDINGS_RECORDED'").fetchone() == (int(accepted),)
+
+
 async def _accept_signed_qa_result(
     database, env, dispatch, author_result, qa_outcome, accept_report, *, extra_task, stale_task=False, other_open_tasks=False,
     hold_task_open=False, qa_result_id=None,
@@ -363,17 +431,7 @@ async def _accept_signed_qa_result(
         # The real Worker path already submitted this QA result.
         result = qa_result_id
     else:
-        payload = valid_result(qa_run, workerRole="QUALITY_ASSURANCE", outcome=qa_outcome)
-        payload["findings"][0]["evidenceRefs"] = evidence
-        body = canonical_json({"assignmentId": str(dispatch.assignment_id), "operationId": str(dispatch.operation_id),
-            "readinessEvaluationId": str(dispatch.readiness_evaluation_id), "runGrantId": str(dispatch.run_grant_id),
-            "idempotencyKey": "qa-execution-review", "result": payload}).encode()
-        request = WorkerPlatformRequest(WorkerPlatformAction.STORE_RESULT, qa_run.id, body)
-        digest = dispatch.assignment_id.bytes * 2
-        token = env.issuer.issue_bound(request, assignment_id=dispatch.assignment_id, ttl=env.ttl, task_token_digest=digest)
-        authorized = await env.authority.authorize_result(qa_run.id, token, body, method="POST", path=request.path.encode(), query=b"")
-        result = await WorkerResultSubmission(env.worker, env.authority, env.contracts, env.outputs,
-                                              IdempotencyKeyRing("t1", {"t1": b"t" * 32})).execute(authorized, body)
+        result = await _submit_signed_qa_result(env, dispatch, qa_run, evidence, qa_outcome)
     await process_worker_review_page(env.factory, ORG_A, PRJ_A, namespace=env.namespace, after=None, page_size=2, timeout_seconds=6)
     read, write = PlatformAction.READ_WORKER_RESULT_REVIEW, PlatformAction.RECORD_QA_RESULT_REVIEW
     control = ManagerWorkerReviewControl(env.factory, Policy(), timeout_seconds=2, max_projection_bytes=100_000)

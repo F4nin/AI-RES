@@ -1,5 +1,33 @@
 # G03 — Выполнение и независимый QA
 
+## Гонка обработчиков независимого QA · 2026-12-04
+
+На `3baa465` оба варианта HANDOFF достигали `REVIEW_PENDING` без решения
+Manager. При локальном воспроизведении на пересобранных образах обе Worker
+Activity завершились. Следующие Manager Activity возвращали `WAITING`:
+проекция автора читалась, а чтение QA завершалось 404 без сохранённого finding.
+[Hosted PR](https://github.com/F4nin/AI-RES/actions/runs/47210060536) ·
+[Hosted push](https://github.com/F4nin/AI-RES/actions/runs/47210049043).
+
+Обычная проекция могла первой перевести независимый QA в `REVIEW_PENDING`
+без finding. Специализированный consumer выбирал только
+`RESULT_SUBMITTED` и `VALIDATING`. Регрессионный PostgreSQL-тест на
+исходном коде зафиксировал оба дефекта: неожиданный переход и отсутствие
+finding после прохода специализированного обработчика (2 failed, exit 1).
+
+Обычная проекция теперь пропускает независимый QA. Для уже записанного
+`REVIEW_PENDING` специализированный consumer сверяет точный подписанный
+submission, причинное системное событие, Run, Result, Gate и evidence.
+Он записывает finding через прежний tenant UoW без второго события review.
+Отдельный тест проверяет отказ для причинного события другого submission.
+Независимые code/Python и security/database review не нашли блокеров.
+
+Первый локальный `compose_candidate --network --handoff` на итоговом
+diff прошёл, 1 passed за 141,07 с. `make pre-push-fast` дал 2 421 passed,
+3 warnings. Contracts — 82 passed, 21 проверенный digest без расхождений,
+скан репозитория — 0 находок. Полный `pre-pr`, повторы native и
+проверки GitHub оцениваются отдельно.
+
 ## Регрессия нативной проверки HANDOFF и QA · 2026-12-04
 
 В CI PR #42 на `279d707a86b4` G02 native, включая откат Temporal, прошёл.
