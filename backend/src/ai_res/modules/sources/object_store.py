@@ -1,9 +1,10 @@
-"""Object-store port for upload verification (Source and Context Lifecycle v1.3: checksum verification before processing).
+"""Object-store access for upload verification and bounded ingestion reads (Source and Context Lifecycle v1.3).
 
 `stat` asks the store what it ACTUALLY holds for an object key: size and the SHA-256 the store computed and verified when the object was PUT
 (`x-amz-checksum-sha256`, S3 checksum mode). The client's claim is never the evidence. An object without a store-verified SHA-256 cannot be verified and is
 reported as such (fail closed), never accepted on declared values. The request is a presigned HEAD (60 s), so no long-lived credential is placed in a header.
 """
+import asyncio
 import base64
 import binascii
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Protocol
 
 import httpx
 
-from ai_res.modules.sources.presign import StorageCredentials, presign_url
+from ai_res.modules.sources.presign import StorageCredentials, presign_url, signed_get
 from ai_res.platform.clock import utc_now
 
 
@@ -23,6 +24,10 @@ class ObservedObject:
 
 class ObjectStoreError(Exception):
     """The store could not answer (network, 5xx, malformed response): TRANSIENT for the caller, nothing is concluded about the object."""
+
+
+class ObjectSizeMismatch(Exception):
+    """The object differs from the immutable SourceVersion size."""
 
 
 class ObjectStore(Protocol):
@@ -62,3 +67,38 @@ class S3ObjectStore:
         except (binascii.Error, ValueError):
             return ObservedObject(size, None)  # e.g. a composite multipart checksum ("<b64>-N"): permanently unverifiable, rejected rather than retried forever
         return ObservedObject(size, digest if len(digest) == 32 else None)
+
+    async def read(self, object_key: str, *, size_bytes: int) -> bytes | None:
+        """Read a Backend-resolved key, bounded by the previously verified size."""
+        if size_bytes < 0:
+            raise ValueError("Object size must be nonnegative.")
+        url, headers = signed_get(
+            self._endpoint, f"/{self._bucket}/{object_key}", {"accept-encoding": "identity"}, self._credentials, region=self._region, now=utc_now(),
+        )
+        try:
+            async with (
+                asyncio.timeout(self._timeout),
+                httpx.AsyncClient(timeout=self._timeout, transport=self._transport, follow_redirects=False, trust_env=False) as client,
+                client.stream("GET", url, headers=headers) as response,
+            ):
+                if response.status_code == 404:
+                    return None
+                if response.status_code != 200:
+                    raise ObjectStoreError(f"http {response.status_code}")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ObjectStoreError("unexpected content encoding")
+                declared = response.headers.get("content-length")
+                if declared is not None and int(declared) != size_bytes:
+                    raise ObjectSizeMismatch
+                content = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(content) + len(chunk) > size_bytes:
+                        raise ObjectSizeMismatch
+                    content.extend(chunk)
+                if len(content) != size_bytes:
+                    raise ObjectSizeMismatch
+                return bytes(content)
+        except ValueError:
+            raise ObjectStoreError("malformed response") from None
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise ObjectStoreError(type(exc).__name__) from None

@@ -1,0 +1,55 @@
+x-status: WORKING
+x-source:
+  - AI_RES_External_Integrations_and_Project_Context_v1.2.md §13 and Addendum v1.2
+  - AI_RES_Source_and_Context_Lifecycle_v1.3.md External Integration Addendum §§2 and 6
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §12
+  - docs/implementation/ARCHITECTURE_DECISION_LOG.md ADR-038
+paths:
+  /openapi-imports/uploads:
+    post:
+      tags: [Sources]
+      operationId: createOpenApiImportUploadIntent
+      summary: Create an upload intent for a local OpenAPI or Swagger document.
+      description: >-
+        Creates a scoped upload intent for a JSON specification under the given project.
+        The stored source has kind OPENAPI_IMPORT. The caller uploads the bytes with the
+        returned headers and calls completeUpload for storage verification. Syntax and
+        content checks belong to ingestion of the exact verified SourceVersion. Browser
+        requests require an allowed Origin or Referer and a CSRF token. The request
+        cannot specify a remote location or start a workflow.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/CreateUploadRequest'
+                - type: object
+                  properties:
+                    fileName: {type: string, minLength: 1, pattern: '\S'}
+                    contentType: {type: string, const: application/json}
+            example:
+              projectId: f74d72d1-1bb2-45ab-a0c2-7f38e0111141
+              fileName: openapi.json
+              contentType: application/json
+              sizeBytes: 2
+              sha256: 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+      responses:
+        '201':
+          description: A short-lived upload intent scoped to the authorized project and one object.
+          headers:
+            Cache-Control:
+              required: true
+              description: Prevents caching of the signed upload URL.
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadIntent'
+        default:
+          $ref: '#/components/responses/Problem'

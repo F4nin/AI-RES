@@ -371,6 +371,18 @@ ADR-196 → подписанный `taskTokenSha256` для `READ_INPUT` и reso
 формата ar2 в рабочей версии DOC-088 и подключение
 штатного Plan producer относятся к дальнейшей интеграции.
 [S22](increments/S22_readiness_gate_REPORT.md), [S23](increments/S23_worker_run_lifecycle_langgraph_REPORT.md).
+**G04 · S29 WORKING.** `openapi_import_upload.yaml` → `createOpenApiImportUploadIntent`
+в Browser API → проверка текущей сессии, роли и изолированный intent
+для `OPENAPI_IMPORT` → штатный `completeUpload` с проверкой SHA-256 в хранилище
+→ точная SourceVersion. Контракт первого среза описывает загрузку JSON-файла.
+Обработка после верификации требует отдельного допуска и проверок S27.
+[Отчёт S29](increments/S29_connector_mvp_read_only_REPORT.md).
+
+**G04 · S28 IN_PROGRESS.** WORKING `lexical_retrieval.yaml` → `searchSourceFragments`
+в Browser API → точный Source с live session, CSRF, Origin и `source.read`
+→ ограниченный PostgreSQL FTS по успешному поколению S27 (`e4aa59c2b9f1`).
+Ответ содержит immutable ссылки и смещения, маркировку недоверенного текста
+и `Cache-Control: no-store`. [Отчёт S28](increments/S28_retrieval_api_context_builder_REPORT.md).
 
 **G02 · S17/S20/S21 VERIFIED.** Версионированные приватные контракты и
 публичные WORKING overlays проверены в [PR #36](https://github.com/F4nin/AI-RES/pull/36)

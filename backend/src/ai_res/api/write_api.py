@@ -54,13 +54,14 @@ from ai_res.platform.concurrency import AggregateVersionConflict, format_etag, p
 from ai_res.platform.config import ConfigError, Settings, read_secret_file
 from ai_res.platform.correlation import current_request_id
 from ai_res.platform.ids import new_id
-from ai_res.platform.ports import AuditOutcome, AuditRecord, PolicyDecision, PolicyRequest, Principal
+from ai_res.platform.ports import AuditOutcome, AuditRecord, Effect, PolicyDecision, PolicyRequest, Principal
 from ai_res.platform.problems import ErrorCode, ProblemError
 
 _log = logging.getLogger("ai_res.api.write")
 PROJECT_TYPES = Literal["GREENFIELD", "BROWNFIELD", "HYBRID", "UNKNOWN"]
 MAX_TEXT = 20_000  # WORKING technical bound on free text (no normative limit; ADR-078)
 MAX_PLAN_DRAFT_BYTES = 1024 * 1024  # technical request allocation bound
+MAX_OPENAPI_UPLOAD_INTENT_BYTES = 8 * 1024  # metadata only, including a JSON-escaped file name
 WRITE_BODY_TIMEOUT_SECONDS = 10.0  # technical read deadline, not a product SLO
 MAX_EVIDENCE_REFS = 50  # WORKING
 UNSPECIFIED_TYPE = "UNSPECIFIED"  # declared text kept for a requirement whose type was not given: it is stored as UNKNOWN, never guessed (ADR-056)
@@ -231,6 +232,19 @@ class CreateUploadBody(_Body):
         return value.lower()
 
 
+class OpenApiImportUploadBody(CreateUploadBody):
+    content_type: Literal["application/json"]
+    size_bytes: int = Field(ge=1, strict=True)
+
+    @field_validator("size_bytes", mode="before")
+    @classmethod
+    def integral_json_number(cls, value: object) -> object:
+        # JSON Schema's integer type includes integral JSON numbers like 1.0.
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+
 class CompleteUploadBody(_Body):
     sha256: str
 
@@ -373,25 +387,28 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
     async def run(s: AuthenticatedSession, *, command: str, key: str | None, payload: Any, project_id: UUID,
                   decision: tuple[PolicyRequest, PolicyDecision], resource_type: str, execute: Callable[[AsyncSession], Awaitable[UUID]],
                   render: Callable[[AsyncSession, UUID], Awaitable[Rendered]], response_status: int = 201,
-                  refresh_authority: Callable[[AsyncSession], Awaitable[list[tuple[PolicyRequest, PolicyDecision]]]] | None = None) -> Rendered:
-        """The common transaction. A replay (same key + same fingerprint) re-renders the stored resource and writes nothing; the same key with another
+                  refresh_authority: Callable[[AsyncSession], Awaitable[list[tuple[PolicyRequest, PolicyDecision]] | ProblemError]] | None = None) -> Rendered:
+        """The common transaction. A replay (same key + same fingerprint) re-renders the stored resource without changing command state; the same key with another
         request is 409 IDEMPOTENCY_KEY_REUSED; a request still in progress is a retryable 409."""
         raw_key = _need_key(key)
         service = idem()
         async with UnitOfWork(factory) as uow:
             await uow.with_tenant(s.organization_id, project_id)
             authorization = [decision] if refresh_authority is None else await refresh_authority(uow.session)
-            record = await service.begin(uow.session, organization_id=s.organization_id, project_id=project_id, actor_type="USER", actor_id=s.user_id,
-                                         command=command, key=raw_key, payload=payload)
-            if record.outcome is IdempotencyOutcome.REPLAY and record.resource_id is not None:
-                return await render(uow.session, record.resource_id)
-            if record.outcome is not IdempotencyOutcome.NEW:
-                raise ProblemError(ErrorCode.OPERATION_NOT_READY, "The same request is still being processed; retry shortly.")
-            for request, allowed in authorization:
-                await enforcer.record_allow(request, allowed, session=uow.session)  # fail-closed: no audit row, no change
-            rid = await execute(uow.session)
-            await service.complete(uow.session, record, status="COMPLETED", resource_type=resource_type, resource_id=rid, response_status=response_status, response_body_ref=None)
-            return await render(uow.session, rid)
+            if not isinstance(authorization, ProblemError):
+                record = await service.begin(uow.session, organization_id=s.organization_id, project_id=project_id, actor_type="USER", actor_id=s.user_id,
+                                             command=command, key=raw_key, payload=payload)
+                if record.outcome is IdempotencyOutcome.REPLAY and record.resource_id is not None:
+                    return await render(uow.session, record.resource_id)
+                if record.outcome is not IdempotencyOutcome.NEW:
+                    raise ProblemError(ErrorCode.OPERATION_NOT_READY, "The same request is still being processed; retry shortly.")
+                for request, allowed in authorization:
+                    await enforcer.record_allow(request, allowed, session=uow.session)  # fail-closed: no audit row, no change
+                rid = await execute(uow.session)
+                await service.complete(uow.session, record, status="COMPLETED", resource_type=resource_type, resource_id=rid, response_status=response_status, response_body_ref=None)
+                return await render(uow.session, rid)
+        # A transaction-bound refusal carries its audit row and no command state.
+        raise authorization
 
     def out(response: Response, rendered: Rendered) -> dict[str, Any]:
         response.status_code = rendered.status
@@ -796,8 +813,8 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
                                        project_id=project_id, decision=decision, resource_type="REQUIREMENT_VERSION", execute=execute, render=render))
 
     # -- createUploadIntent ---------------------------------------------------------------------------------------------------------------------------
-    @router.post("/uploads", status_code=201)
-    async def create_upload(body: CreateUploadBody, response: Response, s: Session, idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None) -> dict[str, Any]:
+    async def create_source_upload_intent(body: CreateUploadBody, response: Response, s: AuthenticatedSession, idempotency_key: str | None,
+                                          *, source_kind: Literal["FILE", "OPENAPI_IMPORT"]) -> dict[str, Any]:
         decision = await authorize(s, "source.upload_create", body.project_id)
         cfg = store()  # unconfigured => 503 before any row is written
         if body.size_bytes > cfg.max_size:
@@ -809,7 +826,7 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
         async def execute(session: AsyncSession) -> UUID:
             upload_id = new_id()
             repo = SourceRepository(session)
-            source_id = await repo.create_source(s.organization_id, body.project_id, "FILE", title, s.user_id)
+            source_id = await repo.create_source(s.organization_id, body.project_id, source_kind, title, s.user_id)
             await repo.register_upload(NewUpload(
                 organization_id=s.organization_id, project_id=body.project_id, source_id=source_id, object_key=f"{s.organization_id}/{body.project_id}/{upload_id}",
                 declared_media_type=body.content_type, declared_size_bytes=body.size_bytes, declared_sha256=bytes.fromhex(body.sha256),
@@ -830,8 +847,39 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
             return Rendered(201, {"uploadId": str(upload_id), "uploadUrl": url, "expiresAt": row.expires_at.isoformat().replace("+00:00", "Z"), "requiredHeaders": headers},
                             {"Cache-Control": "no-store"})
 
-        return out(response, await run(s, command="createUploadIntent", key=idempotency_key, payload=body.model_dump(mode="json"), project_id=body.project_id,
-                                       decision=decision, resource_type="UPLOAD", execute=execute, render=render))
+        async def refresh_authority(session: AsyncSession) -> list[tuple[PolicyRequest, PolicyDecision]] | ProblemError:
+            await enforcer.lock_subject_grants(session, s.user_id, s.organization_id, body.project_id)
+            attributes = {"mfa_verified": await lock_authenticated_session(session, s)}
+            project = policy_request(s, "project.read", body.project_id, body.project_id)
+            if (await enforcer.evaluate_in_session(replace(project, attributes=attributes), session=session)).effect is not Effect.ALLOW:
+                return ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            action = replace(decision[0], attributes=attributes)
+            if (await enforcer.evaluate_in_session(action, session=session)).effect is not Effect.ALLOW:
+                return ProblemError(ErrorCode.ACCESS_DENIED, "Access denied.", errors=[{"field": "policy", "reason": "denied"}])
+            return []  # Both decisions were already audited on this connection.
+
+        openapi = source_kind == "OPENAPI_IMPORT"
+        command = "createOpenApiImportUploadIntent" if openapi else "createUploadIntent"
+        return out(response, await run(
+            s, command=command, key=idempotency_key, payload=body.model_dump(mode="json"), project_id=body.project_id,
+            decision=decision, resource_type="UPLOAD", execute=execute, render=render, refresh_authority=refresh_authority if openapi else None,
+        ))
+
+    @router.post("/uploads", status_code=201)
+    async def create_upload(body: CreateUploadBody, response: Response, s: Session, idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None) -> dict[str, Any]:
+        return await create_source_upload_intent(body, response, s, idempotency_key, source_kind="FILE")
+
+    @router.post("/openapi-imports/uploads", status_code=201, operation_id="createOpenApiImportUploadIntent")
+    async def create_openapi_import_upload(incoming: Request, response: Response, s: Session,
+                                           idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None) -> dict[str, Any]:
+        if incoming.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+            raise ProblemError(ErrorCode.VALIDATION_ERROR, "Upload intent must be JSON.")
+        raw = await _read_command_body(incoming, MAX_OPENAPI_UPLOAD_INTENT_BYTES)
+        try:
+            body = OpenApiImportUploadBody.model_validate_json(raw)
+        except ValidationError:
+            raise ProblemError(ErrorCode.VALIDATION_ERROR, "Invalid OpenAPI import upload intent.") from None
+        return await create_source_upload_intent(body, response, s, idempotency_key, source_kind="OPENAPI_IMPORT")
 
     # -- completeUpload: the STORE'S view of the object (size + store-verified SHA-256) decides, never the client's claim -----------------------------------
     shared: list[ObjectStore] = []  # one lightweight store object per app; each stat opens and closes its own connection (no lifecycle to leak)

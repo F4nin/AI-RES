@@ -1,0 +1,132 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Knowledge_Memory_Retrieval_Architecture_v1.0.md §4
+  - AI_RES_Source_and_Context_Lifecycle_v1.3.md §5.3
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §§5–6
+  - docs/implementation/ARCHITECTURE_DECISION_LOG.md ADR-038
+paths:
+  /projects/{projectId}/sources/{sourceId}/lexical-search:
+    post:
+      tags: [Sources]
+      operationId: searchSourceFragments
+      summary: Search the latest successful lexical generation of one source.
+      description: >-
+        Returns a single bounded set of ranked fragments for an authorized source.
+        An older successfully indexed version is marked stale when a newer source
+        version is present. Text fragments are untrusted source data. The query
+        belongs in the JSON body. Browser requests require an allowed Origin
+        or Referer and a CSRF token. Read access is rechecked for every request.
+      x-idempotency-exempt: Read-only lexical lookup without an operation or domain mutation. Retrying evaluates current access and index state.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: sourceId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceLexicalSearchRequest'
+      responses:
+        '200':
+          description: A bounded lexical result set for the exact authorized source.
+          headers:
+            Cache-Control:
+              required: true
+              description: Prevents caching of project source text.
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceLexicalSearchResult'
+              example:
+                data:
+                  - sourceId: 52ab991e-89aa-48cc-866d-c4748b29aa51
+                    sourceVersionId: b0458e03-0789-481d-bcac-4cb0d80a6721
+                    generationId: 0c790688-0827-4658-9981-db02b1a45c06
+                    fragmentId: 6d34bc57-5391-46e8-8462-d1ae318f8f65
+                    startOffset: 0
+                    endOffset: 5
+                    fragmentSha256: 8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8
+                    parserVersion: utf8-text/1
+                    indexProfile: 1:text-offset/1:100
+                    sourceIsStale: false
+                    policyVersion: test
+                    score: 0.1
+                    content: alpha
+                    contentTrust: UNTRUSTED_SOURCE
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  schemas:
+    SourceLexicalSearchRequest:
+      type: object
+      additionalProperties: false
+      required: [query, limit]
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 511
+          pattern: '\S'
+          not: {pattern: '\u0000'}
+          description: Literal terms for lexical lookup. The server may apply a smaller configured bound.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Requested result limit within the server's configured bound.
+    SourceLexicalSearchResult:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SourceLexicalHit'
+    SourceLexicalHit:
+      type: object
+      additionalProperties: false
+      required:
+        - sourceId
+        - sourceVersionId
+        - generationId
+        - fragmentId
+        - startOffset
+        - endOffset
+        - fragmentSha256
+        - parserVersion
+        - indexProfile
+        - sourceIsStale
+        - policyVersion
+        - score
+        - content
+        - contentTrust
+      properties:
+        sourceId: {type: string, format: uuid}
+        sourceVersionId: {type: string, format: uuid}
+        generationId: {type: string, format: uuid}
+        fragmentId: {type: string, format: uuid}
+        startOffset:
+          type: integer
+          minimum: 0
+          description: Inclusive Unicode code-point offset in the decoded original.
+        endOffset:
+          type: integer
+          minimum: 1
+          description: Exclusive Unicode code-point offset in the decoded original.
+        fragmentSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        parserVersion: {type: string, minLength: 1}
+        indexProfile: {type: string, minLength: 1}
+        sourceIsStale: {type: boolean}
+        policyVersion: {type: string, minLength: 1}
+        score: {type: number, minimum: 0}
+        content: {type: string, minLength: 1, maxLength: 511}
+        contentTrust: {type: string, const: UNTRUSTED_SOURCE}

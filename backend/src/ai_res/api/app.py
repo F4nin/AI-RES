@@ -8,6 +8,7 @@ from opentelemetry.sdk.trace import TracerProvider
 
 from ai_res.api.events_api import register_events_api
 from ai_res.api.identity import IdentityServices, build_identity_services, register_identity
+from ai_res.api.lexical_search_api import register_lexical_search_api
 from ai_res.api.notification_api import register_notification_api
 from ai_res.api.read_api import register_read_api
 from ai_res.api.write_api import StorageConfig, register_write_api
@@ -64,6 +65,7 @@ def create_app(settings: Settings, tracer_provider: TracerProvider | None = None
         if schedule is not None:
             register_notification_api(app, identity, schedule)
         register_read_api(app, identity)
+        register_lexical_search_api(app, identity)
         register_events_api(app, identity)
         register_write_api(app, identity, idempotency=idempotency, storage=storage, object_store=object_store,
                            manager_dispatch_namespace=manager_dispatch_namespace)

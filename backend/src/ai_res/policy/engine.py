@@ -12,9 +12,11 @@ import logging
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.db.session import UnitOfWork
+from ai_res.db.tenant_context import ORGANIZATION_SETTING, PROJECT_SETTING
 from ai_res.platform.ports import Effect, PolicyDecision, PolicyRequest
 from ai_res.policy.config import PolicyConfig, PolicyConfigError, load_packaged_policy
 
@@ -53,6 +55,15 @@ class PolicyEngine:
         return PolicyDecision(effect=Effect.DENY, reason_code=reason, policy_version=self.policy_version)
 
     async def decide(self, request: PolicyRequest) -> PolicyDecision:
+        return await self._decide(request, session=None)
+
+    async def decide_in_session(self, request: PolicyRequest, *, session: AsyncSession) -> PolicyDecision:
+        """Evaluate the same policy using an already scoped, open transaction."""
+        if not session.in_transaction():
+            return self._deny("transaction_scope_mismatch")
+        return await self._decide(request, session=session)
+
+    async def _decide(self, request: PolicyRequest, *, session: AsyncSession | None) -> PolicyDecision:
         cfg = self._config
         if cfg is None:
             return self._deny("policy_config_invalid")
@@ -72,21 +83,36 @@ class PolicyEngine:
             return self._deny("autonomy_not_permitted")
         mfa_verified = attrs.get("mfa_verified") is True  # only a real True counts; truthy strings/ints do not
 
-        async with UnitOfWork(self._factory) as uow:
-            await uow.with_tenant(org, project)
-            subject = (await uow.session.execute(text(
+        async def load_subject(connection: AsyncSession) -> tuple[RowMapping | None, str | None, bool]:
+            subject = (await connection.execute(text(
                 "SELECT u.status AS user_status, m.role_code AS org_role, m.status AS membership_status FROM iam.users u "
                 "LEFT JOIN organization.memberships m ON m.organization_id = u.organization_id AND m.user_id = u.id WHERE u.organization_id = :o AND u.id = :u"),
                 {"o": org, "u": actor})).mappings().first()
             project_role: str | None = None
             if project is not None:
-                row = (await uow.session.execute(text(
+                row = (await connection.execute(text(
                     "SELECT pm.role_code, pm.status FROM project.projects p LEFT JOIN project.project_memberships pm "
                     "ON pm.organization_id = p.organization_id AND pm.project_id = p.id AND pm.user_id = :u WHERE p.organization_id = :o AND p.id = :p"),
                     {"o": org, "u": actor, "p": project})).mappings().first()
                 if row is None:
-                    return self._deny(REASON_RESOURCE_NOT_VISIBLE)  # unknown project (or another organization's): same answer as a missing one
+                    return subject, None, False
                 project_role = row["role_code"] if row["status"] == "ACTIVE" else None
+            return subject, project_role, True
+
+        if session is None:
+            async with UnitOfWork(self._factory) as uow:
+                await uow.with_tenant(org, project)
+                subject, project_role, visible = await load_subject(uow.session)
+        else:
+            scope = (await session.execute(text("""
+                SELECT NULLIF(pg_catalog.current_setting(:org_setting, true), '')::uuid,
+                       NULLIF(pg_catalog.current_setting(:project_setting, true), '')::uuid
+            """), {"org_setting": ORGANIZATION_SETTING, "project_setting": PROJECT_SETTING})).one()
+            if scope[0] != org or scope[1] != project:
+                return self._deny("transaction_scope_mismatch")
+            subject, project_role, visible = await load_subject(session)
+        if not visible:
+            return self._deny(REASON_RESOURCE_NOT_VISIBLE)
         if subject is None:
             return self._deny("subject_not_found")
         if subject["user_status"] != "ACTIVE":
