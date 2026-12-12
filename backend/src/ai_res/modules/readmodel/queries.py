@@ -45,6 +45,20 @@ def parse_num_keyset(after: list[Any] | None) -> tuple[int | None, UUID | None]:
     return after[0], UUID(after[1])
 
 
+# Type-specific columns of the DOC-051 objects; the keys are the only tables the typed read queries accept.
+TYPED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "decisions.decisions": ("question", "alternatives", "scope_description", "rationale", "chosen_option", "consequences", "review_trigger"),
+    "decisions.assumptions": ("statement", "consequences_if_wrong", "verification_method", "verification_criteria", "review_trigger"),
+    "decisions.risks": ("cause", "risk_event", "consequences", "probability", "impact", "mitigation", "contingency", "residual_risk"),
+    "decisions.unknowns": ("information_gap", "closing_condition"),
+    "decisions.hypotheses": ("statement", "grounds", "test_method", "result"),
+}
+
+
+def _typed_columns(table: str) -> str:
+    return ", ".join(TYPED_COLUMNS[table])  # KeyError for any table outside the allowlist
+
+
 class ReadQueries:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
@@ -128,6 +142,23 @@ class ReadQueries:
     async def get_requirement_version(self, version_id: UUID) -> Row | None:
         return await self._one("SELECT id, requirement_id, version_number, statement, change_reason FROM requirements.requirement_versions WHERE id = :i", {"i": version_id})
 
+    async def get_requirement_version_detail(self, version_id: UUID) -> Row | None:
+        """A version with its lifecycle status and whether it is the requirement's current one; the project comes from the owning requirement."""
+        return await self._one(
+            "SELECT v.id, v.requirement_id, r.project_id, v.version_number, v.statement, v.change_reason, v.status, (r.current_version_id = v.id) AS is_current "
+            "FROM requirements.requirement_versions v JOIN requirements.requirements r ON r.id = v.requirement_id WHERE v.id = :i", {"i": version_id})
+
+    async def get_typed(self, table: str, object_id: UUID) -> Row | None:
+        columns = _typed_columns(table)
+        return await self._one(f"SELECT id, project_id, title, status, row_version, created_at, {columns} FROM {table} WHERE id = :i", {"i": object_id})  # noqa: S608 - table is checked against TYPED_COLUMNS
+
+    async def list_typed(self, table: str, project_id: UUID, limit: int, after: list[Any] | None) -> Slice:
+        ts, oid = parse_ts_keyset(after)
+        return _slice(await self._all(
+            f"SELECT id, project_id, title, status, row_version, created_at, {_typed_columns(table)} FROM {table} WHERE project_id = :p "  # noqa: S608 - table is checked against TYPED_COLUMNS
+            "AND (CAST(:ts AS timestamptz) IS NULL OR (created_at, id) > (CAST(:ts AS timestamptz), CAST(:o AS uuid))) ORDER BY created_at, id LIMIT :lim",
+            {"p": project_id, "ts": ts, "o": oid, "lim": limit + 1}), limit)
+
     async def list_requirement_versions(self, requirement_id: UUID, limit: int, after: list[Any] | None) -> Slice:
         n, vid = parse_num_keyset(after)
         return _slice(await self._all(
@@ -197,4 +228,4 @@ class ReadQueries:
         return await self._one(f"SELECT 1 AS x FROM {table} WHERE id = :i AND project_id = :p", {"i": object_id, "p": project_id}) is not None  # noqa: S608 - allowlisted constant
 
 
-_PROJECT_SCOPED_TABLES = frozenset({"work.epics", "work.tasks", "work.plan_versions", "work.manager_proposal_versions", "requirements.requirements", "artifacts.artifacts", "agents.worker_runs", "operations.operations", "sources.uploads"})
+_PROJECT_SCOPED_TABLES = frozenset({"work.epics", "work.tasks", "work.plan_versions", "work.manager_proposal_versions", "requirements.requirements", "requirements.requirement_versions", "decisions.decisions", "decisions.assumptions", "decisions.risks", "decisions.unknowns", "decisions.hypotheses", "artifacts.artifacts", "agents.worker_runs", "operations.operations", "sources.uploads"})

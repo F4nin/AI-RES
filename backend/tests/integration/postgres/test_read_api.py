@@ -135,7 +135,7 @@ async def test_org_auditor_sees_every_project_of_its_own_organization_and_nothin
 
 GETS = [("projects/{p}", "p"), ("projects/{p}/epics", "p"), ("projects/{p}/requirements", "p"), ("projects/{p}/sources", "p"), ("projects/{p}/artifacts", "p"),
         ("epics/{e}", "epic"), ("epics/{e}/tasks", "epic"), ("tasks/{e}", "task"), ("requirements/{e}/versions", "req"), ("artifacts/{e}/versions", "art"),
-        ("worker-runs/{e}", "run"), ("worker-runs/{e}/readiness-evaluations", "run"), ("operations/{e}", "op")]
+        ("requirements/{e}", "req"), ("requirement-versions/{e}", "reqv"), ("worker-runs/{e}", "run"), ("worker-runs/{e}/readiness-evaluations", "run"), ("operations/{e}", "op")]
 
 
 async def test_readiness_history_preserves_legacy_schema_and_paginates_with_evaluator_errors(w: World) -> None:
@@ -540,3 +540,16 @@ async def test_stream_closes_as_access_revoked_when_the_role_is_removed_mid_stre
         w.sql("DELETE FROM project.project_memberships WHERE user_id = %s", w.viewer)
         r = await task
     assert sse_frames(r.text)[-1] == {"event": "close", "data": '{"reason":"access_revoked"}'}
+
+
+async def test_requirement_reads_carry_the_status_the_current_flag_and_the_etag_commands_need(w: World) -> None:
+    i = w.ids
+    async with await w.client(w.viewer) as c:
+        requirement = await c.get(f"/api/v1/requirements/{i['req1']}")
+        version = await c.get(f"/api/v1/requirement-versions/{i['reqv1']}")
+    assert requirement.status_code == version.status_code == 200
+    assert requirement.headers["etag"] == '"v2"' and requirement.json()["lifecycleStatus"] == "CANDIDATE"
+    assert version.json()["status"] == "CANDIDATE" and version.json()["isCurrent"] is True and version.json()["projectId"] == str(i["p1"])
+    overlay = yaml.safe_load((Path(__file__).parents[4] / "contracts/openapi/extensions/requirement_read.yaml").read_text(encoding="utf-8"))
+    jsonschema.validate(version.json(), overlay["components"]["schemas"]["RequirementVersionDetail"], format_checker=jsonschema.FormatChecker())
+    conforms(requirement.json(), "Requirement")

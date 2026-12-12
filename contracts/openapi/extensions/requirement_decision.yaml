@@ -1,0 +1,111 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Requirements_Lifecycle_v2.7.md (статусы RequirementVersion, подтверждение и утверждение)
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §5.2 (команды с If-Match и Idempotency-Key)
+  - AI_RES_Identity_Access_Control_v1.5.md (humanOnly решения, Policy Engine)
+  - docs/implementation/groups/G05_WORK.md (S26, срез A)
+paths:
+  /requirement-versions/{requirementVersionId}/confirmation:
+    post:
+      tags: [Requirements]
+      operationId: confirmRequirementVersion
+      summary: Подтвердить существование точной версии требования (CANDIDATE → CONFIRMED).
+      description: >-
+        Человек-аналитик подтверждает, что кандидат существует и сформулирован верно. Это не бизнес-утверждение.
+        Версия должна быть текущей версией требования, а If-Match должен совпасть с ETag требования.
+        Worker, Manager и сервисные идентичности подтверждать не могут. Версия содержимого неизменяема, поэтому идентификатор в пути
+        однозначно задаёт подтверждаемый текст.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: requirementVersionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequirementVersionConfirmationRequest'
+      responses:
+        '201':
+          description: Подтверждение записано.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementVersionConfirmationReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /requirement-versions/{requirementVersionId}/decision:
+    post:
+      tags: [Requirements]
+      operationId: decideRequirementVersion
+      summary: Записать решение уполномоченного человека по точной версии требования (CONFIRMED → APPROVED или REJECTED).
+      description: >-
+        Решение записывается как отдельный факт approval на точную версию и переводит её в APPROVED или REJECTED в одной транзакции
+        с событием и Outbox. Отклонить можно CANDIDATE или CONFIRMED. Ответ несёт новый ETag требования. Утверждать можно только подтверждённую текущую версию, ни автор версии, ни подтвердивший её человек не могут утвердить эту версию.
+        Утверждение не включает версию в Baseline. Результат Worker сам по себе требование не утверждает.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: requirementVersionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequirementVersionDecisionRequest'
+      responses:
+        '201':
+          description: Решение записано.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementVersionDecisionReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  schemas:
+    RequirementVersionConfirmationRequest:
+      type: object
+      additionalProperties: false
+      maxProperties: 0
+    RequirementVersionConfirmationReceipt:
+      type: object
+      additionalProperties: false
+      required: [requirementVersionId, status]
+      properties:
+        requirementVersionId: {type: string, format: uuid}
+        status: {const: CONFIRMED}
+    RequirementVersionDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: {enum: [APPROVE, REJECT]}
+        comment: {type: string, minLength: 1, maxLength: 20000}
+    RequirementVersionDecisionReceipt:
+      type: object
+      additionalProperties: false
+      required: [decisionId, requirementVersionId, decision, status]
+      properties:
+        decisionId: {type: string, format: uuid}
+        requirementVersionId: {type: string, format: uuid}
+        decision: {enum: [APPROVE, REJECT]}
+        status: {enum: [APPROVED, REJECTED]}

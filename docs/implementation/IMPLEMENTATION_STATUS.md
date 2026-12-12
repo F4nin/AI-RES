@@ -1,5 +1,7 @@
 # IMPLEMENTATION_STATUS
 
+**G05 · 2026-12-12.** S26 IN_PROGRESS: план срезов в [паспорте](groups/G05_WORK.md). S30 ждёт слияния G04 (PR #43), S31 ждёт S30.
+
 **G03 DONE · 2026-12-03.** S22–S25 **VERIFIED / DONE** в синтетическом
 техническом объёме. [PR #40](https://github.com/F4nin/AI-RES/pull/40) влит в `main`. Локальный `pre-pr` после
 продолжения и обязательный [Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47195686508) прошли. Ускорение CI включено в поставку.
@@ -1192,7 +1194,7 @@ Commit/push/PR/newCI нет. Ниже исторические checkpoints, ак
 | S23 | WorkerRun lifecycle и LangGraph runtime | VERIFIED / DONE | Защищённый WorkerRun, synthetic Gateway и восстановление, G03 PR #40 | [Отчёт](increments/S23_worker_run_lifecycle_langgraph_REPORT.md) |
 | S24 | Manager–Worker coordination | VERIFIED / DONE | Native CONSULTATION, HANDOFF и scoped coordination, G03 PR #40 | [Отчёт](increments/S24_manager_worker_coordination_REPORT.md) |
 | S25 | Independent QA и rework | VERIFIED / DONE | Независимый QA, rework и восстановление PRIMARY, G03 PR #40 | [Отчёт](increments/S25_independent_qa_rework_REPORT.md) |
-| S26 | Requirements lifecycle, approvals, decisions & uncertainty | NOT_STARTED | READY | — |
+| S26 | Requirements lifecycle, approvals, decisions & uncertainty | IN_PROGRESS (план и паспорт G05, код ещё не начат) | READY, старт по поручению владельца 2026-12-12 | [Паспорт G05](groups/G05_WORK.md) |
 | S27 | Knowledge ingestion и indexing | NOT_STARTED | READY (embeddings — после OD-01) | — |
 | S28 | Retrieval API и полный Context Builder | NOT_STARTED | PENDING_DEPS | — |
 | S29 | Connector MVP (read-only) | NOT_STARTED | PENDING_DEPS | — |

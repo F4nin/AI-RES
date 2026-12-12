@@ -13,7 +13,7 @@ from asyncio import timeout
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
@@ -28,6 +28,7 @@ from ai_res.application.plan_execution import RequestedTask, create_matching_app
 from ai_res.db.session import DbSession as AsyncSession
 from ai_res.db.session import IntegrityViolation, UnitOfWork
 from ai_res.modules.audit.writer import SqlAuditWriter, correlation_uuid
+from ai_res.modules.decisions.registry import SPECS, TypedObjectRegistry, TypedObjectSpec
 from ai_res.modules.epics.manager_interactions import ManagerMessage, ResponseMode
 from ai_res.modules.epics.manager_proposals import HumanDecision, ManagerProposalRepository, ProposalVersionRef
 from ai_res.modules.epics.repository import EpicRepository
@@ -215,6 +216,76 @@ class ProposeVersionBody(_Body):
     _reason = field_validator("change_reason")(_nonblank)
 
 
+class RequirementConfirmationBody(_Body):
+    """Empty by contract: a confirmation records who and when, not a comment."""
+
+
+class RequirementDecisionBody(_Body):
+    decision: Literal["APPROVE", "REJECT"]
+    comment: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT)
+
+
+class DecisionAlternative(_Body):
+    label: str = Field(min_length=1, max_length=240)
+    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    _label = field_validator("label")(_nonblank)
+
+
+class RegisterDecisionBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    question: str = Field(min_length=1, max_length=MAX_TEXT)
+    alternatives: list[DecisionAlternative] = Field(default_factory=list, max_length=20)
+    scope_description: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _question = field_validator("question")(_nonblank)
+
+
+class RegisterAssumptionBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    statement: str = Field(min_length=1, max_length=MAX_TEXT)
+    consequences_if_wrong: str | None = Field(default=None, max_length=MAX_TEXT)
+    verification_method: str | None = Field(default=None, max_length=MAX_TEXT)
+    verification_criteria: str | None = Field(default=None, max_length=MAX_TEXT)
+    review_trigger: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _statement = field_validator("statement")(_nonblank)
+
+
+class RegisterRiskBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    risk_event: str = Field(min_length=1, max_length=MAX_TEXT)
+    cause: str | None = Field(default=None, max_length=MAX_TEXT)
+    consequences: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _event = field_validator("risk_event")(_nonblank)
+
+
+class RegisterUnknownBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    information_gap: str = Field(min_length=1, max_length=MAX_TEXT)
+    closing_condition: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _gap = field_validator("information_gap")(_nonblank)
+
+
+class RegisterHypothesisBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    statement: str = Field(min_length=1, max_length=MAX_TEXT)
+    grounds: str | None = Field(default=None, max_length=MAX_TEXT)
+    test_method: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _statement = field_validator("statement")(_nonblank)
+
+
+class TypedObjectTransitionBody(_Body):
+    to_status: str = Field(pattern=r"^[A-Z][A-Z_]*$", max_length=40)
+    fields: dict[str, Annotated[str, Field(max_length=MAX_TEXT)]] = Field(default_factory=dict, max_length=8)
+
+
+REGISTER_BODIES: dict[str, type[_Body]] = {"decisions": RegisterDecisionBody, "assumptions": RegisterAssumptionBody, "risks": RegisterRiskBody,
+                                            "unknowns": RegisterUnknownBody, "hypotheses": RegisterHypothesisBody}
+
+
 class CreateUploadBody(_Body):
     project_id: UUID
     file_name: str = Field(min_length=1, max_length=255)
@@ -306,7 +377,9 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
                "requirement.propose_version": "REQUIREMENT", "source.upload_create": "SOURCE", "project.read": "PROJECT", "operation.cancel": "OPERATION",
                "source.upload_complete": "SOURCE", "task.create": "EPIC", "epic.read": "EPIC", "plan.propose": "EPIC", "plan.decide": "PLAN_VERSION",
                "manager.send_message": "EPIC", "source.read": "SOURCE", "worker_run.read": "WORKER_RUN", "manager.proposal.read": "MANAGER_PROPOSAL_VERSION",
-               "manager.proposal.decide": "MANAGER_PROPOSAL_VERSION", "operation.approve_start_replay": "OPERATION"}
+               "manager.proposal.decide": "MANAGER_PROPOSAL_VERSION", "operation.approve_start_replay": "OPERATION",
+               "requirement.confirm": "REQUIREMENT_VERSION", "requirement.decide": "REQUIREMENT_VERSION",
+               "uncertainty.register": "UNCERTAINTY_OBJECT", "uncertainty.manage": "UNCERTAINTY_OBJECT", "uncertainty.decide": "UNCERTAINTY_OBJECT"}
     if config is None or any(a not in config.actions or config.actions[a].resource_type != t for a, t in actions.items()):
         raise RuntimeError("policy configuration lacks the write actions or their resource types; refusing to expose write endpoints")  # fail closed at start-up
     router = APIRouter(prefix="/api/v1", dependencies=[Depends(services.origin_guard)])
@@ -794,6 +867,140 @@ def register_write_api(app: FastAPI, services: IdentityServices, *, idempotency:
         return out(response, await run(s, command="proposeRequirementVersion", key=idempotency_key,
                                        payload={"requirementId": str(requirement_id), "ifMatch": expected, **body.model_dump(mode="json")},
                                        project_id=project_id, decision=decision, resource_type="REQUIREMENT_VERSION", execute=execute, render=render))
+
+    # -- confirmRequirementVersion / decideRequirementVersion: one human decision on the exact CURRENT version (S26) --------------------------------------
+    async def human_requirement_decision(requirement_version_id: UUID, action: str, decision: str, comment: str | None, response: Response, s: AuthenticatedSession,
+                                         if_match: str | None, idempotency_key: str | None, command: str) -> dict[str, Any]:
+        expected = parse_if_match(if_match)
+        project_id = await locator.locate(s, "requirements.requirement_versions", requirement_version_id)
+        if project_id is None:
+            raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+        allowed = await authorize(s, action, project_id, requirement_version_id)
+        actor = Principal(user_id=str(s.user_id), session_id=str(s.session_id),
+                          mfa_verified=s.mfa_verified_at is not None, expires_at=min(s.idle_expires_at, s.absolute_expires_at))
+        current = allowed[1]
+        event_names = {"CONFIRM": ("requirement.version.confirmed", "confirmedBy"), "APPROVE": ("requirement.version.approved", "approvedBy"),
+                       "REJECT": ("requirement.version.rejected", "rejectedBy")}
+
+        async def refresh(session: AsyncSession) -> list[tuple[PolicyRequest, PolicyDecision]]:
+            nonlocal actor, current
+            mfa_verified, checks = await current_write_authority(session, s, project_id, allowed[0])
+            actor = replace(actor, mfa_verified=mfa_verified)
+            current = checks[-1][1]
+            return checks
+
+        async def execute(session: AsyncSession) -> UUID:
+            event_type, actor_key = event_names[decision]
+            version = await ReadQueries(session).get_requirement_version(requirement_version_id)
+            if version is None:
+                raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            parent = version["requirement_id"]
+            result = await RequirementRepository(session).decide_version(
+                s.organization_id, project_id, requirement_version_id, expected, actor, current, decision,
+                lambda vid, number, human: spec(s, event_type, {"requirementId": str(parent), "requirementVersionId": str(vid), "versionNumber": number, actor_key: str(human)}),
+                comment)
+            await SqlAuditWriter(session).write(audit(s, "REQUIREMENT_VERSION_" + decision, "REQUIREMENT_VERSION", requirement_version_id, project_id, {"decision": decision}))
+            return result
+
+        async def render(session: AsyncSession, result_id: UUID) -> Rendered:
+            queries = ReadQueries(session)
+            version = await queries.get_requirement_version(requirement_version_id)
+            parent = None if version is None else await queries.get_requirement(version["requirement_id"])
+            if parent is None:
+                raise ProblemError(ErrorCode.INTERNAL_ERROR, "Decided resource is not visible.")
+            status = {"CONFIRM": "CONFIRMED", "APPROVE": "APPROVED", "REJECT": "REJECTED"}[decision]  # the receipt states the fact this command recorded
+            etag = {"ETag": format_etag(parent["row_version"])}  # the client continues from the requirement's new version
+            if decision == "CONFIRM":
+                return Rendered(201, {"requirementVersionId": str(requirement_version_id), "status": status}, etag)
+            return Rendered(201, {"decisionId": str(result_id), "requirementVersionId": str(requirement_version_id), "decision": decision, "status": status}, etag)
+
+        rendered = await run(s, command=command, key=idempotency_key, payload={"requirementVersionId": str(requirement_version_id), "ifMatch": expected,
+                                                                                 "decision": decision, "comment": comment},
+                             project_id=project_id, decision=allowed, resource_type="REQUIREMENT_VERSION_DECISION", execute=execute, render=render, refresh_authority=refresh)
+        return out(response, rendered)
+
+    @router.post("/requirement-versions/{requirement_version_id}/confirmation", status_code=201, operation_id="confirmRequirementVersion")
+    async def confirm_requirement_version(requirement_version_id: UUID, body: RequirementConfirmationBody, response: Response, s: Session,
+                                          idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+                                          if_match: Annotated[str | None, Header(alias="If-Match")] = None) -> dict[str, Any]:
+        return await human_requirement_decision(requirement_version_id, "requirement.confirm", "CONFIRM", None, response, s, if_match, idempotency_key,
+                                                "confirmRequirementVersion")
+
+    @router.post("/requirement-versions/{requirement_version_id}/decision", status_code=201, operation_id="decideRequirementVersion")
+    async def decide_requirement_version(requirement_version_id: UUID, body: RequirementDecisionBody, response: Response, s: Session,
+                                         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+                                         if_match: Annotated[str | None, Header(alias="If-Match")] = None) -> dict[str, Any]:
+        return await human_requirement_decision(requirement_version_id, "requirement.decide", body.decision, body.comment, response, s, if_match, idempotency_key,
+                                                "decideRequirementVersion")
+
+    # -- Decision / Assumption / Risk: register and move through the DOC-051 lifecycle (S26 slice B) -------------------------------------------------------
+    def snake(name: str) -> str:
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+    def add_typed_routes(plural: str, spec: TypedObjectSpec, register_body: type[_Body]) -> None:
+        async def register_object(project_id: UUID, body: register_body, response: Response, s: Session,  # type: ignore[valid-type]
+                                  idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None) -> dict[str, Any]:
+            decision = await authorize(s, "uncertainty.register", project_id)
+            dumped = cast("_Body", body).model_dump()
+            values = {c: v for c, v in dumped.items() if v is not None and c in spec.register_columns}
+
+            async def execute(session: AsyncSession) -> UUID:
+                oid, _ = await TypedObjectRegistry(session).register(spec, s.organization_id, project_id, str(dumped["title"]), values, s.user_id)
+                await SqlAuditWriter(session).write(audit(s, f"{spec.kind}_REGISTER", spec.kind, oid, project_id, {"status": spec.initial}))
+                return oid
+
+            async def render(session: AsyncSession, oid: UUID) -> Rendered:
+                snap = await TypedObjectRegistry(session).snapshot(spec, oid)
+                if snap is None:
+                    raise ProblemError(ErrorCode.INTERNAL_ERROR, "Created resource is not visible.")
+                return Rendered(201, {"id": str(oid), "kind": spec.kind, "title": snap[0], "status": snap[2]}, {"ETag": format_etag(snap[1])})
+
+            return out(response, await run(s, command=f"register{spec.kind.title()}", key=idempotency_key, payload={"projectId": str(project_id), **cast("_Body", body).model_dump(mode="json")},
+                                           project_id=project_id, decision=decision, resource_type=spec.kind, execute=execute, render=render))
+
+        async def transition_object(object_id: UUID, body: TypedObjectTransitionBody, response: Response, s: Session,
+                                    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+                                    if_match: Annotated[str | None, Header(alias="If-Match")] = None) -> dict[str, Any]:
+            expected = parse_if_match(if_match)
+            project_id = await locator.locate(s, spec.table, object_id)
+            if project_id is None:
+                raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            action = "uncertainty.decide" if body.to_status in spec.approving else "uncertainty.manage"
+            allowed = await authorize(s, action, project_id, object_id)
+            if any(not re.fullmatch(r"[a-z][A-Za-z]{0,39}", k) for k in body.fields):
+                raise ProblemError(ErrorCode.VALIDATION_ERROR, "A field name is not accepted.")  # camelCase only, so two spellings never collapse into one column
+            fields = {snake(k): v for k, v in body.fields.items()}
+            actor = Principal(user_id=str(s.user_id), session_id=str(s.session_id),
+                              mfa_verified=s.mfa_verified_at is not None, expires_at=min(s.idle_expires_at, s.absolute_expires_at))
+            current = allowed[1]
+
+            async def refresh(session: AsyncSession) -> list[tuple[PolicyRequest, PolicyDecision]]:
+                nonlocal actor, current
+                mfa_verified, checks = await current_write_authority(session, s, project_id, allowed[0])
+                actor = replace(actor, mfa_verified=mfa_verified)
+                current = checks[-1][1]
+                return checks
+
+            async def execute(session: AsyncSession) -> UUID:
+                await TypedObjectRegistry(session).transition(spec, s.organization_id, project_id, object_id, expected, body.to_status, fields, actor, current)
+                await SqlAuditWriter(session).write(audit(s, f"{spec.kind}_TRANSITION", spec.kind, object_id, project_id, {"toStatus": body.to_status}))
+                return object_id
+
+            async def render(session: AsyncSession, oid: UUID) -> Rendered:
+                snap = await TypedObjectRegistry(session).snapshot(spec, oid)
+                if snap is None:
+                    raise ProblemError(ErrorCode.INTERNAL_ERROR, "Resource is not visible.")
+                return Rendered(201, {"id": str(oid), "kind": spec.kind, "status": snap[2]}, {"ETag": format_etag(snap[1])})
+
+            return out(response, await run(s, command=f"transition{spec.kind.title()}", key=idempotency_key,
+                                           payload={"id": str(object_id), "ifMatch": expected, **body.model_dump(mode="json")}, project_id=project_id, decision=allowed,
+                                           resource_type=spec.kind, execute=execute, render=render, refresh_authority=refresh))
+
+        router.add_api_route(f"/projects/{{project_id}}/{plural}", register_object, methods=["POST"], status_code=201, operation_id=f"register{spec.kind.title()}")
+        router.add_api_route(f"/{plural}/{{object_id}}/transitions", transition_object, methods=["POST"], status_code=201, operation_id=f"transition{spec.kind.title()}")
+
+    for _plural, _spec in SPECS.items():
+        add_typed_routes(_plural, _spec, REGISTER_BODIES[_plural])
 
     # -- createUploadIntent ---------------------------------------------------------------------------------------------------------------------------
     @router.post("/uploads", status_code=201)

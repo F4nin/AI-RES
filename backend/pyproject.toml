@@ -166,7 +166,7 @@ name = "Domain module layers (ARCH-01)"
 type = "layers"
 containers = ["ai_res.modules"]
 layers = [
-  "artifacts:context:epics:model_registry:projects:readiness:readmodel:requirements:rules:sources:tasks:tools:worker_coordination:worker_runs:worker_verification",
+  "artifacts:context:decisions:epics:model_registry:projects:readiness:readmodel:requirements:rules:sources:tasks:tools:worker_coordination:worker_runs:worker_verification",
   "idempotency:iam:operations",
   "events:audit",
 ]
@@ -178,6 +178,7 @@ type = "independence"
 modules = [
   "ai_res.modules.artifacts",
   "ai_res.modules.context",
+  "ai_res.modules.decisions",
   "ai_res.modules.epics",
   "ai_res.modules.model_registry",
   "ai_res.modules.projects",

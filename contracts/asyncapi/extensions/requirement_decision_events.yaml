@@ -1,0 +1,153 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Requirements_Lifecycle_v2.7.md (статусы RequirementVersion, подтверждение и утверждение)
+  - AI_RES_Domain_Events_AsyncAPI_v1.7.yaml (RequirementVersionCreated как образец формы)
+  - docs/implementation/groups/G05_WORK.md (S26, срез A)
+channels:
+  projectEvents:
+    messages:
+      requirementVersionConfirmed:
+        $ref: '#/components/messages/RequirementVersionConfirmed'
+      requirementVersionApproved:
+        $ref: '#/components/messages/RequirementVersionApproved'
+      requirementVersionRejected:
+        $ref: '#/components/messages/RequirementVersionRejected'
+operations:
+  consumeRequirementVersionConfirmed:
+    action: receive
+    channel:
+      $ref: '#/channels/projectEvents'
+    messages:
+    - $ref: '#/components/messages/RequirementVersionConfirmed'
+  consumeRequirementVersionApproved:
+    action: receive
+    channel:
+      $ref: '#/channels/projectEvents'
+    messages:
+    - $ref: '#/components/messages/RequirementVersionApproved'
+  consumeRequirementVersionRejected:
+    action: receive
+    channel:
+      $ref: '#/channels/projectEvents'
+    messages:
+    - $ref: '#/components/messages/RequirementVersionRejected'
+components:
+  messages:
+    RequirementVersionConfirmed:
+      name: RequirementVersionConfirmed
+      contentType: application/cloudevents+json
+      payload:
+        $ref: '#/components/schemas/RequirementVersionConfirmedEvent'
+    RequirementVersionApproved:
+      name: RequirementVersionApproved
+      contentType: application/cloudevents+json
+      payload:
+        $ref: '#/components/schemas/RequirementVersionApprovedEvent'
+    RequirementVersionRejected:
+      name: RequirementVersionRejected
+      contentType: application/cloudevents+json
+      payload:
+        $ref: '#/components/schemas/RequirementVersionRejectedEvent'
+  schemas:
+    RequirementVersionConfirmedEvent:
+      allOf:
+      - $ref: '#/components/schemas/CloudEventBase'
+      properties:
+        type:
+          const: aires.requirement.version.confirmed.v1
+        data:
+          type: object
+          required:
+          - projectId
+          - requirementId
+          - requirementVersionId
+          - versionNumber
+          - confirmedBy
+          - aggregateVersion
+          properties:
+            projectId:
+              type: string
+              format: uuid
+            requirementId:
+              type: string
+              format: uuid
+            requirementVersionId:
+              type: string
+              format: uuid
+            versionNumber:
+              type: integer
+              minimum: 1
+            confirmedBy:
+              type: string
+              format: uuid
+            aggregateVersion:
+              type: integer
+              minimum: 1
+    RequirementVersionApprovedEvent:
+      allOf:
+      - $ref: '#/components/schemas/CloudEventBase'
+      properties:
+        type:
+          const: aires.requirement.version.approved.v1
+        data:
+          type: object
+          required:
+          - projectId
+          - requirementId
+          - requirementVersionId
+          - versionNumber
+          - approvedBy
+          - aggregateVersion
+          properties:
+            projectId:
+              type: string
+              format: uuid
+            requirementId:
+              type: string
+              format: uuid
+            requirementVersionId:
+              type: string
+              format: uuid
+            versionNumber:
+              type: integer
+              minimum: 1
+            approvedBy:
+              type: string
+              format: uuid
+            aggregateVersion:
+              type: integer
+              minimum: 1
+    RequirementVersionRejectedEvent:
+      allOf:
+      - $ref: '#/components/schemas/CloudEventBase'
+      properties:
+        type:
+          const: aires.requirement.version.rejected.v1
+        data:
+          type: object
+          required:
+          - projectId
+          - requirementId
+          - requirementVersionId
+          - versionNumber
+          - rejectedBy
+          - aggregateVersion
+          properties:
+            projectId:
+              type: string
+              format: uuid
+            requirementId:
+              type: string
+              format: uuid
+            requirementVersionId:
+              type: string
+              format: uuid
+            versionNumber:
+              type: integer
+              minimum: 1
+            rejectedBy:
+              type: string
+              format: uuid
+            aggregateVersion:
+              type: integer
+              minimum: 1

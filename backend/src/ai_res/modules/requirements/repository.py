@@ -17,13 +17,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_res.db.cas import bind_value
 from ai_res.modules.events.aggregate_events import AggregateKind, EventSpec, append_event
 from ai_res.platform.concurrency import AggregateVersionConflict, StateConflict
+from ai_res.platform.human_approval import require_human_approver
 from ai_res.platform.ids import new_id
+from ai_res.platform.ports import PolicyDecision, Principal, ServiceIdentity
 from ai_res.platform.problems import ErrorCode, ProblemError
 
 REQUIREMENT_KIND = AggregateKind(aggregate_type="REQUIREMENT", table="requirements.requirements", events_table="requirements.requirement_events", fk_column="requirement_id",
                                  mutable={"current_version_id": None, "last_version_number": None, "updated_by": None})
 AUTHOR_TYPES = frozenset({"USER", "MANAGER", "WORKER_RUN", "IMPORT"})
 DECISIONS = frozenset({"APPROVED", "REJECTED"})
+HUMAN_DECISIONS = frozenset({"CONFIRM", "APPROVE", "REJECT"})
+_CONFIRMABLE = ("EXTRACTED", "CANDIDATE")
+_REJECTABLE = ("CANDIDATE", "CONFIRMED")
 PROPOSAL_BLOCKED_STATUSES = frozenset({"IN_BASELINE", "REJECTED", "SUPERSEDED"})  # WORKING: no new proposal on a version in these states (ADR-080)
 
 
@@ -162,6 +167,47 @@ class RequirementRepository:
                                       changes={"current_version_id": vid, "last_version_number": number, "updated_by": updated_by})
         await self._insert_version(org, prj, requirement_id, number, v, vid)  # the pointer's FK to the version is deferred to COMMIT
         return vid, number, appended.row_version
+
+    async def decide_version(self, org: UUID, prj: UUID, version_id: UUID, expected_row_version: int, actor: Principal | ServiceIdentity, policy: PolicyDecision,
+                             decision: str, make_spec: Callable[[UUID, int, UUID], EventSpec], rationale: str | None = None) -> UUID:
+        """One human decision on the exact CURRENT version of a requirement: confirm, approve or reject.
+
+        Only an authenticated human with an ALLOW decision may call it (Worker, Manager and service identities are refused). The requirement row is locked,
+        its `row_version` must equal the caller's ETag, and the version must still be the current one: a newer proposal makes every older decision stale.
+        The approval fact, the status change, the aggregate event and the Outbox record share the caller's transaction. Neither the author nor the confirmer can approve
+        the version (a fail-closed minimum; the full separation-of-duties policy is OD-14). Returns the approval id, or the version id for a
+        confirmation, which creates no approval fact. `make_spec(version_id, version_number, human_id)`."""
+        if decision not in HUMAN_DECISIONS:
+            raise ValueError(f"decision {decision!r} is not one of {sorted(HUMAN_DECISIONS)}")
+        human = require_human_approver(actor, policy)
+        row = (await self._s.execute(text(
+            "SELECT v.requirement_id, v.version_number, v.status, v.author_type, v.author_id, r.current_version_id, r.row_version, v.confirmed_by "
+            "FROM requirements.requirement_versions v JOIN requirements.requirements r ON r.id = v.requirement_id "
+            "WHERE v.id = :v AND v.organization_id = :o AND v.project_id = :p FOR UPDATE OF r"), {"v": version_id, "o": org, "p": prj})).first()
+        if row is None:
+            raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+        requirement_id, number, status, author_type, author_id, current_id, row_version, confirmer = row
+        if int(row_version) != expected_row_version:
+            raise ProblemError(ErrorCode.VERSION_CONFLICT, "The resource was modified; reload and retry.")
+        if current_id != version_id:
+            raise StateConflict  # a newer version exists: this one can no longer be decided
+        allowed_from: tuple[str, ...] = _CONFIRMABLE if decision == "CONFIRM" else ("CONFIRMED",) if decision == "APPROVE" else _REJECTABLE
+        if status not in allowed_from:
+            raise StateConflict
+        if decision == "APPROVE" and (author_type == "USER" and author_id == human or confirmer == human):
+            raise ProblemError(ErrorCode.ACCESS_DENIED, "A different approver is required.")
+        result = version_id
+        if decision == "CONFIRM":
+            await self.confirm(version_id, human)
+        elif decision == "APPROVE":
+            result = await self.record_approval(org, prj, version_id, human, "APPROVED", rationale)
+            await self.mark_approved(version_id)
+        else:
+            result = await self.record_approval(org, prj, version_id, human, "REJECTED", rationale)
+            await self._transition(version_id, "REJECTED", _REJECTABLE)
+        await append_event(self._s, REQUIREMENT_KIND, aggregate_id=requirement_id, organization_id=org, project_id=prj, operation_id=None,
+                           expected_version=expected_row_version, spec=make_spec(version_id, int(number), human))
+        return result
 
     async def current_type(self, requirement_id: UUID) -> str | None:
         """The declared type of the current version (UNKNOWN keeps its declared text); None when the requirement is not visible."""

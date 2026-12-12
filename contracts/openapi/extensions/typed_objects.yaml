@@ -1,0 +1,796 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Decisions_Assumptions_Risks_Uncertainty_v1.2.md §5 (жизненные циклы Decision, Assumption, Risk)
+  - AI_RES_MVP_Capability_Matrix_v3.3.md WS-MVP-08
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §5.2
+  - docs/implementation/groups/G05_WORK.md (S26, срез B)
+paths:
+  /projects/{projectId}/decisions:
+    get:
+      tags: [Work]
+      operationId: listDecisions
+      summary: Список объектов вида Decision проекта с полным набором полей.
+      description: Курсорная пагинация со стабильным порядком; недоступные объекты не возвращаются и не учитываются.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница объектов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [Work]
+      operationId: registerDecision
+      summary: Зарегистрировать Decision в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterDecisionRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /decisions/{objectId}:
+    get:
+      tags: [Work]
+      operationId: getDecision
+      summary: Прочитать Decision с ETag для команд перехода.
+      description: ETag отражает row_version объекта и подставляется в If-Match команды перехода. Чужой, недоступный и несуществующий идентификаторы дают один и тот же 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Объект.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+  /decisions/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionDecision
+      summary: Выполнить переход жизненного цикла Decision человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/assumptions:
+    get:
+      tags: [Work]
+      operationId: listAssumptions
+      summary: Список объектов вида Assumption проекта с полным набором полей.
+      description: Курсорная пагинация со стабильным порядком; недоступные объекты не возвращаются и не учитываются.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница объектов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssumptionPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [Work]
+      operationId: registerAssumption
+      summary: Зарегистрировать Assumption в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterAssumptionRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /assumptions/{objectId}:
+    get:
+      tags: [Work]
+      operationId: getAssumption
+      summary: Прочитать Assumption с ETag для команд перехода.
+      description: ETag отражает row_version объекта и подставляется в If-Match команды перехода. Чужой, недоступный и несуществующий идентификаторы дают один и тот же 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Объект.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssumptionDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+  /assumptions/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionAssumption
+      summary: Выполнить переход жизненного цикла Assumption человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/risks:
+    get:
+      tags: [Work]
+      operationId: listRisks
+      summary: Список объектов вида Risk проекта с полным набором полей.
+      description: Курсорная пагинация со стабильным порядком; недоступные объекты не возвращаются и не учитываются.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница объектов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [Work]
+      operationId: registerRisk
+      summary: Зарегистрировать Risk в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRiskRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /risks/{objectId}:
+    get:
+      tags: [Work]
+      operationId: getRisk
+      summary: Прочитать Risk с ETag для команд перехода.
+      description: ETag отражает row_version объекта и подставляется в If-Match команды перехода. Чужой, недоступный и несуществующий идентификаторы дают один и тот же 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Объект.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+  /risks/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionRisk
+      summary: Выполнить переход жизненного цикла Risk человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/unknowns:
+    get:
+      tags: [Work]
+      operationId: listUnknowns
+      summary: Список объектов вида Unknown проекта с полным набором полей.
+      description: Курсорная пагинация со стабильным порядком; недоступные объекты не возвращаются и не учитываются.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница объектов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnknownPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [Work]
+      operationId: registerUnknown
+      summary: Зарегистрировать Unknown в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterUnknownRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /unknowns/{objectId}:
+    get:
+      tags: [Work]
+      operationId: getUnknown
+      summary: Прочитать Unknown с ETag для команд перехода.
+      description: ETag отражает row_version объекта и подставляется в If-Match команды перехода. Чужой, недоступный и несуществующий идентификаторы дают один и тот же 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Объект.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnknownDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+  /unknowns/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionUnknown
+      summary: Выполнить переход жизненного цикла Unknown человеком.
+      description: Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/hypotheses:
+    get:
+      tags: [Work]
+      operationId: listHypotheses
+      summary: Список объектов вида Hypothesis проекта с полным набором полей.
+      description: Курсорная пагинация со стабильным порядком; недоступные объекты не возвращаются и не учитываются.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница объектов.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HypothesisPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags: [Work]
+      operationId: registerHypothesis
+      summary: Зарегистрировать Hypothesis в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterHypothesisRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /hypotheses/{objectId}:
+    get:
+      tags: [Work]
+      operationId: getHypothesis
+      summary: Прочитать Hypothesis с ETag для команд перехода.
+      description: ETag отражает row_version объекта и подставляется в If-Match команды перехода. Чужой, недоступный и несуществующий идентификаторы дают один и тот же 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Объект.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HypothesisDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+  /hypotheses/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionHypothesis
+      summary: Выполнить переход жизненного цикла Hypothesis человеком.
+      description: Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  schemas:
+    DecisionDetail:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, kind, title, status, question, alternatives, scopeDescription, rationale, chosenOption, consequences, reviewTrigger]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        kind: {const: DECISION}
+        title: {type: string}
+        status: {type: string, pattern: '^[A-Z][A-Z_]*$'}
+        question: {type: [string, 'null']}
+        alternatives: {type: [array, 'null'], items: {type: object}}
+        scopeDescription: {type: [string, 'null']}
+        rationale: {type: [string, 'null']}
+        chosenOption: {type: [string, 'null']}
+        consequences: {type: [string, 'null']}
+        reviewTrigger: {type: [string, 'null']}
+    DecisionPage:
+      type: object
+      additionalProperties: false
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionDetail'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+    AssumptionDetail:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, kind, title, status, statement, consequencesIfWrong, verificationMethod, verificationCriteria, reviewTrigger]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        kind: {const: ASSUMPTION}
+        title: {type: string}
+        status: {type: string, pattern: '^[A-Z][A-Z_]*$'}
+        statement: {type: [string, 'null']}
+        consequencesIfWrong: {type: [string, 'null']}
+        verificationMethod: {type: [string, 'null']}
+        verificationCriteria: {type: [string, 'null']}
+        reviewTrigger: {type: [string, 'null']}
+    AssumptionPage:
+      type: object
+      additionalProperties: false
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssumptionDetail'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+    RiskDetail:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, kind, title, status, cause, riskEvent, consequences, probability, impact, mitigation, contingency, residualRisk]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        kind: {const: RISK}
+        title: {type: string}
+        status: {type: string, pattern: '^[A-Z][A-Z_]*$'}
+        cause: {type: [string, 'null']}
+        riskEvent: {type: [string, 'null']}
+        consequences: {type: [string, 'null']}
+        probability: {type: [string, 'null']}
+        impact: {type: [string, 'null']}
+        mitigation: {type: [string, 'null']}
+        contingency: {type: [string, 'null']}
+        residualRisk: {type: [string, 'null']}
+    RiskPage:
+      type: object
+      additionalProperties: false
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/RiskDetail'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+    UnknownDetail:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, kind, title, status, informationGap, closingCondition]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        kind: {const: UNKNOWN}
+        title: {type: string}
+        status: {type: string, pattern: '^[A-Z][A-Z_]*$'}
+        informationGap: {type: [string, 'null']}
+        closingCondition: {type: [string, 'null']}
+    UnknownPage:
+      type: object
+      additionalProperties: false
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnknownDetail'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+    HypothesisDetail:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, kind, title, status, statement, grounds, testMethod, result]
+      properties:
+        id: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        kind: {const: HYPOTHESIS}
+        title: {type: string}
+        status: {type: string, pattern: '^[A-Z][A-Z_]*$'}
+        statement: {type: [string, 'null']}
+        grounds: {type: [string, 'null']}
+        testMethod: {type: [string, 'null']}
+        result: {type: [string, 'null']}
+    HypothesisPage:
+      type: object
+      additionalProperties: false
+      required: [data, page]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/HypothesisDetail'
+        page:
+          $ref: '#/components/schemas/PageInfo'
+    RegisterDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [title, question]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        question: {type: string, minLength: 1, maxLength: 20000}
+        scopeDescription: {type: string, maxLength: 20000}
+        alternatives:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [label]
+            properties:
+              label: {type: string, minLength: 1, maxLength: 240}
+              description: {type: [string, 'null'], maxLength: 20000}
+    RegisterAssumptionRequest:
+      type: object
+      additionalProperties: false
+      required: [title, statement]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        statement: {type: string, minLength: 1, maxLength: 20000}
+        consequencesIfWrong: {type: string, maxLength: 20000}
+        verificationMethod: {type: string, maxLength: 20000}
+        verificationCriteria: {type: string, maxLength: 20000}
+        reviewTrigger: {type: string, maxLength: 20000}
+    RegisterRiskRequest:
+      type: object
+      additionalProperties: false
+      required: [title, riskEvent]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        riskEvent: {type: string, minLength: 1, maxLength: 20000}
+        cause: {type: string, maxLength: 20000}
+        consequences: {type: string, maxLength: 20000}
+    RegisterUnknownRequest:
+      type: object
+      additionalProperties: false
+      required: [title, informationGap]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        informationGap: {type: string, minLength: 1, maxLength: 20000}
+        closingCondition: {type: string, maxLength: 20000}
+    RegisterHypothesisRequest:
+      type: object
+      additionalProperties: false
+      required: [title, statement]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        statement: {type: string, minLength: 1, maxLength: 20000}
+        grounds: {type: string, maxLength: 20000}
+        testMethod: {type: string, maxLength: 20000}
+    TypedObjectTransitionRequest:
+      type: object
+      additionalProperties: false
+      required: [toStatus]
+      properties:
+        toStatus: {type: string, pattern: '^[A-Z][A-Z_]*$', maxLength: 40}
+        fields:
+          description: Поля, которые человек заполняет при переходе. Допустимые ключи зависят от типа и целевого статуса, остальные дают 422.
+          type: object
+          maxProperties: 8
+          additionalProperties: {type: string}
+    TypedObjectReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {enum: [DECISION, ASSUMPTION, RISK, UNKNOWN, HYPOTHESIS]}
+        title: {type: string}
+        status: {type: string}
