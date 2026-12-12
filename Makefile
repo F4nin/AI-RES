@@ -107,8 +107,11 @@ test-integration:
 	cd backend && uv run --locked pytest -q tests/integration
 
 # Dependency audit of the locked runtime set (ADR-037 layer 1). Network-dependent (vulnerability database).
+# Owner-approved temporary exceptions until 2027-01-31 (ADR-346): orjson 3.13.0 is the newest release and each advisory names it as the last affected
+# version, so no fix exists. Only these four ids are ignored, a new advisory still fails the gate; orjson is transitive (langgraph-sdk, langsmith).
+ORJSON_ADVISORIES := PYSEC-2026-4403 PYSEC-2026-4404 PYSEC-2026-4405 PYSEC-2026-4406
 backend-audit:
-	cd backend && uv export --locked --no-dev --no-emit-project --format requirements-txt | uvx pip-audit@2.10.1 -r /dev/stdin --disable-pip --no-deps
+	cd backend && uv export --locked --no-dev --no-emit-project --format requirements-txt | uvx pip-audit@2.10.1 -r /dev/stdin --disable-pip --no-deps $(addprefix --ignore-vuln ,$(ORJSON_ADVISORIES))
 
 # Live-stack evidence (needs `make up`); skipped tests are NOT evidence.
 infra-test-runtime:

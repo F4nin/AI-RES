@@ -8,8 +8,8 @@ ARG MC_COMMIT=7394ce0dd2a80935aded936b09fa12cbb3cb8096
 # Minimum fixed versions of vulnerable transitive dependencies reported by the image scan (Trivy HIGH/CRITICAL, fix available upstream);
 # the pinned upstream release tags predate them. Per-tree lists: `go get` of a module a tree does not use would ADD it. The runtime suite
 # (bucket create + versioning via mc against minio) exercises the result. Findings without a fix stay in vulnerability-exceptions.yaml.
-ARG MINIO_DEP_FIXES="golang.org/x/net@v0.62.0 golang.org/x/crypto@v0.58.0 github.com/klauspost/compress@v1.18.7 google.golang.org/grpc@v1.83.2 github.com/rabbitmq/amqp091-go@v1.13.0 github.com/apache/thrift@v0.24.0 github.com/buger/jsonparser@v1.1.2 github.com/go-jose/go-jose/v4@v4.1.6 go.opentelemetry.io/otel/sdk@v1.44.0"
-ARG MC_DEP_FIXES="golang.org/x/net@v0.62.0 golang.org/x/crypto@v0.58.0 github.com/klauspost/compress@v1.18.7 google.golang.org/grpc@v1.83.2"
+ARG MINIO_DEP_FIXES="golang.org/x/net@v0.62.0 golang.org/x/crypto@v0.58.0 github.com/klauspost/compress@v1.20.2 google.golang.org/grpc@v1.83.2 github.com/rabbitmq/amqp091-go@v1.13.0 github.com/apache/thrift@v0.24.0 github.com/buger/jsonparser@v1.1.2 github.com/go-jose/go-jose/v4@v4.1.6 go.opentelemetry.io/otel/sdk@v1.44.0"
+ARG MC_DEP_FIXES="golang.org/x/net@v0.62.0 golang.org/x/crypto@v0.58.0 github.com/klauspost/compress@v1.20.2 google.golang.org/grpc@v1.83.2"
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 # Network steps (git clone, module download, checksum-database lookups) are retried a bounded number of times: a transient failure of an external
 # service (e.g. sum.golang.org `stream error: INTERNAL_ERROR`, S05 CI run 43029232241) must not fail the build. Verification stays ON (GOSUMDB is not
@@ -32,6 +32,10 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 # Debian Bookworm LTS security updates for CVE-2025-6020, CVE-2026-124851 and CVE-2026-85091.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
+        bsdutils=1:2.38.1-5+deb12u4 \
+        libc-bin=2.36-9+deb12u15 \
+        libc6=2.36-9+deb12u15 \
+        libmount1=2.38.1-5+deb12u4 \
         libpam-modules=1.5.2-6+deb12u3 \
         libpam-modules-bin=1.5.2-6+deb12u3 \
         libpam-runtime=1.5.2-6+deb12u3 \

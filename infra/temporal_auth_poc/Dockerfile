@@ -16,8 +16,8 @@ RUN test "$(go env GOVERSION)" = go1.27.4 \
  && cp go.mod security.mod && cp go.sum security.sum \
  && git apply --unidiff-zero --include=security.mod --include=security.sum /tmp/security-locks.patch \
  && printf '%s\n' \
-      '6f9e12d6598f10e04e582ebdfce0f1548f2860b1edf9ff0902e9d758ee593eb0  security.mod' \
-      'b73d5ea948305a52c4b1f9f105bce4418ead9b4ae88ba0f303c7200513fe2f0e  security.sum' >> /tmp/expected-locks.sha256 \
+      '451a8324863d4d4c3a2eedd9532e96d915cf551dc13dce5b2c385d0c7a7a2963  security.mod' \
+      '5790eaa6b13eb4d8fb986aaf7ed0d7a2da53092a2f25f5a33fcb6113ba36cc32  security.sum' >> /tmp/expected-locks.sha256 \
  && sha256sum -c /tmp/expected-locks.sha256
 ENV GOFLAGS="-mod=readonly -modfile=/src/security.mod"
 RUN go mod download && go mod verify && sha256sum -c /tmp/expected-locks.sha256
