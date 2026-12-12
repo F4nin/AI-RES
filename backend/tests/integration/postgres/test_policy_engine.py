@@ -34,7 +34,7 @@ class Cast:
             c.execute("INSERT INTO project.projects (id, organization_id, name, project_type) VALUES (%s,%s,'q','GREENFIELD')", [self.other_project, world.org_b])
             for role, org_level in (("OWNER", "ORGANIZATION_OWNER"), ("ADMIN", "ORGANIZATION_ADMIN"), ("AUDITOR", "AUDITOR")):
                 self._user(c, role, org_role=org_level)
-            for role, project_role in (("ANALYST", "ANALYST"), ("PADMIN", "PROJECT_ADMIN")):
+            for role, project_role in (("ANALYST", "ANALYST"), ("PADMIN", "PROJECT_ADMIN"), ("REVIEWER", "REVIEWER_APPROVER")):
                 self._user(c, role, project_role=project_role)
             self._user(c, "NOBODY")
 
@@ -93,7 +93,9 @@ WRITE_ACTIONS = {"project.create": "PROJECT", "project.update": "PROJECT", "epic
                  "requirement.propose_version": "REQUIREMENT", "source.upload_create": "SOURCE", "source.upload_complete": "SOURCE", "operation.cancel": "OPERATION", "task.create": "EPIC", "plan.propose": "EPIC", "plan.decide": "PLAN_VERSION", "manager.send_message": "EPIC",
                  "manager.proposal.read": "MANAGER_PROPOSAL_VERSION", "manager.proposal.decide": "MANAGER_PROPOSAL_VERSION",
                  "notification.preference.manage": "PROJECT",
-                 "operation.approve_start_replay": "OPERATION"}
+                 "operation.approve_start_replay": "OPERATION",
+                 "requirement.confirm": "REQUIREMENT_VERSION", "requirement.decide": "REQUIREMENT_VERSION",
+                 "uncertainty.register": "UNCERTAINTY_OBJECT", "uncertainty.manage": "UNCERTAINTY_OBJECT", "uncertainty.decide": "UNCERTAINTY_OBJECT"}
 WRITE_CASES = {
     "project.create": [("OWNER", True, ALLOW, "allowed_role:ORGANIZATION_OWNER"), ("ADMIN", True, ALLOW, "allowed_role:ORGANIZATION_ADMIN"), ("OWNER", False, DENY, "mfa_required"),
                        ("ANALYST", True, DENY, "no_matching_grant"), ("PADMIN", True, DENY, "no_matching_grant"), ("AUDITOR", True, DENY, "no_matching_grant")],
@@ -112,6 +114,13 @@ WRITE_CASES = {
 for _a in ("epic.create", "requirement.register", "requirement.propose_version", "source.upload_create", "source.upload_complete", "operation.cancel", "task.create"):
     WRITE_CASES[_a] = [("ANALYST", False, ALLOW, "allowed_role:ANALYST"), ("PADMIN", True, ALLOW, "allowed_role:PROJECT_ADMIN"), ("PADMIN", False, DENY, "mfa_required"),
                        ("AUDITOR", True, DENY, "no_matching_grant"), ("OWNER", True, DENY, "no_matching_grant"), ("NOBODY", True, DENY, "no_matching_grant")]
+WRITE_CASES["requirement.confirm"] = [("ANALYST", False, ALLOW, "allowed_role:ANALYST"), ("PADMIN", True, ALLOW, "allowed_role:PROJECT_ADMIN"), ("PADMIN", False, DENY, "mfa_required"),
+                                      ("REVIEWER", False, DENY, "no_matching_grant"), ("AUDITOR", True, DENY, "no_matching_grant"), ("OWNER", True, DENY, "no_matching_grant"),
+                                      ("NOBODY", True, DENY, "no_matching_grant")]
+WRITE_CASES["uncertainty.register"] = WRITE_CASES["uncertainty.manage"] = WRITE_CASES["requirement.confirm"]
+WRITE_CASES["uncertainty.decide"] = WRITE_CASES["requirement.decide"] = [("REVIEWER", False, ALLOW, "allowed_role:REVIEWER_APPROVER"), ("ANALYST", False, DENY, "no_matching_grant"),
+                                     ("PADMIN", True, DENY, "no_matching_grant"), ("AUDITOR", True, DENY, "no_matching_grant"), ("OWNER", True, DENY, "no_matching_grant"),
+                                     ("NOBODY", True, DENY, "no_matching_grant")]
 for _a in ("manager.proposal.read", "manager.proposal.decide", "notification.preference.manage"):
     WRITE_CASES[_a] = [("ANALYST", False, ALLOW, "allowed_role:ANALYST"), ("PADMIN", True, DENY, "no_matching_grant"),
                        ("AUDITOR", True, DENY, "no_matching_grant"), ("OWNER", True, DENY, "no_matching_grant"), ("NOBODY", True, DENY, "no_matching_grant")]

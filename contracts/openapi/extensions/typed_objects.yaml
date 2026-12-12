@@ -1,0 +1,274 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Decisions_Assumptions_Risks_Uncertainty_v1.2.md §5 (жизненные циклы Decision, Assumption, Risk)
+  - AI_RES_MVP_Capability_Matrix_v3.3.md WS-MVP-08
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §5.2
+  - docs/implementation/groups/G05_WORK.md (S26, срез B)
+paths:
+  /projects/{projectId}/decisions:
+    post:
+      tags: [Work]
+      operationId: registerDecision
+      summary: Зарегистрировать Decision в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterDecisionRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /decisions/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionDecision
+      summary: Выполнить переход жизненного цикла Decision человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/assumptions:
+    post:
+      tags: [Work]
+      operationId: registerAssumption
+      summary: Зарегистрировать Assumption в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterAssumptionRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /assumptions/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionAssumption
+      summary: Выполнить переход жизненного цикла Assumption человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/risks:
+    post:
+      tags: [Work]
+      operationId: registerRisk
+      summary: Зарегистрировать Risk в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Утверждение и переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRiskRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /risks/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionRisk
+      summary: Выполнить переход жизненного цикла Risk человеком.
+      description: >-
+        Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. Утверждающие переходы требуют отдельного права и
+        человека, отличного от создателя. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  schemas:
+    RegisterDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [title, question]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        question: {type: string, minLength: 1, maxLength: 20000}
+        scopeDescription: {type: string, maxLength: 20000}
+        alternatives:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [label]
+            properties:
+              label: {type: string, minLength: 1, maxLength: 240}
+              description: {type: [string, 'null'], maxLength: 20000}
+    RegisterAssumptionRequest:
+      type: object
+      additionalProperties: false
+      required: [title, statement]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        statement: {type: string, minLength: 1, maxLength: 20000}
+        consequencesIfWrong: {type: string, maxLength: 20000}
+        verificationMethod: {type: string, maxLength: 20000}
+        verificationCriteria: {type: string, maxLength: 20000}
+        reviewTrigger: {type: string, maxLength: 20000}
+    RegisterRiskRequest:
+      type: object
+      additionalProperties: false
+      required: [title, riskEvent]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        riskEvent: {type: string, minLength: 1, maxLength: 20000}
+        cause: {type: string, maxLength: 20000}
+        consequences: {type: string, maxLength: 20000}
+    TypedObjectTransitionRequest:
+      type: object
+      additionalProperties: false
+      required: [toStatus]
+      properties:
+        toStatus: {type: string, pattern: '^[A-Z][A-Z_]*$', maxLength: 40}
+        fields:
+          description: Поля, которые человек заполняет при переходе. Допустимые ключи зависят от типа и целевого статуса, остальные дают 422.
+          type: object
+          maxProperties: 8
+          additionalProperties: {type: string}
+    TypedObjectReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {enum: [DECISION, ASSUMPTION, RISK]}
+        title: {type: string}
+        status: {type: string}

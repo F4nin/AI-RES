@@ -37,7 +37,9 @@ READINESS_EVENT_TYPES = frozenset({
 })
 # S09 write commands: the three AsyncAPI v1.6 messages of the OLDER family (`aires.<name>.v1`, channel `aires.project.events`). They carry no Operation.
 DOMAIN_EVENT_TYPES: Mapping[str, frozenset[str]] = {
-    "PROJECT": frozenset({"project.created"}), "EPIC": frozenset({"epic.created"}), "REQUIREMENT": frozenset({"requirement.version.created"}),
+    "PROJECT": frozenset({"project.created"}), "EPIC": frozenset({"epic.created"}),
+    "REQUIREMENT": frozenset({"requirement.version.created", "requirement.version.confirmed", "requirement.version.approved",
+                             "requirement.version.rejected"}),
     "MANAGER_INTERACTION": frozenset({"manager.interaction.received", "manager.question.proposed"}),
     "PLAN_VERSION": frozenset({"plan.version.proposed", "plan.version.approved", "plan.version.rejected"}),
     "TASK": frozenset({"task.created", "task.state.changed", "task.ready", "task.started", "task.completed"}),

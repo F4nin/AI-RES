@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "2026-11-23.1",
+  "version": "2026-12-12.2",
   "status": "WORKING",
   "privilegedRoles": ["ORGANIZATION_OWNER", "ORGANIZATION_ADMIN", "PROJECT_ADMIN"],
   "actions": {
@@ -33,6 +33,11 @@
     "task.create": {"resourceType": "EPIC", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
     "requirement.register": {"resourceType": "REQUIREMENT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
     "requirement.propose_version": {"resourceType": "REQUIREMENT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
+    "requirement.confirm": {"resourceType": "REQUIREMENT_VERSION", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
+    "uncertainty.register": {"resourceType": "UNCERTAINTY_OBJECT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
+    "uncertainty.manage": {"resourceType": "UNCERTAINTY_OBJECT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
+    "uncertainty.decide": {"resourceType": "UNCERTAINTY_OBJECT", "allow": {"projectRoles": ["REVIEWER_APPROVER"]}, "humanOnly": true},
+    "requirement.decide": {"resourceType": "REQUIREMENT_VERSION", "allow": {"projectRoles": ["REVIEWER_APPROVER"]}, "humanOnly": true},
     "source.upload_create": {"resourceType": "SOURCE", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
     "source.upload_complete": {"resourceType": "SOURCE", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},
     "operation.cancel": {"resourceType": "OPERATION", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST"]}, "humanOnly": true},

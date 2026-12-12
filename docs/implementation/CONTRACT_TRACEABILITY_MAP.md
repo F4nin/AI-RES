@@ -631,3 +631,11 @@ Public API/events/schema mirrors/private control wire неизменны. Host0.
 | Scope | Источник и реализация | Evidence |
 |---|---|---|
 | Точная заявка и решение Manager | NCP-24, DOC-068 v1.10, DOC-090, 0111, `manager_coordination_control.py`, `platform_v2.py`, `platform_control_client.py` | ar2/ACL PostgreSQL и TLS. Изолированы неизменяемое решение, отдельная Policy и каждый последующий Gate. |
+
+### G05 · S26 срез A · решения человека по версии требования
+
+| Scope | Источник и реализация | Evidence |
+|---|---|---|
+| `confirmRequirementVersion`, `decideRequirementVersion` | DOC-003 v2.7, DOC-006 §5.2, DOC-018 v1.5, WORKING `contracts/openapi/extensions/requirement_decision.yaml`, `RequirementRepository.decide_version`, действия `requirement.confirm` и `requirement.decide` в политике `2026-12-12.1` | `test_requirement_decision_http.py` (10 тестов) и матрица `test_policy_engine.py` на PostgreSQL |
+| События `requirement.version.confirmed`, `.approved`, `.rejected` | WORKING `contracts/asyncapi/extensions/requirement_decision_events.yaml`, реестр `DOMAIN_EVENT_TYPES` | Конверт из Outbox проверяется по схеме базовой AsyncAPI v1.7 с этим overlay |
+| Typed Decision, Assumption, Risk | DOC-051 v1.2 §5, WS-MVP-08, WORKING `contracts/openapi/extensions/typed_objects.yaml`, `modules/decisions/registry.py`, действия `uncertainty.*` в политике `2026-12-12.2` | `test_typed_objects_http.py` (9) и матрица `test_policy_engine.py` на PostgreSQL |
