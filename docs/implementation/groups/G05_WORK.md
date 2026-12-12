@@ -73,6 +73,6 @@ Worktree `../AI-RES-G05`, ветка `feat/g05-s26-requirements`, база
 - Срез B (Decision, Assumption, Risk): реализован, review пройдено, отчёт [срез B](../increments/S26_requirements_lifecycle_REPORT_B.md).
 - B2 частично: Unknown и Hypothesis реализованы; Issue и Conflict ждут решений владельца (словарь статусов Issue, реестр типов ссылок).
 - Чтение требований: `GET /requirements/{id}` (ETag) и `GET /requirement-versions/{id}` (статус, isCurrent) реализованы и проверены в `test_read_api.py` (156 passed).
-- Чтение типизированных объектов (5 видов, list и get с ETag): реализовано, действие `uncertainty.read` добавлено в политику (WORKING, роли как у `requirement.read`, версия `2026-12-12.3`). Выбор полного набора полей в ответе — допущение исполнителя, подлежит подтверждению владельцем.
+- Чтение типизированных объектов (5 видов, list и get с ETag): реализовано, действие `uncertainty.read` добавлено в политику (WORKING, роли как у `requirement.read`, версия `2026-12-12.3`). Полный набор полей в ответе и роли `uncertainty.read` (как у `requirement.read`) подтверждены владельцем 2026-12-12.
 - Остаётся: события для типизированных объектов, срез C, Linux CI, решения владельца из отчётов.
 - Локально проверено только затронутое (2621 теста, контракты). Полный backend и CI на этом дереве не запускались.
