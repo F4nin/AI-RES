@@ -138,6 +138,26 @@ async def test_restart_resumes_persisted_checkpoint_and_preserves_partial_state(
             await uow.session.execute(text("UPDATE sources.repository_sync_checkpoints SET applied_pages=applied_pages+3"))
 
 
+async def test_truncated_history_cannot_become_a_complete_snapshot(iam_world: IamWorld, tmp_path: Path) -> None:
+    world = World(iam_world, tmp_path)
+    scope = selection(world)
+    authority = FixtureAuthority()
+    # The only page claims to be final, yet its commit points at a parent that was never seen: for example a lost pagination link.
+    reader = FixtureReader({1: CommitPage(scope, 1, (Commit(HEAD, (PARENT,)),), False)})
+    result = await make_service(world, authority, reader).sync_next_page(scope)
+    assert result.status is SyncStatus.BLOCKED and result.failure is PageFailure.CONFLICT
+    assert world.rows("SELECT applied_pages, complete FROM sources.repository_sync_checkpoints") == []
+    assert world.count("sources.repository_commits") == 0
+
+    # The database refuses the same completion even when the application check is bypassed.
+    ok = FixtureReader({1: CommitPage(scope, 1, (Commit(HEAD, (PARENT,)),), True)})
+    assert (await make_service(world, authority, ok).sync_next_page(scope)).checkpoint == Checkpoint(scope, 1, False)
+    with pytest.raises(IntegrityError, match="not closed under parents"):
+        async with UnitOfWork(world.services.factory) as uow:
+            await uow.with_tenant(scope.organization_id, scope.project_id)
+            await uow.session.execute(text("UPDATE sources.repository_sync_checkpoints SET applied_pages=2, complete=true"))
+
+
 async def test_concurrent_first_page_applies_once_and_immutable_commit_conflict_rolls_back(iam_world: IamWorld, tmp_path: Path) -> None:
     world = World(iam_world, tmp_path)
     scope = selection(world)

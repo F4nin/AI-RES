@@ -66,7 +66,7 @@ class LexicalIndexRepository:
 
     async def completed_generation(self, ref: SourceVersionRef, *, attempt: int, parser_version: str, chunker_version: str,
                                    fragment_char_limit: int) -> UUID | None:
-        """Resolve the successful generation for an authorized attempt and exact profile."""
+        """Resolve the successful generation of this exact version, profile and parser; a retry with a new attempt reuses it."""
         return await self._completed_generation(_generation_params(
             ref, attempt=attempt, parser_version=parser_version, chunker_version=chunker_version, fragment_char_limit=fragment_char_limit,
         ))
@@ -77,7 +77,7 @@ class LexicalIndexRepository:
             JOIN sources.source_versions AS v
               ON (v.organization_id, v.project_id, v.id) = (e.organization_id, e.project_id, e.source_version_id)
             WHERE e.organization_id=:org AND e.project_id=:project AND e.source_version_id=:version AND v.source_id=:source
-              AND e.pipeline_name=:pipeline AND e.pipeline_version=:profile AND e.parser_version=:parser AND e.attempt=:attempt
+              AND e.pipeline_name=:pipeline AND e.pipeline_version=:profile AND e.parser_version=:parser
               AND e.status='SUCCEEDED'
               AND EXISTS (SELECT 1 FROM sources.source_fragments AS f WHERE f.extraction_record_id=e.id)
         """), identity)).one_or_none()
@@ -100,6 +100,10 @@ class LexicalIndexRepository:
             ref, attempt=attempt, parser_version=prepared.parser_version, chunker_version=prepared.chunker_version,
             fragment_char_limit=prepared.fragment_char_limit,
         )
+        # The Source row is locked above, so a concurrent publish of another attempt is already visible here (READ COMMITTED).
+        already = await self._completed_generation(identity)
+        if already is not None:
+            return already
         candidate_id = new_id()
         inserted_id = (await self._session.execute(text("""
             INSERT INTO knowledge.extraction_records

@@ -122,13 +122,18 @@ def verify_original_bytes(original: VerifiedOriginal, content: bytes) -> None:
         raise SourceContentRejected("CHECKSUM_MISMATCH")
 
 
+# Bidirectional overrides/isolates and Unicode tag characters can hide or reorder text from a human reviewer. Other format characters
+# (soft hyphen, ZWJ/ZWNJ, BOM) occur in ordinary documents and stay allowed: this is a deliberate narrow rule, not a Cf ban.
+_HIDDEN_TEXT_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
 def decode_original_text(content: bytes) -> str:
     """Reject binary representations before any format parser or scanner."""
     try:
         text = content.decode("utf-8")
     except UnicodeDecodeError:
         raise SourceContentRejected("INVALID_TEXT") from None
-    if any(char not in "\t\r\n" and category(char) == "Cc" for char in text):
+    if any((char not in "\t\r\n" and category(char) == "Cc") or char in _HIDDEN_TEXT_CONTROLS or "\U000e0000" <= char <= "\U000e007f" for char in text):
         raise SourceContentRejected("INVALID_TEXT")
     if not text.strip():
         raise SourceContentRejected("EMPTY_TEXT")

@@ -24,6 +24,8 @@ def upgrade() -> None:
                 FOREIGN KEY (organization_id, project_id, source_version_id, extraction_record_id)
                 REFERENCES knowledge.extraction_records (organization_id, project_id, source_version_id, id) ON DELETE RESTRICT
         );
+        CREATE INDEX ix_openapi_inspection_results_exact_extraction
+            ON knowledge.openapi_inspection_results (organization_id, project_id, source_version_id);
 
         CREATE FUNCTION knowledge.check_openapi_inspection_result() RETURNS trigger
           LANGUAGE plpgsql SET search_path = pg_catalog

@@ -3448,6 +3448,38 @@ CREATE FUNCTION knowledge.check_openapi_inspection_result() RETURNS trigger
 
 ALTER FUNCTION knowledge.check_openapi_inspection_result() OWNER TO ai_res_owner;
 
+CREATE FUNCTION knowledge.guard_lexical_generation_progress() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            IF (NEW.lexical_fragment_count, NEW.lexical_end_offset) IS DISTINCT FROM (OLD.lexical_fragment_count, OLD.lexical_end_offset)
+               AND pg_catalog.pg_trigger_depth() < 2 THEN
+                RAISE EXCEPTION 'lexical progress is advanced only by fragment inserts' USING ERRCODE = 'check_violation';
+            END IF;
+            IF NEW.pipeline_name = 'source-lexical' AND NEW.status = 'SUCCEEDED' AND OLD.status <> 'SUCCEEDED' AND NEW.lexical_fragment_count < 1 THEN
+                RAISE EXCEPTION 'lexical generation is not a complete fragment chain' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION knowledge.guard_lexical_generation_progress() OWNER TO ai_res_owner;
+
+CREATE FUNCTION knowledge.reject_preset_lexical_progress() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            IF NEW.lexical_fragment_count <> 0 OR NEW.lexical_end_offset <> 0 THEN
+                RAISE EXCEPTION 'lexical progress starts at zero' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION knowledge.reject_preset_lexical_progress() OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.advance_by_one() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -6632,14 +6664,15 @@ CREATE FUNCTION sources.check_lexical_fragment_attempt() RETURNS trigger
             THEN
                 RAISE EXCEPTION 'invalid lexical fragment' USING ERRCODE = 'check_violation';
             END IF;
-            PERFORM 1 FROM knowledge.extraction_records AS e
+            UPDATE knowledge.extraction_records AS e
+            SET lexical_fragment_count = e.lexical_fragment_count + 1, lexical_end_offset = NEW.end_offset
             WHERE e.id = NEW.extraction_record_id
               AND e.organization_id = NEW.organization_id AND e.project_id = NEW.project_id
               AND e.source_version_id = NEW.source_version_id
               AND e.pipeline_name = 'source-lexical' AND e.status = 'STARTED'
-            FOR SHARE;
+              AND e.lexical_fragment_count = NEW.ordinal AND e.lexical_end_offset = NEW.start_offset;
             IF NOT FOUND THEN
-                RAISE EXCEPTION 'fragment requires a matching open lexical extraction'
+                RAISE EXCEPTION 'fragment must extend the open lexical extraction chain'
                     USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
@@ -6687,6 +6720,25 @@ CREATE FUNCTION sources.guard_repository_sync_progress() RETURNS trigger
                   AND seen.page_ordinal = NEW.applied_pages
             )) THEN
                 RAISE EXCEPTION 'repository sync checkpoint lacks page evidence' USING ERRCODE = 'check_violation';
+            END IF;
+            -- A complete snapshot is a closed history: every parent of a seen commit was itself seen. A short or truncated last page
+            -- (for example when the provider's pagination link is missing) leaves a parent unseen and cannot be marked complete.
+            IF NEW.complete AND EXISTS (
+                SELECT 1 FROM sources.repository_sync_seen_commits AS seen
+                JOIN sources.repository_commits AS commit
+                  ON (commit.organization_id, commit.project_id, commit.repository_key, commit.oid)
+                     = (seen.organization_id, seen.project_id, seen.repository_key, seen.oid)
+                CROSS JOIN LATERAL pg_catalog.unnest(commit.parent_oids) AS parent(oid)
+                WHERE (seen.organization_id, seen.project_id, seen.repository_key, seen.checkpoint_key)
+                      = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sources.repository_sync_seen_commits AS known
+                      WHERE (known.organization_id, known.project_id, known.repository_key, known.checkpoint_key)
+                            = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                        AND known.oid = parent.oid
+                  )
+            ) THEN
+                RAISE EXCEPTION 'repository sync history is not closed under parents' USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
         END
@@ -8732,11 +8784,15 @@ CREATE TABLE knowledge.extraction_records (
     started_at timestamp with time zone DEFAULT now() NOT NULL,
     completed_at timestamp with time zone,
     created_by uuid,
+    lexical_fragment_count integer DEFAULT 0 NOT NULL,
+    lexical_end_offset integer DEFAULT 0 NOT NULL,
     CONSTRAINT ck_extraction_records_attempt CHECK ((attempt > 0)),
     CONSTRAINT ck_extraction_records_completed_iff_finished CHECK (((status = 'STARTED'::text) = (completed_at IS NULL))),
     CONSTRAINT ck_extraction_records_error_code CHECK ((error_code ~ '^[A-Z][A-Z0-9_]{0,63}$'::text)),
     CONSTRAINT ck_extraction_records_failed_has_code CHECK (((status <> 'FAILED'::text) OR (error_code IS NOT NULL))),
     CONSTRAINT ck_extraction_records_input_version_refs CHECK ((jsonb_typeof(input_version_refs) = 'array'::text)),
+    CONSTRAINT ck_extraction_records_lexical_end_offset CHECK ((lexical_end_offset >= 0)),
+    CONSTRAINT ck_extraction_records_lexical_fragment_count CHECK ((lexical_fragment_count >= 0)),
     CONSTRAINT ck_extraction_records_parser_version CHECK (((length(parser_version) >= 1) AND (length(parser_version) <= 100))),
     CONSTRAINT ck_extraction_records_pipeline_name CHECK (((length(pipeline_name) >= 1) AND (length(pipeline_name) <= 100))),
     CONSTRAINT ck_extraction_records_pipeline_version CHECK (((length(pipeline_version) >= 1) AND (length(pipeline_version) <= 100))),
@@ -11348,6 +11404,8 @@ CREATE INDEX ix_extraction_records_operation_id ON knowledge.extraction_records 
 
 CREATE INDEX ix_extraction_records_source_version_id ON knowledge.extraction_records USING btree (source_version_id);
 
+CREATE INDEX ix_openapi_inspection_results_exact_extraction ON knowledge.openapi_inspection_results USING btree (organization_id, project_id, source_version_id);
+
 CREATE INDEX ix_manager_operations_notification_candidates ON operations.operations USING btree (organization_id, project_id, initiator_id, id) WHERE ((operation_type = 'MANAGER_MESSAGE'::text) AND (status = ANY (ARRAY['FAILED'::text, 'SUCCEEDED'::text])));
 
 CREATE INDEX ix_operation_events_operation_id_occurred_at ON operations.operation_events USING btree (operation_id, occurred_at DESC);
@@ -11397,6 +11455,8 @@ CREATE INDEX ix_requirement_epics_epic_id ON requirements.requirement_epics USIN
 CREATE INDEX ix_requirement_events_requirement_id_occurred_at ON requirements.requirement_events USING btree (requirement_id, occurred_at DESC);
 
 CREATE INDEX ix_requirement_versions_confirmed_by ON requirements.requirement_versions USING btree (confirmed_by);
+
+CREATE INDEX ix_repository_sync_seen_commits_commit ON sources.repository_sync_seen_commits USING btree (organization_id, project_id, repository_key, oid);
 
 CREATE INDEX ix_repository_sync_seen_commits_page ON sources.repository_sync_seen_commits USING btree (organization_id, project_id, repository_key, checkpoint_key, page_ordinal);
 
@@ -11891,6 +11951,10 @@ CREATE TRIGGER trg_extraction_records_freeze_finished BEFORE UPDATE ON knowledge
 CREATE TRIGGER trg_extraction_records_immutable_columns BEFORE UPDATE ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION platform.keep_columns_immutable('id', 'organization_id', 'project_id', 'source_version_id', 'pipeline_name', 'pipeline_version', 'parser_version', 'attempt', 'tool_ref', 'input_version_refs', 'operation_id', 'started_at', 'created_by');
 
 CREATE TRIGGER trg_extraction_records_initial_state BEFORE INSERT ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION platform.require_initial_state('status', 'STARTED', 'completed_at', 'error_code');
+
+CREATE TRIGGER trg_extraction_records_lexical_progress BEFORE UPDATE ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION knowledge.guard_lexical_generation_progress();
+
+CREATE TRIGGER trg_extraction_records_lexical_progress_insert BEFORE INSERT ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION knowledge.reject_preset_lexical_progress();
 
 CREATE TRIGGER trg_extraction_records_status BEFORE UPDATE ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION platform.guard_status_transition('status', 'STARTED>SUCCEEDED', 'STARTED>PARTIAL', 'STARTED>FAILED');
 
@@ -14364,6 +14428,12 @@ GRANT ALL ON FUNCTION governance.standard_worker_rework_evidenced(org_ref uuid, 
 
 REVOKE ALL ON FUNCTION knowledge.check_openapi_inspection_result() FROM PUBLIC;
 GRANT ALL ON FUNCTION knowledge.check_openapi_inspection_result() TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION knowledge.guard_lexical_generation_progress() FROM PUBLIC;
+GRANT ALL ON FUNCTION knowledge.guard_lexical_generation_progress() TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION knowledge.reject_preset_lexical_progress() FROM PUBLIC;
+GRANT ALL ON FUNCTION knowledge.reject_preset_lexical_progress() TO ai_res_api_group;
 
 REVOKE ALL ON FUNCTION platform.advance_by_one() FROM PUBLIC;
 

@@ -12,6 +12,10 @@ def upgrade() -> None:
         ALTER TABLE knowledge.extraction_records
         ADD CONSTRAINT uq_extraction_records_exact_version
         UNIQUE (organization_id, project_id, source_version_id, id);
+        ALTER TABLE knowledge.extraction_records
+        ADD COLUMN lexical_fragment_count integer NOT NULL DEFAULT 0
+            CONSTRAINT ck_extraction_records_lexical_fragment_count CHECK (lexical_fragment_count >= 0),
+        ADD COLUMN lexical_end_offset integer NOT NULL DEFAULT 0 CONSTRAINT ck_extraction_records_lexical_end_offset CHECK (lexical_end_offset >= 0);
 
         CREATE TABLE sources.source_fragments (
             id uuid CONSTRAINT pk_source_fragments PRIMARY KEY,
@@ -56,14 +60,15 @@ def upgrade() -> None:
             THEN
                 RAISE EXCEPTION 'invalid lexical fragment' USING ERRCODE = 'check_violation';
             END IF;
-            PERFORM 1 FROM knowledge.extraction_records AS e
+            UPDATE knowledge.extraction_records AS e
+            SET lexical_fragment_count = e.lexical_fragment_count + 1, lexical_end_offset = NEW.end_offset
             WHERE e.id = NEW.extraction_record_id
               AND e.organization_id = NEW.organization_id AND e.project_id = NEW.project_id
               AND e.source_version_id = NEW.source_version_id
               AND e.pipeline_name = 'source-lexical' AND e.status = 'STARTED'
-            FOR SHARE;
+              AND e.lexical_fragment_count = NEW.ordinal AND e.lexical_end_offset = NEW.start_offset;
             IF NOT FOUND THEN
-                RAISE EXCEPTION 'fragment requires a matching open lexical extraction'
+                RAISE EXCEPTION 'fragment must extend the open lexical extraction chain'
                     USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
@@ -72,6 +77,43 @@ def upgrade() -> None:
 
         REVOKE ALL ON FUNCTION sources.check_lexical_fragment_attempt() FROM PUBLIC;
         GRANT EXECUTE ON FUNCTION sources.check_lexical_fragment_attempt() TO ai_res_api_group;
+
+        -- A generation becomes SUCCEEDED only with a gapless fragment chain. The chain is tracked on the record itself: every fragment
+        -- insert advances (count, end offset) from exactly where the previous one stopped, so no read of unpublished fragments is needed.
+        CREATE FUNCTION knowledge.guard_lexical_generation_progress() RETURNS trigger
+          LANGUAGE plpgsql SET search_path = pg_catalog
+        AS $body$
+        BEGIN
+            IF (NEW.lexical_fragment_count, NEW.lexical_end_offset) IS DISTINCT FROM (OLD.lexical_fragment_count, OLD.lexical_end_offset)
+               AND pg_catalog.pg_trigger_depth() < 2 THEN
+                RAISE EXCEPTION 'lexical progress is advanced only by fragment inserts' USING ERRCODE = 'check_violation';
+            END IF;
+            IF NEW.pipeline_name = 'source-lexical' AND NEW.status = 'SUCCEEDED' AND OLD.status <> 'SUCCEEDED' AND NEW.lexical_fragment_count < 1 THEN
+                RAISE EXCEPTION 'lexical generation is not a complete fragment chain' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $body$;
+        REVOKE ALL ON FUNCTION knowledge.guard_lexical_generation_progress() FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION knowledge.guard_lexical_generation_progress() TO ai_res_api_group;
+        CREATE TRIGGER trg_extraction_records_lexical_progress BEFORE UPDATE ON knowledge.extraction_records
+            FOR EACH ROW EXECUTE FUNCTION knowledge.guard_lexical_generation_progress();
+        -- Progress cannot be pre-set at INSERT either: a record starts at (0, 0) and only fragment inserts advance it.
+        -- pg_trigger_depth() >= 2 identifies the fragment trigger today; a future trigger that updates this table would also pass it.
+        CREATE FUNCTION knowledge.reject_preset_lexical_progress() RETURNS trigger
+          LANGUAGE plpgsql SET search_path = pg_catalog
+        AS $body$
+        BEGIN
+            IF NEW.lexical_fragment_count <> 0 OR NEW.lexical_end_offset <> 0 THEN
+                RAISE EXCEPTION 'lexical progress starts at zero' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $body$;
+        REVOKE ALL ON FUNCTION knowledge.reject_preset_lexical_progress() FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION knowledge.reject_preset_lexical_progress() TO ai_res_api_group;
+        CREATE TRIGGER trg_extraction_records_lexical_progress_insert BEFORE INSERT ON knowledge.extraction_records
+            FOR EACH ROW EXECUTE FUNCTION knowledge.reject_preset_lexical_progress();
 
         CREATE TRIGGER trg_source_fragments_check_attempt BEFORE INSERT ON sources.source_fragments
             FOR EACH ROW EXECUTE FUNCTION sources.check_lexical_fragment_attempt();

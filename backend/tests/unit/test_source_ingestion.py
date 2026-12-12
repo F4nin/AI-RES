@@ -121,6 +121,8 @@ async def test_chunker_prefers_a_word_boundary_within_the_limit() -> None:
         (b"\x1f\x8b", "text/markdown", "INVALID_TEXT"),
         (b"\xff", "text/plain", "INVALID_TEXT"),
         (b"a\x00b", "text/plain", "INVALID_TEXT"),
+        ("pay \u202eevil".encode(), "text/plain", "INVALID_TEXT"),  # bidirectional override can reorder text for a human reviewer
+        ("ignore\U000e0049\U000e0067 this".encode(), "text/plain", "INVALID_TEXT"),  # Unicode tag characters hide instructions
         (b" \r\n\t", "text/plain", "EMPTY_TEXT"),
     ],
 )

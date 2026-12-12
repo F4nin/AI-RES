@@ -63,6 +63,8 @@ def upgrade() -> None:
                 REFERENCES sources.repository_commits (organization_id, project_id, repository_key, oid) ON DELETE RESTRICT,
             CONSTRAINT ck_repository_sync_seen_commits_ordinal CHECK (page_ordinal > 0)
         );
+        CREATE INDEX ix_repository_sync_seen_commits_commit
+            ON sources.repository_sync_seen_commits (organization_id, project_id, repository_key, oid);
         CREATE INDEX ix_repository_sync_seen_commits_page
             ON sources.repository_sync_seen_commits (organization_id, project_id, repository_key, checkpoint_key, page_ordinal);
 
@@ -85,6 +87,25 @@ def upgrade() -> None:
                   AND seen.page_ordinal = NEW.applied_pages
             )) THEN
                 RAISE EXCEPTION 'repository sync checkpoint lacks page evidence' USING ERRCODE = 'check_violation';
+            END IF;
+            -- A complete snapshot is a closed history: every parent of a seen commit was itself seen. A short or truncated last page
+            -- (for example when the provider's pagination link is missing) leaves a parent unseen and cannot be marked complete.
+            IF NEW.complete AND EXISTS (
+                SELECT 1 FROM sources.repository_sync_seen_commits AS seen
+                JOIN sources.repository_commits AS commit
+                  ON (commit.organization_id, commit.project_id, commit.repository_key, commit.oid)
+                     = (seen.organization_id, seen.project_id, seen.repository_key, seen.oid)
+                CROSS JOIN LATERAL pg_catalog.unnest(commit.parent_oids) AS parent(oid)
+                WHERE (seen.organization_id, seen.project_id, seen.repository_key, seen.checkpoint_key)
+                      = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sources.repository_sync_seen_commits AS known
+                      WHERE (known.organization_id, known.project_id, known.repository_key, known.checkpoint_key)
+                            = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                        AND known.oid = parent.oid
+                  )
+            ) THEN
+                RAISE EXCEPTION 'repository sync history is not closed under parents' USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
         END

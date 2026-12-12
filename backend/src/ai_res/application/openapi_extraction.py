@@ -1,6 +1,7 @@
 """Backend-only execution of an admitted exact OpenAPI extraction attempt."""
 
 import hashlib
+import logging
 from typing import Protocol
 from uuid import UUID
 
@@ -14,8 +15,10 @@ from ai_res.modules.sources.object_store import ObjectStoreError
 from ai_res.modules.sources.openapi_extractions import OpenApiExtractionKey, OpenApiExtractionRepository, PublishedOpenApiInspection
 from ai_res.modules.sources.openapi_inspection import OpenApiInspectionLimits, inspect_stored_openapi
 from ai_res.modules.sources.originals import SourceVersionRef, StoredOriginal, find_verified_original
+from ai_res.modules.sources.rejection_audit import record_ingestion_rejection, rejection_reason
 from ai_res.platform.problems import ErrorCode, ProblemError
 
+_log = logging.getLogger(__name__)
 _tracer = trace.get_tracer("ai_res.sources")
 _extractions = metrics.get_meter("ai_res.sources").create_counter("ai_res.source.openapi.extractions", description="OpenAPI extraction outcomes")
 
@@ -79,8 +82,14 @@ class OpenApiExtraction:
 
         try:
             summary = await inspect_stored_openapi(original.object_key, original.metadata, self._reader, self._scanner, self._limits)
-        except (SourceContentRejected, SourceScanUnavailable, ObjectStoreError):
-            await self._confirm_failed_attempt(key, original)
+        except (SourceContentRejected, SourceScanUnavailable, ObjectStoreError) as failed:
+            try:
+                await self._confirm_failed_attempt(key, original, None if isinstance(failed, ObjectStoreError) else rejection_reason(failed))
+            except ProblemError:
+                raise  # authority was withdrawn or the original changed: the caller learns nothing about the rejection
+            except Exception as audit_failure:
+                # The rejection stays the outcome and keeps its classification; only the audit fact is missing.
+                _log.warning("openapi inspection rejection audit failed: %s", type(audit_failure).__name__)
             raise
 
         async with UnitOfWork(self._factory) as uow:
@@ -89,7 +98,7 @@ class OpenApiExtraction:
                 raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
             return await OpenApiExtractionRepository(uow.session).publish(key, original, summary)
 
-    async def _confirm_failed_attempt(self, key: OpenApiExtractionKey, original: StoredOriginal) -> None:
+    async def _confirm_failed_attempt(self, key: OpenApiExtractionKey, original: StoredOriginal, reason: str | None) -> None:
         ref = key.ref
         async with UnitOfWork(self._factory) as uow:
             await uow.with_tenant(ref.organization_id, ref.project_id)
@@ -97,3 +106,5 @@ class OpenApiExtraction:
                     or await OpenApiExtractionRepository(uow.session).accepted_operation_correlation(key) is None
                     or await find_verified_original(uow.session, ref, kind="OPENAPI_IMPORT", lock_source=True) != original):
                 raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            if reason is not None:  # a storage outage concludes nothing about the content, so only rejections and uncleared scans are recorded
+                await record_ingestion_rejection(uow.session, ref, pipeline="openapi-inspection", reason=reason, correlation_id=key.operation_id)

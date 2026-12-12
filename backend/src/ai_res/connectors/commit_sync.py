@@ -192,8 +192,10 @@ class CommitSync:
     async def sync_next_page(self, scope: RepositorySync) -> SyncResult:
         with _tracer.start_as_current_span("connectors.sync_commit_page", record_exception=False, set_status_on_exception=False) as span:
             result = await self._sync(scope)
+            failure = result.failure.value if result.failure is not None else "none"
             span.set_attribute("outcome", result.status.value)
-            _pages.add(1, {"provider": scope.provider.value, "outcome": result.status.value})
+            span.set_attribute("failure", failure)
+            _pages.add(1, {"provider": scope.provider.value, "outcome": result.status.value, "failure": failure})
             return result
 
     async def _authorize(self, scope: RepositorySync) -> SyncResult | None:

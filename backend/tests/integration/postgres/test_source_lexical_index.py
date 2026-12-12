@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ai_res.application.lexical_ingestion import LexicalIngestion, LexicalIngestionRequest
@@ -209,7 +209,7 @@ async def test_failure_to_audit_rolls_back_the_generation(api: AsyncEngine, migr
 async def test_finished_generation_rejects_late_fragment_insertion(api: AsyncEngine) -> None:
     ref, prepared = await source_version(api, b"immutable index")
     generation = await publish(api, ref, prepared)
-    with pytest.raises(IntegrityError, match="matching open lexical extraction"):
+    with pytest.raises(IntegrityError, match="extend the open lexical extraction chain"):
         async with transaction(api) as uow:
             await uow.with_tenant(ORG, PROJECT)
             await uow.session.execute(text("""
@@ -261,22 +261,65 @@ async def test_fragments_must_reconstruct_the_exact_original(api: AsyncEngine, m
 async def test_empty_success_cannot_replace_the_latest_index_or_be_replayed(api: AsyncEngine) -> None:
     ref, prepared = await source_version(api, b"valid source")
     previous = await publish(api, ref, prepared)
-    async with transaction(api) as uow:
-        await uow.with_tenant(ORG, PROJECT)
-        params = {"id": uuid4(), **ref.params(), "profile": f"1:{prepared.chunker_version}:{prepared.fragment_char_limit}", "parser": prepared.parser_version}
-        await uow.session.execute(text("""
-            INSERT INTO knowledge.extraction_records
-                (id, organization_id, project_id, source_version_id, pipeline_name, pipeline_version, parser_version, attempt)
-            VALUES (:id, :org, :project, :version, 'source-lexical', :profile, :parser, 2)
-        """), params)
-        await uow.session.execute(text(
-            "UPDATE knowledge.extraction_records SET status='SUCCEEDED', completed_at=clock_timestamp() WHERE id=:id",
-        ), params)
+    with pytest.raises(DBAPIError, match="complete fragment chain"):
+        async with transaction(api) as uow:
+            await uow.with_tenant(ORG, PROJECT)
+            profile = f"1:{prepared.chunker_version}:{prepared.fragment_char_limit}"
+            params = {"id": uuid4(), **ref.params(), "profile": profile, "parser": prepared.parser_version}
+            await uow.session.execute(text("""
+                INSERT INTO knowledge.extraction_records
+                    (id, organization_id, project_id, source_version_id, pipeline_name, pipeline_version, parser_version, attempt)
+                VALUES (:id, :org, :project, :version, 'source-lexical', :profile, :parser, 2)
+            """), params)
+            await uow.session.execute(text(
+                "UPDATE knowledge.extraction_records SET status='SUCCEEDED', completed_at=clock_timestamp() WHERE id=:id",
+            ), params)
     async with transaction(api) as uow:
         await uow.with_tenant(ORG, PROJECT)
         assert await LexicalIndexRepository(uow.session).latest_generation(ORG, PROJECT, ref.source_id) == previous
-    with pytest.raises(StateConflict):
-        await publish(api, ref, prepared, attempt=2)
+    assert await publish(api, ref, prepared, attempt=2) == previous  # a retry with a new attempt reuses the exact generation
+
+
+async def test_progress_cannot_be_preset_at_insert_or_advanced_by_update(api: AsyncEngine) -> None:
+    ref, prepared = await source_version(api, b"valid source")
+    base = {**ref.params(), "parser": prepared.parser_version}
+    insert = """
+        INSERT INTO knowledge.extraction_records (id, organization_id, project_id, source_version_id, pipeline_name, pipeline_version,
+            parser_version, attempt, lexical_fragment_count, lexical_end_offset)
+        VALUES (:id, :org, :project, :version, 'source-lexical', :profile, :parser, 1, :count, :end)
+    """
+    with pytest.raises(DBAPIError, match="progress starts at zero"):  # a record cannot be created already "complete"
+        async with transaction(api) as uow:
+            await uow.with_tenant(ORG, PROJECT)
+            await uow.session.execute(text(insert), {"id": uuid4(), **base, "profile": "preset", "count": 1, "end": 999})
+    candidate = uuid4()
+    with pytest.raises(DBAPIError, match="advanced only by fragment inserts"):  # nor can the counters be written directly
+        async with transaction(api) as uow:
+            await uow.with_tenant(ORG, PROJECT)
+            await uow.session.execute(text(insert), {"id": candidate, **base, "profile": "direct", "count": 0, "end": 0})
+            await uow.session.execute(text("UPDATE knowledge.extraction_records SET lexical_fragment_count=1, lexical_end_offset=5 WHERE id=:id"),
+                                      {"id": candidate})
+
+
+async def test_generation_with_a_gap_in_its_fragment_chain_cannot_succeed(api: AsyncEngine) -> None:
+    ref, prepared = await source_version(api, b"valid source")
+    candidate = uuid4()
+    with pytest.raises(DBAPIError, match="extend the open lexical extraction chain"):
+        async with transaction(api) as uow:
+            await uow.with_tenant(ORG, PROJECT)
+            await uow.session.execute(text("""
+                INSERT INTO knowledge.extraction_records
+                    (id, organization_id, project_id, source_version_id, pipeline_name, pipeline_version, parser_version, attempt)
+                VALUES (:id, :org, :project, :version, 'source-lexical', 'gap', :parser, 1)
+            """), {"id": candidate, **ref.params(), "parser": prepared.parser_version})
+            for ordinal, (start, end, content) in enumerate(((0, 3, "val"), (4, 7, "d s"))):  # offset 3 is skipped: the second insert is refused
+                await uow.session.execute(text("""
+                    INSERT INTO sources.source_fragments (id, organization_id, project_id, source_version_id, extraction_record_id,
+                        ordinal, start_offset, end_offset, checksum_sha256, content)
+                    VALUES (:id, :org, :project, :version, :extraction, :ordinal, :start, :end, sha256(convert_to(:content, 'UTF8')), :content)
+                """), {"id": uuid4(), **ref.params(), "extraction": candidate, "ordinal": ordinal, "start": start, "end": end, "content": content})
+            await uow.session.execute(text("UPDATE knowledge.extraction_records SET status='SUCCEEDED', completed_at=clock_timestamp() WHERE id=:id"),
+                                      {"id": candidate})
 
 
 async def test_maximum_fragment_can_be_indexed_with_an_unbroken_lexeme(api: AsyncEngine) -> None:
@@ -420,14 +463,17 @@ async def test_ingestion_does_not_replay_a_previous_index_profile(api: AsyncEngi
 @pytest.mark.parametrize("fail_scan", [False, True])
 async def test_ingestion_preserves_index_after_scan_outage_or_revocation(api: AsyncEngine, migrated: Pg, fail_scan: bool) -> None:
     content = b"prior generation"
-    ref, prepared = await source_version(api, content)
+    ref, prepared = await source_version(api, content, fragment_chars=6)  # the new ingestion uses another profile, so it does not reuse this index
     existing = await publish(api, ref, prepared)
-    service, ports = await setup_ingestion(api, migrated, ref, content, attempt=2)
+    service, ports = await setup_ingestion(api, migrated, ref, content)
     if fail_scan:
         ports.verdict = MalwareVerdict.UNAVAILABLE
         with pytest.raises(SourceScanUnavailable):
             await service.ingest(ports.request)
-        assert ports.calls[-1] == "scan"
+        assert ports.calls[-1] == "revalidate"  # the rejection is audited after a fresh authority check
+        with migrated.connect() as conn:
+            rows = conn.execute("SELECT details->>'reason' FROM audit.audit_events WHERE action='SOURCE_INGESTION_REJECTED'").fetchall()
+            assert rows == [("SCAN_UNAVAILABLE",)]
     else:
         ports.revoke_on_scan = True
         with pytest.raises(ProblemError) as error:

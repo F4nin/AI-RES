@@ -141,6 +141,9 @@ class PostgresCommitSyncStore:
                 raise _PageRefused(StoreDecision.STALE)
 
         seen = await self._record_commits(session, page, params)
+        if updated.complete and await self._has_unseen_parent(session, params):
+            # A truncated or rewritten history cannot become a complete snapshot; the database trigger is the backstop for this check.
+            raise _PageRefused(StoreDecision.CONFLICT)
         advanced = (await session.execute(text("""
             UPDATE sources.repository_sync_checkpoints
             SET applied_pages=:ordinal, complete=:complete
@@ -157,6 +160,22 @@ class PostgresCommitSyncStore:
             details={"checkpointSha256": params["checkpoint"].hex(), "provider": scope.provider.value,
                      "pageOrdinal": page.ordinal, "newCommits": seen, "complete": updated.complete},
         ))
+
+    async def _has_unseen_parent(self, session: AsyncSession, params: dict[str, Any]) -> bool:
+        return bool((await session.execute(text("""
+            SELECT EXISTS (
+                SELECT 1 FROM sources.repository_sync_seen_commits AS seen
+                JOIN sources.repository_commits AS c
+                  ON (c.organization_id, c.project_id, c.repository_key, c.oid) = (seen.organization_id, seen.project_id, seen.repository_key, seen.oid)
+                CROSS JOIN LATERAL pg_catalog.unnest(c.parent_oids) AS parent(oid)
+                WHERE seen.organization_id=:org AND seen.project_id=:project AND seen.repository_key=:repository AND seen.checkpoint_key=:checkpoint
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sources.repository_sync_seen_commits AS known
+                      WHERE known.organization_id=:org AND known.project_id=:project AND known.repository_key=:repository
+                        AND known.checkpoint_key=:checkpoint AND known.oid = parent.oid
+                  )
+            )
+        """), params)).scalar_one())
 
     async def _record_commits(self, session: AsyncSession, page: CommitPage, params: dict[str, Any]) -> int:
         if not page.commits:

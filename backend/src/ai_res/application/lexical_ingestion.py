@@ -1,5 +1,6 @@
 """Backend use case for lexical ingestion of one verified upload version."""
 
+import logging
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -7,9 +8,21 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_res.db.session import UnitOfWork
-from ai_res.modules.sources.ingestion import CHUNKER_VERSION, PARSER_VERSION, IngestionLimits, MalwareScanner, OriginalReader, prepare_stored_source
-from ai_res.modules.sources.lexical_index import LexicalIndexRepository, SourceVersionRef
+from ai_res.modules.sources.ingestion import (
+    CHUNKER_VERSION,
+    PARSER_VERSION,
+    IngestionLimits,
+    MalwareScanner,
+    OriginalReader,
+    SourceContentRejected,
+    SourceScanUnavailable,
+    prepare_stored_source,
+)
+from ai_res.modules.sources.lexical_index import LexicalIndexRepository, SourceVersionRef, StoredOriginal
+from ai_res.modules.sources.rejection_audit import record_ingestion_rejection, rejection_reason
 from ai_res.platform.problems import ErrorCode, ProblemError
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +79,17 @@ class LexicalIngestion:
             if completed is not None:
                 return completed
 
-        prepared = await prepare_stored_source(original.object_key, original.metadata, self._reader, self._scanner, self._limits)
+        try:
+            prepared = await prepare_stored_source(original.object_key, original.metadata, self._reader, self._scanner, self._limits)
+        except (SourceContentRejected, SourceScanUnavailable) as rejected:
+            try:
+                await self._audit_rejection(request, original, rejection_reason(rejected))
+            except ProblemError:
+                raise  # authority was withdrawn or the original changed: the caller learns nothing about the rejection
+            except Exception as audit_failure:
+                # The rejection stays the outcome and keeps its classification; only the audit fact is missing.
+                _log.warning("source ingestion rejection audit failed: %s", type(audit_failure).__name__)
+            raise
 
         async with UnitOfWork(self._factory) as uow:
             await uow.with_tenant(ref.organization_id, ref.project_id)
@@ -75,3 +98,14 @@ class LexicalIngestion:
             return await LexicalIndexRepository(uow.session).publish(
                 ref, prepared, attempt=request.attempt, correlation_id=request.correlation_id,
             )
+
+    async def _audit_rejection(self, request: LexicalIngestionRequest, original: StoredOriginal, reason: str) -> None:
+        """A rejected or uncleared original leaves a durable fact; authority is revalidated first, so a revoked caller writes nothing."""
+        ref = request.ref
+        async with UnitOfWork(self._factory) as uow:
+            await uow.with_tenant(ref.organization_id, ref.project_id)
+            if await self._authority.revalidate(uow.session, request) is not True:
+                raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            if await LexicalIndexRepository(uow.session).resolve_original(ref, lock_source=True) != original:
+                raise ProblemError(ErrorCode.RESOURCE_NOT_FOUND, "Resource not found.")
+            await record_ingestion_rejection(uow.session, ref, pipeline="source-lexical", reason=reason, correlation_id=request.correlation_id)
