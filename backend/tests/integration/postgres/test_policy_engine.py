@@ -81,7 +81,7 @@ for a in ADMIN_ACTIONS:
         MATRIX.append((who, a, "NOBODY", mfa, effect, reason))
 
 
-READ_ACTIONS = {"project.read": "PROJECT", "epic.read": "EPIC", "task.read": "TASK", "requirement.read": "REQUIREMENT", "source.read": "SOURCE", "artifact.read": "ARTIFACT",
+READ_ACTIONS = {"project.read": "PROJECT", "epic.read": "EPIC", "task.read": "TASK", "requirement.read": "REQUIREMENT", "uncertainty.read": "UNCERTAINTY_OBJECT", "source.read": "SOURCE", "artifact.read": "ARTIFACT",
                 "worker_run.read": "WORKER_RUN", "plan.read": "PLAN_VERSION", "operation.read": "OPERATION", "project.events_read": "PROJECT"}  # S08/S12: (who, mfa) -> (effect, reason); organization Owner/Admin hold no read grant by decision of the owner (OD-15)
 READ_CASES = [("PADMIN", True, ALLOW, "allowed_role:PROJECT_ADMIN"), ("PADMIN", False, DENY, "mfa_required"), ("ANALYST", False, ALLOW, "allowed_role:ANALYST"),
               ("AUDITOR", False, ALLOW, "allowed_role:AUDITOR"), ("OWNER", True, DENY, "no_matching_grant"), ("ADMIN", True, DENY, "no_matching_grant"),

@@ -20,3 +20,4 @@
 
 ## 2026-12-12 — S26 (чтение требований)
 - Overlay `openapi/extensions/requirement_read.yaml` (WORKING): `getRequirement` (ETag по row_version) и `getRequirementVersion` (статус, `isCurrent`). Только добавление; совместимо.
+- Overlay `openapi/extensions/typed_objects.yaml` (WORKING): чтение Decision, Assumption, Risk, Unknown, Hypothesis — `list*` (курсор) и `get*` (ETag), схемы `*Detail` и `*Page`. Только добавление; совместимо.

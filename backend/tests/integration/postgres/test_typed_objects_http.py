@@ -205,3 +205,46 @@ async def test_a_hypothesis_needs_a_test_method_and_a_result_and_needs_no_approv
         supported = await move(analyst, "hypotheses", oid, under_test.headers["etag"], "SUPPORTED", {"result": "recall +4%"})
     assert [r.status_code for r in (no_method, under_test, no_result, by_reviewer, supported)] == [422, 201, 422, 403, 201]
     assert w.rows("SELECT status, result FROM decisions.hypotheses WHERE id = %s", UUID(oid)) == [("SUPPORTED", "recall +4%")]
+
+
+def read_schema(name: str) -> dict[str, Any]:
+    return {"$ref": f"#/components/schemas/{name}", "components": {**OVERLAY["components"], "schemas": {**OVERLAY["components"]["schemas"], "PageInfo": {
+        "type": "object", "required": ["hasMore", "nextCursor"], "properties": {"hasMore": {"type": "boolean"}, "nextCursor": {"type": ["string", "null"]}}}}}}
+
+
+KIND = {"decisions": ("Decision", "DECISION"), "assumptions": ("Assumption", "ASSUMPTION"), "risks": ("Risk", "RISK"),
+        "unknowns": ("Unknown", "UNKNOWN"), "hypotheses": ("Hypothesis", "HYPOTHESIS")}
+
+
+@pytest.mark.parametrize("plural", list(KIND))
+async def test_a_typed_object_is_readable_with_the_etag_commands_need_and_foreign_ids_are_one_404(w: World, plural: str) -> None:
+    name, kind = KIND[plural]
+    async with await w.client("analyst") as analyst, await w.client("viewer") as viewer, await w.client("outsider") as outsider:
+        reg = await register(analyst, w.p1, plural)
+        oid = reg.json()["id"]
+        seen = await viewer.get(f"/api/v1/{plural}/{oid}")
+        second = await register(analyst, w.p1, plural, title="Second")
+        first_page = await viewer.get(f"/api/v1/projects/{w.p1}/{plural}", params={"limit": 1})
+        cursor = first_page.json()["page"]["nextCursor"]
+        second_page = await viewer.get(f"/api/v1/projects/{w.p1}/{plural}", params={"limit": 1, "cursor": cursor})
+        hidden = [await outsider.get(f"/api/v1/{plural}/{oid}"), await outsider.get(f"/api/v1/projects/{w.p1}/{plural}"), await viewer.get(f"/api/v1/{plural}/{uuid4()}")]
+    assert seen.status_code == 200 and seen.headers["etag"] == reg.headers["etag"]
+    jsonschema.validate(seen.json(), read_schema(f"{name}Detail"), format_checker=jsonschema.FormatChecker())
+    assert seen.json()["kind"] == kind and seen.json()["projectId"] == str(w.p1) and seen.json()["title"] == REGISTER[plural]["title"]
+    pages = [first_page, second_page]
+    assert [p.status_code for p in pages] == [200, 200] and [p.json()["page"]["hasMore"] for p in pages] == [True, False]
+    for p in pages:
+        jsonschema.validate(p.json(), read_schema(f"{name}Page"), format_checker=jsonschema.FormatChecker())
+    assert [p.json()["data"][0]["id"] for p in pages] == [oid, second.json()["id"]]
+    assert [h.status_code for h in hidden] == [404, 404, 404]
+    bodies = [{k: v for k, v in h.json().items() if k not in ("requestId", "instance", "correlationId")} for h in hidden]
+    assert bodies[0] == bodies[2]
+
+
+async def test_a_read_reflects_the_new_status_and_the_etag_of_the_last_transition(w: World) -> None:
+    async with await w.client("analyst") as analyst:
+        reg = await register(analyst, w.p1, "hypotheses")
+        oid = reg.json()["id"]
+        moved = await move(analyst, "hypotheses", oid, reg.headers["etag"], "UNDER_TEST", {"testMethod": "A/B"})
+        seen = await analyst.get(f"/api/v1/hypotheses/{oid}")
+    assert seen.headers["etag"] == moved.headers["etag"] and seen.json()["status"] == "UNDER_TEST" and seen.json()["testMethod"] == "A/B"

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "2026-12-12.2",
+  "version": "2026-12-12.3",
   "status": "WORKING",
   "privilegedRoles": ["ORGANIZATION_OWNER", "ORGANIZATION_ADMIN", "PROJECT_ADMIN"],
   "actions": {
@@ -16,6 +16,8 @@
     "task.read": {"resourceType": "TASK", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
     "plan.read": {"resourceType": "PLAN_VERSION", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
     "requirement.read": {"resourceType": "REQUIREMENT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
+
+    "uncertainty.read": {"resourceType": "UNCERTAINTY_OBJECT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
     "source.read": {"resourceType": "SOURCE", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
     "artifact.read": {"resourceType": "ARTIFACT", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
     "worker_run.read": {"resourceType": "WORKER_RUN", "allow": {"projectRoles": ["PROJECT_ADMIN", "ANALYST", "REVIEWER_APPROVER", "READ_ONLY_VIEWER", "AUDITOR"], "orgRoles": ["AUDITOR"]}},
