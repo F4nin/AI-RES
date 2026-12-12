@@ -1,5 +1,9 @@
 # IMPLEMENTATION_STATUS
 
+**G04 · 2026-12-12.** S27–S29 TESTED локально на `3e16f7a` поверх `origin/main`
+после G03 (backend 4706 passed, контракты 87). Остаток infra и Linux CI не
+пройден, G04 IN_PROGRESS. [Паспорт](groups/G04_WORK.md), [ADR-345](decisions/ADR-345-g04-integrity-guards-and-rejection-audit.md).
+
 **G03 DONE · 2026-12-03.** S22–S25 **VERIFIED / DONE** в синтетическом
 техническом объёме. [PR #40](https://github.com/F4nin/AI-RES/pull/40) влит в `main`. Локальный `pre-pr` после
 продолжения и обязательный [Linux CI](https://github.com/F4nin/AI-RES/actions/runs/47195686508) прошли. Ускорение CI включено в поставку.

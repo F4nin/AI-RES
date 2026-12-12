@@ -1,5 +1,15 @@
 # CONTEXT_HANDOFF — сохранённый checkpoint
 
+## G04 · 2026-12-12 · перенос на main и закрытие review
+
+Ветка `feat/g04-on-main` (worktree `../AI-RES-G04-main`) от `origin/main`
+`e6ae45b`, HEAD `3e16f7a`, не запушена, PR нет. S27–S29 перенесены, миграции
+0145–0147 от `ac312dc00144`, backend 4706 passed и контракты 87 passed локально,
+CRITICAL/HIGH review закрыты (ADR-345). Остаток infra/LLM PoC локально NOT
+VERIFIED из-за пароля старого тома Postgres, том не тронут. Следующий шаг:
+пуш и PR только по команде владельца, затем Linux CI.
+[Паспорт](groups/G04_WORK.md), [review](reviews/G04_2026_12_12_INTEGRATION_REVIEWS.md).
+
 ## G03 · Исправление обработки независимого QA · 2026-12-04
 
 После успешного отката Temporal в PR #42 два Linux-прогона застряли

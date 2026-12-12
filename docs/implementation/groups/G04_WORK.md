@@ -98,3 +98,27 @@ Backend связывает допуск Operation с точной SourceVersion,
 Группа остаётся `IN_PROGRESS`. Точка возобновления — локальная ветка `feat/g04-knowledge` в отдельном worktree. База разработки `a4a9e5d78f1d058e8448c27c6d7458b6477135b4`. Сохранены срезы S27–S29 и черновые миграции `e4aa59c2b9f1` → `f4829bce5163` → `6a95c7d1304e`. Точные команды и ограничения доказательств приведены в отчётах этапов.
 
 При возобновлении проверить, чем завершилось расследование G03, сверить актуальный `origin/main` и его Alembic head. Перенос G04, общий schema snapshot, grants audit и окно Docker остаются предметом координации. Условия OD-01, OD-19 и G-107, а также отдельный допуск реальных подключений GitHub и GitLab сохраняются.
+
+## Контрольная точка 2026-12-12 · перенос на main и закрытие review
+
+Ветка `feat/g04-on-main` от `origin/main` `e6ae45b` (G03 DONE), коммиты
+`ecd1a0b`, `fbcf3c1`, `3e16f7a`; исходная `feat/g04-knowledge` не менялась.
+Миграции переименованы в 0145–0147, 0145 идёт от `ac312dc00144`, snapshot
+обновлён (только добавления). Конфликт был один, в карте контрактов; записи
+G03 и G04 сохранены. Решения — [ADR-345](../decisions/ADR-345-g04-integrity-guards-and-rejection-audit.md),
+review — [отчёт](../reviews/G04_2026_12_12_INTEGRATION_REVIEWS.md): открытых
+CRITICAL/HIGH нет.
+
+Локально на `3e16f7a`: backend 4706 passed, 4 skipped; контракты 87 passed;
+`ruff`, `mypy`, import-linter, renovate, infra-check и скан секретов зелёные.
+**Остаток `pre-pr` (infra static/runtime, LLM PoC) локально NOT VERIFIED**:
+dev-стек не поднимается на старом томе `ai-res_postgres_data`, его пароли не
+совпали ни с секретами нового worktree, ни с секретами основного. Том не
+пересоздавался и не удалялся. Доказательство — Linux CI итогового SHA. Для
+следующих локальных прогонов: `wait_stack.py` и infra-тесты требуют имя проекта
+Compose `ai-res`, отдельный проект их ломает.
+
+Остаётся: Linux CI, PR по отдельной команде владельца, решения владельца из
+ADR-345 (потолок `Retry-After`, лимит поиска, срок хранения коммитов, shallow-
+клоны, порты вместо сырого SQL), OD-01, OD-19/G-107 и допуск живых GitHub/GitLab.
+S27–S29 не выше TESTED; G04 IN_PROGRESS.
