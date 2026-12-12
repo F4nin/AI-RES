@@ -18,8 +18,10 @@ REGISTER: dict[str, dict[str, Any]] = {
     "decisions": {"title": "Pick the store", "question": "Which store holds the originals?", "alternatives": [{"label": "MinIO"}, {"label": "Disk", "description": "local"}]},
     "assumptions": {"title": "Volumes stay small", "statement": "Uploads stay below 10 MB."},
     "risks": {"title": "Scanner outage", "riskEvent": "The malware scanner is unavailable."},
+    "unknowns": {"title": "Retention period", "informationGap": "How long must audit records be kept?"},
+    "hypotheses": {"title": "Chunk size", "statement": "Smaller fragments improve recall."},
 }
-TABLE = {"decisions": "decisions.decisions", "assumptions": "decisions.assumptions", "risks": "decisions.risks"}
+TABLE = {"decisions": "decisions.decisions", "assumptions": "decisions.assumptions", "risks": "decisions.risks", "unknowns": "decisions.unknowns", "hypotheses": "decisions.hypotheses"}
 
 
 @pytest.fixture
@@ -177,3 +179,29 @@ async def test_values_are_shaped_and_a_later_edge_never_overwrites_the_approval_
     assert [r.status_code for r in shapes + spelled + [snake_key]] == [422] * 6
     assert approved.status_code == 201 and overwrite.status_code == 422 and revoked.status_code == 201
     assert w.rows("SELECT status, rationale, chosen_option FROM decisions.decisions WHERE id = %s", UUID(oid)) == [("REVOKED", "durable", "MinIO")]
+
+
+async def test_an_unknown_names_its_closing_condition_and_a_limitation_is_accepted_only_by_a_reviewer(w: World) -> None:
+    async with await w.client("analyst") as analyst, await w.client("reviewer") as reviewer:
+        reg = await register(analyst, w.p1, "unknowns")
+        oid, etag = reg.json()["id"], reg.headers["etag"]
+        no_condition = await move(analyst, "unknowns", oid, etag, "INVESTIGATING")
+        investigating = await move(analyst, "unknowns", oid, etag, "INVESTIGATING", {"closingCondition": "Legal confirms the period"})
+        by_analyst = await move(analyst, "unknowns", oid, investigating.headers["etag"], "ACCEPTED_AS_LIMITATION")
+        accepted = await move(reviewer, "unknowns", oid, investigating.headers["etag"], "ACCEPTED_AS_LIMITATION")
+        reopened = await move(analyst, "unknowns", oid, accepted.headers["etag"], "OPEN")
+    assert [r.status_code for r in (reg, no_condition, investigating, by_analyst, accepted, reopened)] == [201, 422, 201, 403, 201, 409]
+    assert status(w, "unknowns", oid) == "ACCEPTED_AS_LIMITATION"
+
+
+async def test_a_hypothesis_needs_a_test_method_and_a_result_and_needs_no_approver(w: World) -> None:
+    async with await w.client("analyst") as analyst, await w.client("reviewer") as reviewer:
+        reg = await register(analyst, w.p1, "hypotheses")
+        oid, etag = reg.json()["id"], reg.headers["etag"]
+        no_method = await move(analyst, "hypotheses", oid, etag, "UNDER_TEST")
+        under_test = await move(analyst, "hypotheses", oid, etag, "UNDER_TEST", {"testMethod": "A/B on the golden set"})
+        no_result = await move(analyst, "hypotheses", oid, under_test.headers["etag"], "SUPPORTED")
+        by_reviewer = await move(reviewer, "hypotheses", oid, under_test.headers["etag"], "SUPPORTED", {"result": "recall +4%"})
+        supported = await move(analyst, "hypotheses", oid, under_test.headers["etag"], "SUPPORTED", {"result": "recall +4%"})
+    assert [r.status_code for r in (no_method, under_test, no_result, by_reviewer, supported)] == [422, 201, 422, 403, 201]
+    assert w.rows("SELECT status, result FROM decisions.hypotheses WHERE id = %s", UUID(oid)) == [("SUPPORTED", "recall +4%")]

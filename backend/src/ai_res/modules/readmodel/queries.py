@@ -197,4 +197,4 @@ class ReadQueries:
         return await self._one(f"SELECT 1 AS x FROM {table} WHERE id = :i AND project_id = :p", {"i": object_id, "p": project_id}) is not None  # noqa: S608 - allowlisted constant
 
 
-_PROJECT_SCOPED_TABLES = frozenset({"work.epics", "work.tasks", "work.plan_versions", "work.manager_proposal_versions", "requirements.requirements", "requirements.requirement_versions", "decisions.decisions", "decisions.assumptions", "decisions.risks", "artifacts.artifacts", "agents.worker_runs", "operations.operations", "sources.uploads"})
+_PROJECT_SCOPED_TABLES = frozenset({"work.epics", "work.tasks", "work.plan_versions", "work.manager_proposal_versions", "requirements.requirements", "requirements.requirement_versions", "decisions.decisions", "decisions.assumptions", "decisions.risks", "decisions.unknowns", "decisions.hypotheses", "artifacts.artifacts", "agents.worker_runs", "operations.operations", "sources.uploads"})

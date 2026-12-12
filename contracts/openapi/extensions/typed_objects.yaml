@@ -212,6 +212,140 @@ paths:
                 $ref: '#/components/schemas/TypedObjectReceipt'
         default:
           $ref: '#/components/responses/Problem'
+  /projects/{projectId}/unknowns:
+    post:
+      tags: [Work]
+      operationId: registerUnknown
+      summary: Зарегистрировать Unknown в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterUnknownRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /unknowns/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionUnknown
+      summary: Выполнить переход жизненного цикла Unknown человеком.
+      description: Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /projects/{projectId}/hypotheses:
+    post:
+      tags: [Work]
+      operationId: registerHypothesis
+      summary: Зарегистрировать Hypothesis в начальном статусе.
+      description: Создаёт типизированный объект с человеком-автором в provenance. Переходы выполняются отдельными командами.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterHypothesisRequest'
+      responses:
+        '201':
+          description: Объект зарегистрирован.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
+  /hypotheses/{objectId}/transitions:
+    post:
+      tags: [Work]
+      operationId: transitionHypothesis
+      summary: Выполнить переход жизненного цикла Hypothesis человеком.
+      description: Допустимы только рёбра графа DOC-051 §5, проверка полноты целевого статуса обязательна. If-Match сверяется с ETag объекта, устаревший даёт 412.
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      parameters:
+        - name: objectId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TypedObjectTransitionRequest'
+      responses:
+        '201':
+          description: Переход записан.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TypedObjectReceipt'
+        default:
+          $ref: '#/components/responses/Problem'
 components:
   schemas:
     RegisterDecisionRequest:
@@ -252,6 +386,23 @@ components:
         riskEvent: {type: string, minLength: 1, maxLength: 20000}
         cause: {type: string, maxLength: 20000}
         consequences: {type: string, maxLength: 20000}
+    RegisterUnknownRequest:
+      type: object
+      additionalProperties: false
+      required: [title, informationGap]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        informationGap: {type: string, minLength: 1, maxLength: 20000}
+        closingCondition: {type: string, maxLength: 20000}
+    RegisterHypothesisRequest:
+      type: object
+      additionalProperties: false
+      required: [title, statement]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 240}
+        statement: {type: string, minLength: 1, maxLength: 20000}
+        grounds: {type: string, maxLength: 20000}
+        testMethod: {type: string, maxLength: 20000}
     TypedObjectTransitionRequest:
       type: object
       additionalProperties: false
@@ -269,6 +420,6 @@ components:
       required: [id, kind, status]
       properties:
         id: {type: string, format: uuid}
-        kind: {enum: [DECISION, ASSUMPTION, RISK]}
+        kind: {enum: [DECISION, ASSUMPTION, RISK, UNKNOWN, HYPOTHESIS]}
         title: {type: string}
         status: {type: string}

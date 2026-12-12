@@ -76,7 +76,21 @@ RISK = TypedObjectSpec(
     gate={"ASSESSED": ("probability", "impact"), "MITIGATION_PLANNED": ("mitigation",), "ACCEPTED": ("residual_risk",)},
     approving=frozenset({"ACCEPTED"}),
     settable={"ASSESSED": ("probability", "impact"), "MITIGATION_PLANNED": ("mitigation", "contingency"), "ACCEPTED": ("residual_risk",), "MITIGATED": ("residual_risk",)})
-SPECS: Mapping[str, TypedObjectSpec] = {"decisions": DECISION, "assumptions": ASSUMPTION, "risks": RISK}
+UNKNOWN = TypedObjectSpec(
+    kind="UNKNOWN", table="decisions.unknowns", initial="OPEN",
+    transitions={"OPEN": frozenset({"INVESTIGATING"}), "INVESTIGATING": frozenset({"RESOLVED", "ACCEPTED_AS_LIMITATION", "CLOSED"})},
+    register_columns=("information_gap", "closing_condition"),
+    gate={"INVESTIGATING": ("closing_condition",)},  # DOC-051: an Unknown names the condition that closes it before work on it starts
+    approving=frozenset({"ACCEPTED_AS_LIMITATION"}),  # accepting a limitation is a decision, and it never turns the Unknown into a fact
+    settable={"INVESTIGATING": ("closing_condition",)})
+HYPOTHESIS = TypedObjectSpec(
+    kind="HYPOTHESIS", table="decisions.hypotheses", initial="PROPOSED",
+    transitions={"PROPOSED": frozenset({"UNDER_TEST"}), "UNDER_TEST": frozenset({"SUPPORTED", "REJECTED", "INCONCLUSIVE"})},
+    register_columns=("statement", "grounds", "test_method"),
+    gate={"UNDER_TEST": ("test_method",), "SUPPORTED": ("result",), "REJECTED": ("result",), "INCONCLUSIVE": ("result",)},
+    approving=frozenset(),
+    settable={"UNDER_TEST": ("test_method",), "SUPPORTED": ("result",), "REJECTED": ("result",), "INCONCLUSIVE": ("result",)})
+SPECS: Mapping[str, TypedObjectSpec] = {"decisions": DECISION, "assumptions": ASSUMPTION, "risks": RISK, "unknowns": UNKNOWN, "hypotheses": HYPOTHESIS}
 
 
 class TypedObjectRegistry:

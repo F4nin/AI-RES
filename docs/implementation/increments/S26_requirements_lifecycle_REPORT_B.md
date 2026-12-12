@@ -1,4 +1,4 @@
-# S26 · срез B · Decision, Assumption, Risk
+# S26 · срез B · Decision, Assumption, Risk, Unknown, Hypothesis
 
 **IN_PROGRESS, не выше TESTED.** Реализованы три обязательных для MVP типа (WS-MVP-08). Issue, Unknown, Hypothesis и Conflict остаются на срез B2.
 
@@ -20,3 +20,12 @@
 
 **Вопросы владельцу.** Шкала probability и impact; нужен ли EXPIRED как утверждающее ребро; связь SUPERSEDED с заменяющим решением; колонка причины отзыва; события для этих объектов; допустимы ли рёбра сверх §5.
 [Review](../reviews/S26_slice_B_REVIEW.md).
+
+## Срез B2 · Unknown и Hypothesis · 2026-12-12
+
+Добавлены Unknown (OPEN → INVESTIGATING → RESOLVED, ACCEPTED_AS_LIMITATION, CLOSED) и Hypothesis (PROPOSED → UNDER_TEST → SUPPORTED, REJECTED, INCONCLUSIVE) по DOC-051 §5 тем же движком и теми же правами.
+Unknown обязан назвать условие закрытия до начала исследования; принятие ограничения требует права утверждающего и человека, не равного создателю, и не превращает неизвестное в факт.
+Hypothesis требует способ проверки до UNDER_TEST и результат до любого исхода, права утверждающего не нужны. Тесты: 2 новых (всего 11 в `test_typed_objects_http.py`), регресс затронутых наборов зелёный.
+Независимое review не запускалось: изменение добавляет две спецификации к движку, уже прошедшему review, и не меняет границы полномочий. Это решение исполнителя.
+
+**Не сделано.** Conflict: нужны типизированные ссылки на объекты, а реестра допустимых типов нет (правило `object_type` по registry). Issue: в DOC-051 нет словаря статусов, придумывать его нельзя; пока Issue нет, риск не может перейти в TRIGGERED и REOPENED. Вопросы владельцу: словарь статусов Issue и реестр типов ссылок.

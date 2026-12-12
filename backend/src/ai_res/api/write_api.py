@@ -260,12 +260,30 @@ class RegisterRiskBody(_Body):
     _event = field_validator("risk_event")(_nonblank)
 
 
+class RegisterUnknownBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    information_gap: str = Field(min_length=1, max_length=MAX_TEXT)
+    closing_condition: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _gap = field_validator("information_gap")(_nonblank)
+
+
+class RegisterHypothesisBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    statement: str = Field(min_length=1, max_length=MAX_TEXT)
+    grounds: str | None = Field(default=None, max_length=MAX_TEXT)
+    test_method: str | None = Field(default=None, max_length=MAX_TEXT)
+    _title = field_validator("title")(_nonblank)
+    _statement = field_validator("statement")(_nonblank)
+
+
 class TypedObjectTransitionBody(_Body):
     to_status: str = Field(pattern=r"^[A-Z][A-Z_]*$", max_length=40)
     fields: dict[str, Annotated[str, Field(max_length=MAX_TEXT)]] = Field(default_factory=dict, max_length=8)
 
 
-REGISTER_BODIES: dict[str, type[_Body]] = {"decisions": RegisterDecisionBody, "assumptions": RegisterAssumptionBody, "risks": RegisterRiskBody}
+REGISTER_BODIES: dict[str, type[_Body]] = {"decisions": RegisterDecisionBody, "assumptions": RegisterAssumptionBody, "risks": RegisterRiskBody,
+                                            "unknowns": RegisterUnknownBody, "hypotheses": RegisterHypothesisBody}
 
 
 class CreateUploadBody(_Body):
