@@ -3406,6 +3406,48 @@ CREATE FUNCTION governance.standard_worker_rework_evidenced(org_ref uuid, projec
 
 ALTER FUNCTION governance.standard_worker_rework_evidenced(org_ref uuid, project_ref uuid, run_ref uuid, result_ref uuid, context_ref uuid, verification_ref uuid, observed_at timestamp with time zone) OWNER TO ai_res_owner;
 
+CREATE FUNCTION knowledge.check_openapi_inspection_result() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            -- Reject invalid records before constraint diagnostics can include the document.
+            IF pg_catalog.num_nulls(NEW.extraction_record_id, NEW.organization_id, NEW.project_id, NEW.source_version_id,
+                                    NEW.document, NEW.content_sha256, NEW.created_at) > 0
+                OR pg_catalog.jsonb_typeof(NEW.document) <> 'object'
+                OR pg_catalog.octet_length(NEW.content_sha256) <> 32
+            THEN
+                RAISE EXCEPTION 'invalid OpenAPI inspection result' USING ERRCODE = 'check_violation';
+            END IF;
+
+            PERFORM 1 FROM knowledge.extraction_records AS e
+            JOIN operations.operations AS o
+              ON (o.organization_id, o.project_id, o.id) = (e.organization_id, e.project_id, e.operation_id)
+            JOIN operations.operation_events AS accepted
+              ON accepted.operation_id = o.id AND accepted.aggregate_sequence = 1
+              AND accepted.event_type = 'operation.accepted' AND accepted.schema_version = 1
+              AND accepted.data->>'sourceVersionId' = CAST(e.source_version_id AS text)
+            JOIN sources.source_versions AS v
+              ON (v.organization_id, v.project_id, v.id) = (e.organization_id, e.project_id, e.source_version_id)
+            JOIN sources.sources AS s
+              ON (s.organization_id, s.project_id, s.id) = (v.organization_id, v.project_id, v.source_id)
+            WHERE (e.organization_id, e.project_id, e.source_version_id, e.id)
+                = (NEW.organization_id, NEW.project_id, NEW.source_version_id, NEW.extraction_record_id)
+              AND e.pipeline_name = 'source-openapi' AND e.status = 'STARTED'
+              AND o.operation_type = 'SOURCE_INGESTION' AND o.status IN ('ACCEPTED', 'QUEUED', 'RUNNING')
+              AND s.source_kind = 'OPENAPI_IMPORT' AND s.status = 'ACTIVE'
+              AND v.upload_id IS NOT NULL AND v.media_type = 'application/json'
+            FOR SHARE OF e, o, s;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'OpenAPI inspection requires a matching open extraction'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION knowledge.check_openapi_inspection_result() OWNER TO ai_res_owner;
+
 CREATE FUNCTION platform.advance_by_one() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -6572,6 +6614,86 @@ CREATE FUNCTION platform.transition_observed_model_dispatch(profile_ref uuid, ca
 
 ALTER FUNCTION platform.transition_observed_model_dispatch(profile_ref uuid, call_ref uuid, profile_version_ref integer, generation_ref integer, sequence_ref bigint, request_ref_value text, expectation_digest bytea, claim boolean, audit_ref uuid) OWNER TO ai_res_owner;
 
+CREATE FUNCTION sources.check_lexical_fragment_attempt() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            -- Reject invalid records before PostgreSQL can include the fragment
+            -- content in a table-constraint error's failing-row diagnostics.
+            IF pg_catalog.num_nulls(
+                NEW.id, NEW.organization_id, NEW.project_id, NEW.source_version_id, NEW.extraction_record_id,
+                NEW.ordinal, NEW.start_offset, NEW.end_offset, NEW.checksum_sha256, NEW.content, NEW.created_at
+            ) > 0 OR NEW.ordinal < 0 OR NEW.start_offset < 0
+                OR NEW.end_offset <= NEW.start_offset
+                OR pg_catalog.char_length(NEW.content) NOT BETWEEN 1 AND 511
+                OR pg_catalog.char_length(NEW.content) <> (NEW.end_offset::bigint - NEW.start_offset::bigint)
+                OR NEW.checksum_sha256 <> pg_catalog.sha256(pg_catalog.convert_to(NEW.content, 'UTF8'))
+            THEN
+                RAISE EXCEPTION 'invalid lexical fragment' USING ERRCODE = 'check_violation';
+            END IF;
+            PERFORM 1 FROM knowledge.extraction_records AS e
+            WHERE e.id = NEW.extraction_record_id
+              AND e.organization_id = NEW.organization_id AND e.project_id = NEW.project_id
+              AND e.source_version_id = NEW.source_version_id
+              AND e.pipeline_name = 'source-lexical' AND e.status = 'STARTED'
+            FOR SHARE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'fragment requires a matching open lexical extraction'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION sources.check_lexical_fragment_attempt() OWNER TO ai_res_owner;
+
+CREATE FUNCTION sources.guard_repository_sync_membership() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            PERFORM 1 FROM sources.repository_sync_checkpoints AS checkpoint
+            WHERE (checkpoint.organization_id, checkpoint.project_id, checkpoint.repository_key, checkpoint.checkpoint_key)
+                  = (NEW.organization_id, NEW.project_id, NEW.repository_key, NEW.checkpoint_key)
+              AND NOT checkpoint.complete AND NEW.page_ordinal = checkpoint.applied_pages + 1
+            FOR SHARE OF checkpoint;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'invalid repository sync membership' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION sources.guard_repository_sync_membership() OWNER TO ai_res_owner;
+
+CREATE FUNCTION sources.guard_repository_sync_progress() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+        BEGIN
+            IF OLD.complete OR NEW.applied_pages <> OLD.applied_pages + 1 THEN
+                RAISE EXCEPTION 'invalid repository sync checkpoint transition' USING ERRCODE = 'check_violation';
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM sources.repository_sync_seen_commits AS seen
+                WHERE (seen.organization_id, seen.project_id, seen.repository_key, seen.checkpoint_key)
+                      = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                  AND seen.page_ordinal = 1 AND seen.oid = OLD.scope_identity->>'head'
+            ) OR (NOT NEW.complete AND NOT EXISTS (
+                SELECT 1 FROM sources.repository_sync_seen_commits AS seen
+                WHERE (seen.organization_id, seen.project_id, seen.repository_key, seen.checkpoint_key)
+                      = (OLD.organization_id, OLD.project_id, OLD.repository_key, OLD.checkpoint_key)
+                  AND seen.page_ordinal = NEW.applied_pages
+            )) THEN
+                RAISE EXCEPTION 'repository sync checkpoint lacks page evidence' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+
+ALTER FUNCTION sources.guard_repository_sync_progress() OWNER TO ai_res_owner;
+
 CREATE FUNCTION sources.guard_source_version_insert() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -8625,6 +8747,22 @@ ALTER TABLE ONLY knowledge.extraction_records FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE knowledge.extraction_records OWNER TO ai_res_owner;
 
+CREATE TABLE knowledge.openapi_inspection_results (
+    extraction_record_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    source_version_id uuid NOT NULL,
+    document jsonb NOT NULL,
+    content_sha256 bytea NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_openapi_inspection_results_document CHECK ((jsonb_typeof(document) = 'object'::text)),
+    CONSTRAINT ck_openapi_inspection_results_hash CHECK ((octet_length(content_sha256) = 32))
+);
+
+ALTER TABLE ONLY knowledge.openapi_inspection_results FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE knowledge.openapi_inspection_results OWNER TO ai_res_owner;
+
 CREATE TABLE operations.operation_events (
     event_id uuid NOT NULL,
     operation_id uuid NOT NULL,
@@ -9491,6 +9629,54 @@ ALTER TABLE ONLY requirements.requirements FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE requirements.requirements OWNER TO ai_res_owner;
 
+CREATE TABLE sources.repository_commits (
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    repository_key bytea NOT NULL,
+    oid text NOT NULL,
+    parent_oids text[] NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_repository_commits_key CHECK ((octet_length(repository_key) = 32)),
+    CONSTRAINT ck_repository_commits_oid CHECK ((oid ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'::text)),
+    CONSTRAINT ck_repository_commits_parents CHECK (((array_position(parent_oids, NULL::text) IS NULL) AND (NOT (oid = ANY (parent_oids)))))
+);
+
+ALTER TABLE ONLY sources.repository_commits FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.repository_commits OWNER TO ai_res_owner;
+
+CREATE TABLE sources.repository_sync_checkpoints (
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    repository_key bytea NOT NULL,
+    checkpoint_key bytea NOT NULL,
+    scope_identity jsonb NOT NULL,
+    applied_pages bigint DEFAULT 0 NOT NULL,
+    complete boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_repository_sync_checkpoints_keys CHECK (((octet_length(repository_key) = 32) AND (octet_length(checkpoint_key) = 32))),
+    CONSTRAINT ck_repository_sync_checkpoints_progress CHECK (((applied_pages >= 0) AND ((applied_pages > 0) OR (NOT complete)))),
+    CONSTRAINT ck_repository_sync_checkpoints_scope CHECK ((jsonb_typeof(scope_identity) = 'object'::text))
+);
+
+ALTER TABLE ONLY sources.repository_sync_checkpoints FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.repository_sync_checkpoints OWNER TO ai_res_owner;
+
+CREATE TABLE sources.repository_sync_seen_commits (
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    repository_key bytea NOT NULL,
+    checkpoint_key bytea NOT NULL,
+    oid text NOT NULL,
+    page_ordinal bigint NOT NULL,
+    CONSTRAINT ck_repository_sync_seen_commits_ordinal CHECK ((page_ordinal > 0))
+);
+
+ALTER TABLE ONLY sources.repository_sync_seen_commits FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.repository_sync_seen_commits OWNER TO ai_res_owner;
+
 CREATE TABLE sources.source_events (
     event_id uuid NOT NULL,
     source_id uuid NOT NULL,
@@ -9519,6 +9705,30 @@ CREATE TABLE sources.source_events (
 ALTER TABLE ONLY sources.source_events FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE sources.source_events OWNER TO ai_res_owner;
+
+CREATE TABLE sources.source_fragments (
+    id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    source_version_id uuid NOT NULL,
+    extraction_record_id uuid NOT NULL,
+    ordinal integer NOT NULL,
+    start_offset integer NOT NULL,
+    end_offset integer NOT NULL,
+    checksum_sha256 bytea NOT NULL,
+    content text NOT NULL,
+    search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, content)) STORED,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_source_fragments_checksum CHECK ((checksum_sha256 = sha256(convert_to(content, 'UTF8'::name)))),
+    CONSTRAINT ck_source_fragments_offsets CHECK ((((char_length(content) >= 1) AND (char_length(content) <= 511)) AND (char_length(content) = (end_offset - start_offset)))),
+    CONSTRAINT source_fragments_check CHECK ((end_offset > start_offset)),
+    CONSTRAINT source_fragments_ordinal_check CHECK ((ordinal >= 0)),
+    CONSTRAINT source_fragments_start_offset_check CHECK ((start_offset >= 0))
+);
+
+ALTER TABLE ONLY sources.source_fragments FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.source_fragments OWNER TO ai_res_owner;
 
 CREATE TABLE sources.source_versions (
     id uuid NOT NULL,
@@ -10516,6 +10726,12 @@ ALTER TABLE ONLY iam.users
 ALTER TABLE ONLY knowledge.extraction_records
     ADD CONSTRAINT pk_extraction_records PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge.openapi_inspection_results
+    ADD CONSTRAINT pk_openapi_inspection_results PRIMARY KEY (extraction_record_id);
+
+ALTER TABLE ONLY knowledge.extraction_records
+    ADD CONSTRAINT uq_extraction_records_exact_version UNIQUE (organization_id, project_id, source_version_id, id);
+
 ALTER TABLE ONLY knowledge.extraction_records
     ADD CONSTRAINT uq_extraction_records_run UNIQUE (source_version_id, pipeline_name, pipeline_version, parser_version, attempt);
 
@@ -10738,8 +10954,20 @@ ALTER TABLE ONLY requirements.requirements
 ALTER TABLE ONLY requirements.requirements
     ADD CONSTRAINT uq_requirements_organization_id_project_id_id UNIQUE (organization_id, project_id, id);
 
+ALTER TABLE ONLY sources.repository_commits
+    ADD CONSTRAINT pk_repository_commits PRIMARY KEY (organization_id, project_id, repository_key, oid);
+
+ALTER TABLE ONLY sources.repository_sync_checkpoints
+    ADD CONSTRAINT pk_repository_sync_checkpoints PRIMARY KEY (organization_id, project_id, repository_key, checkpoint_key);
+
+ALTER TABLE ONLY sources.repository_sync_seen_commits
+    ADD CONSTRAINT pk_repository_sync_seen_commits PRIMARY KEY (organization_id, project_id, repository_key, checkpoint_key, oid);
+
 ALTER TABLE ONLY sources.source_events
     ADD CONSTRAINT pk_source_events PRIMARY KEY (event_id);
+
+ALTER TABLE ONLY sources.source_fragments
+    ADD CONSTRAINT pk_source_fragments PRIMARY KEY (id);
 
 ALTER TABLE ONLY sources.source_versions
     ADD CONSTRAINT pk_source_versions PRIMARY KEY (id);
@@ -10752,6 +10980,9 @@ ALTER TABLE ONLY sources.uploads
 
 ALTER TABLE ONLY sources.source_events
     ADD CONSTRAINT uq_source_events_source_id_aggregate_sequence UNIQUE (source_id, aggregate_sequence);
+
+ALTER TABLE ONLY sources.source_fragments
+    ADD CONSTRAINT uq_source_fragments_extraction_ordinal UNIQUE (extraction_record_id, ordinal);
 
 ALTER TABLE ONLY sources.source_versions
     ADD CONSTRAINT uq_source_versions_organization_id_project_id_id UNIQUE (organization_id, project_id, id);
@@ -11167,7 +11398,13 @@ CREATE INDEX ix_requirement_events_requirement_id_occurred_at ON requirements.re
 
 CREATE INDEX ix_requirement_versions_confirmed_by ON requirements.requirement_versions USING btree (confirmed_by);
 
+CREATE INDEX ix_repository_sync_seen_commits_page ON sources.repository_sync_seen_commits USING btree (organization_id, project_id, repository_key, checkpoint_key, page_ordinal);
+
 CREATE INDEX ix_source_events_source_id_occurred_at ON sources.source_events USING btree (source_id, occurred_at DESC);
+
+CREATE INDEX ix_source_fragments_exact_extraction ON sources.source_fragments USING btree (organization_id, project_id, source_version_id, extraction_record_id);
+
+CREATE INDEX ix_source_fragments_search_vector ON sources.source_fragments USING gin (search_vector);
 
 CREATE INDEX ix_uploads_pending_expires_at ON sources.uploads USING btree (expires_at) WHERE (status = ANY (ARRAY['PENDING'::text, 'UPLOADED'::text]));
 
@@ -11657,6 +11894,12 @@ CREATE TRIGGER trg_extraction_records_initial_state BEFORE INSERT ON knowledge.e
 
 CREATE TRIGGER trg_extraction_records_status BEFORE UPDATE ON knowledge.extraction_records FOR EACH ROW EXECUTE FUNCTION platform.guard_status_transition('status', 'STARTED>SUCCEEDED', 'STARTED>PARTIAL', 'STARTED>FAILED');
 
+CREATE TRIGGER trg_openapi_inspection_results_append_only BEFORE DELETE OR UPDATE ON knowledge.openapi_inspection_results FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_openapi_inspection_results_check BEFORE INSERT ON knowledge.openapi_inspection_results FOR EACH ROW EXECUTE FUNCTION knowledge.check_openapi_inspection_result();
+
+CREATE TRIGGER trg_openapi_inspection_results_no_truncate BEFORE TRUNCATE ON knowledge.openapi_inspection_results FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
+
 CREATE TRIGGER trg_operation_events_append_only BEFORE DELETE OR UPDATE ON operations.operation_events FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
 
 CREATE TRIGGER trg_operation_events_no_truncate BEFORE TRUNCATE ON operations.operation_events FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
@@ -11835,11 +12078,35 @@ CREATE TRIGGER trg_requirements_touch BEFORE UPDATE ON requirements.requirements
 
 CREATE CONSTRAINT TRIGGER trg_requirements_version_number AFTER INSERT OR UPDATE OF last_version_number ON requirements.requirements DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION platform.assert_version_number_contiguous('id', 'requirements.requirements', 'requirements.requirement_versions', 'requirement_id');
 
+CREATE TRIGGER trg_repository_commits_append_only BEFORE DELETE OR UPDATE ON sources.repository_commits FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_commits_no_truncate BEFORE TRUNCATE ON sources.repository_commits FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_sync_checkpoints_identity BEFORE UPDATE ON sources.repository_sync_checkpoints FOR EACH ROW EXECUTE FUNCTION platform.keep_columns_immutable('organization_id', 'project_id', 'repository_key', 'checkpoint_key', 'scope_identity', 'created_at');
+
+CREATE TRIGGER trg_repository_sync_checkpoints_no_delete BEFORE DELETE ON sources.repository_sync_checkpoints FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_sync_checkpoints_no_truncate BEFORE TRUNCATE ON sources.repository_sync_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_sync_checkpoints_progress BEFORE UPDATE ON sources.repository_sync_checkpoints FOR EACH ROW EXECUTE FUNCTION sources.guard_repository_sync_progress();
+
+CREATE TRIGGER trg_repository_sync_seen_commits_append_only BEFORE DELETE OR UPDATE ON sources.repository_sync_seen_commits FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_sync_seen_commits_no_truncate BEFORE TRUNCATE ON sources.repository_sync_seen_commits FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_repository_sync_seen_commits_page BEFORE INSERT ON sources.repository_sync_seen_commits FOR EACH ROW EXECUTE FUNCTION sources.guard_repository_sync_membership();
+
 CREATE TRIGGER trg_source_events_append_only BEFORE DELETE OR UPDATE ON sources.source_events FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
 
 CREATE TRIGGER trg_source_events_no_truncate BEFORE TRUNCATE ON sources.source_events FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
 
 CREATE CONSTRAINT TRIGGER trg_source_events_sequence AFTER INSERT ON sources.source_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION platform.assert_event_sequence_contiguous('source_id', 'sources.sources', 'sources.source_events', 'source_id');
+
+CREATE TRIGGER trg_source_fragments_append_only BEFORE DELETE OR UPDATE ON sources.source_fragments FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
+
+CREATE TRIGGER trg_source_fragments_check_attempt BEFORE INSERT ON sources.source_fragments FOR EACH ROW EXECUTE FUNCTION sources.check_lexical_fragment_attempt();
+
+CREATE TRIGGER trg_source_fragments_no_truncate BEFORE TRUNCATE ON sources.source_fragments FOR EACH STATEMENT EXECUTE FUNCTION platform.reject_modification();
 
 CREATE TRIGGER trg_source_versions_append_only BEFORE DELETE OR UPDATE ON sources.source_versions FOR EACH ROW EXECUTE FUNCTION platform.reject_modification();
 
@@ -12539,6 +12806,9 @@ ALTER TABLE ONLY knowledge.extraction_records
 ALTER TABLE ONLY knowledge.extraction_records
     ADD CONSTRAINT fk_extraction_records_source_version_id_source_versions FOREIGN KEY (organization_id, project_id, source_version_id) REFERENCES sources.source_versions(organization_id, project_id, id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY knowledge.openapi_inspection_results
+    ADD CONSTRAINT fk_openapi_inspection_results_exact_extraction FOREIGN KEY (organization_id, project_id, source_version_id, extraction_record_id) REFERENCES knowledge.extraction_records(organization_id, project_id, source_version_id, id) ON DELETE RESTRICT;
+
 ALTER TABLE ONLY operations.operation_events
     ADD CONSTRAINT fk_operation_events_operation_id_operations FOREIGN KEY (operation_id) REFERENCES operations.operations(id) ON DELETE RESTRICT;
 
@@ -12713,8 +12983,23 @@ ALTER TABLE ONLY requirements.requirements
 ALTER TABLE ONLY requirements.requirements
     ADD CONSTRAINT fk_requirements_organization_id_project_id_projects FOREIGN KEY (organization_id, project_id) REFERENCES project.projects(organization_id, id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY sources.repository_commits
+    ADD CONSTRAINT fk_repository_commits_project FOREIGN KEY (organization_id, project_id) REFERENCES project.projects(organization_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY sources.repository_sync_checkpoints
+    ADD CONSTRAINT fk_repository_sync_checkpoints_project FOREIGN KEY (organization_id, project_id) REFERENCES project.projects(organization_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY sources.repository_sync_seen_commits
+    ADD CONSTRAINT fk_repository_sync_seen_commits_checkpoint FOREIGN KEY (organization_id, project_id, repository_key, checkpoint_key) REFERENCES sources.repository_sync_checkpoints(organization_id, project_id, repository_key, checkpoint_key) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY sources.repository_sync_seen_commits
+    ADD CONSTRAINT fk_repository_sync_seen_commits_commit FOREIGN KEY (organization_id, project_id, repository_key, oid) REFERENCES sources.repository_commits(organization_id, project_id, repository_key, oid) ON DELETE RESTRICT;
+
 ALTER TABLE ONLY sources.source_events
     ADD CONSTRAINT fk_source_events_source_id_sources FOREIGN KEY (source_id) REFERENCES sources.sources(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY sources.source_fragments
+    ADD CONSTRAINT fk_source_fragments_extraction FOREIGN KEY (organization_id, project_id, source_version_id, extraction_record_id) REFERENCES knowledge.extraction_records(organization_id, project_id, source_version_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY sources.source_versions
     ADD CONSTRAINT fk_source_versions_source_id_sources FOREIGN KEY (organization_id, project_id, source_id) REFERENCES sources.sources(organization_id, project_id, id) ON DELETE RESTRICT;
@@ -13370,9 +13655,19 @@ ALTER TABLE iam.users ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE knowledge.extraction_records ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE knowledge.openapi_inspection_results ENABLE ROW LEVEL SECURITY;
+
 CREATE POLICY p_extraction_records_owner_migration ON knowledge.extraction_records TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
 CREATE POLICY p_extraction_records_tenant_scope ON knowledge.extraction_records TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
+CREATE POLICY p_openapi_inspection_results_owner_migration ON knowledge.openapi_inspection_results TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
+CREATE POLICY p_openapi_inspection_results_published_read ON knowledge.openapi_inspection_results FOR SELECT TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid) AND (EXISTS ( SELECT 1
+   FROM knowledge.extraction_records e
+  WHERE ((e.id = openapi_inspection_results.extraction_record_id) AND (e.status = 'SUCCEEDED'::text) AND (e.pipeline_name = 'source-openapi'::text))))));
+
+CREATE POLICY p_openapi_inspection_results_write ON knowledge.openapi_inspection_results FOR INSERT TO ai_res_api_group WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
 
 ALTER TABLE operations.operation_events ENABLE ROW LEVEL SECURITY;
 
@@ -13627,6 +13922,18 @@ ALTER TABLE requirements.requirement_versions ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE requirements.requirements ENABLE ROW LEVEL SECURITY;
 
+CREATE POLICY p_repository_commits_owner_migration ON sources.repository_commits TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
+CREATE POLICY p_repository_commits_project ON sources.repository_commits TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
+CREATE POLICY p_repository_sync_checkpoints_owner_migration ON sources.repository_sync_checkpoints TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
+CREATE POLICY p_repository_sync_checkpoints_project ON sources.repository_sync_checkpoints TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
+CREATE POLICY p_repository_sync_seen_commits_owner_migration ON sources.repository_sync_seen_commits TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
+CREATE POLICY p_repository_sync_seen_commits_project ON sources.repository_sync_seen_commits TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
+
 CREATE POLICY p_source_events_owner_migration ON sources.source_events TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
 CREATE POLICY p_source_events_tenant_scope ON sources.source_events TO ai_res_api_group USING ((EXISTS ( SELECT 1
@@ -13634,6 +13941,14 @@ CREATE POLICY p_source_events_tenant_scope ON sources.source_events TO ai_res_ap
   WHERE ((p.id = source_events.source_id) AND (p.organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (p.project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))))) WITH CHECK ((EXISTS ( SELECT 1
    FROM sources.sources p
   WHERE ((p.id = source_events.source_id) AND (p.organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (p.project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)))));
+
+CREATE POLICY p_source_fragments_owner_migration ON sources.source_fragments TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
+
+CREATE POLICY p_source_fragments_published_read ON sources.source_fragments FOR SELECT TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid) AND (EXISTS ( SELECT 1
+   FROM knowledge.extraction_records e
+  WHERE ((e.id = source_fragments.extraction_record_id) AND (e.status = 'SUCCEEDED'::text) AND (e.pipeline_name = 'source-lexical'::text))))));
+
+CREATE POLICY p_source_fragments_tenant_insert ON sources.source_fragments FOR INSERT TO ai_res_api_group WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
 
 CREATE POLICY p_source_versions_owner_migration ON sources.source_versions TO ai_res_owner USING ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text)) WITH CHECK ((COALESCE(current_setting('app.migration_mode'::text, true), ''::text) = 'on'::text));
 
@@ -13647,7 +13962,15 @@ CREATE POLICY p_uploads_owner_migration ON sources.uploads TO ai_res_owner USING
 
 CREATE POLICY p_uploads_tenant_scope ON sources.uploads TO ai_res_api_group USING (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid))) WITH CHECK (((organization_id = (NULLIF(current_setting('app.organization_id'::text, true), ''::text))::uuid) AND (project_id = (NULLIF(current_setting('app.project_id'::text, true), ''::text))::uuid)));
 
+ALTER TABLE sources.repository_commits ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.repository_sync_checkpoints ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.repository_sync_seen_commits ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE sources.source_events ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE sources.source_fragments ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE sources.source_versions ENABLE ROW LEVEL SECURITY;
 
@@ -14039,6 +14362,9 @@ REVOKE ALL ON FUNCTION governance.lock_worker_review_source() FROM PUBLIC;
 REVOKE ALL ON FUNCTION governance.standard_worker_rework_evidenced(org_ref uuid, project_ref uuid, run_ref uuid, result_ref uuid, context_ref uuid, verification_ref uuid, observed_at timestamp with time zone) FROM PUBLIC;
 GRANT ALL ON FUNCTION governance.standard_worker_rework_evidenced(org_ref uuid, project_ref uuid, run_ref uuid, result_ref uuid, context_ref uuid, verification_ref uuid, observed_at timestamp with time zone) TO ai_res_api_group;
 
+REVOKE ALL ON FUNCTION knowledge.check_openapi_inspection_result() FROM PUBLIC;
+GRANT ALL ON FUNCTION knowledge.check_openapi_inspection_result() TO ai_res_api_group;
+
 REVOKE ALL ON FUNCTION platform.advance_by_one() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION platform.append_worker_result_submitted(worker_run_ref uuid, worker_result_ref uuid, event_ref uuid, outbox_ref uuid, correlation_ref uuid) FROM PUBLIC;
@@ -14246,6 +14572,15 @@ REVOKE ALL ON FUNCTION platform.touch_row() FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION platform.transition_observed_model_dispatch(profile_ref uuid, call_ref uuid, profile_version_ref integer, generation_ref integer, sequence_ref bigint, request_ref_value text, expectation_digest bytea, claim boolean, audit_ref uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION platform.transition_observed_model_dispatch(profile_ref uuid, call_ref uuid, profile_version_ref integer, generation_ref integer, sequence_ref bigint, request_ref_value text, expectation_digest bytea, claim boolean, audit_ref uuid) TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION sources.check_lexical_fragment_attempt() FROM PUBLIC;
+GRANT ALL ON FUNCTION sources.check_lexical_fragment_attempt() TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION sources.guard_repository_sync_membership() FROM PUBLIC;
+GRANT ALL ON FUNCTION sources.guard_repository_sync_membership() TO ai_res_api_group;
+
+REVOKE ALL ON FUNCTION sources.guard_repository_sync_progress() FROM PUBLIC;
+GRANT ALL ON FUNCTION sources.guard_repository_sync_progress() TO ai_res_api_group;
 
 REVOKE ALL ON FUNCTION sources.guard_source_version_insert() FROM PUBLIC;
 
@@ -14458,6 +14793,8 @@ GRANT SELECT,INSERT,UPDATE ON TABLE iam.sessions TO ai_res_api_group;
 GRANT SELECT,INSERT,UPDATE ON TABLE iam.users TO ai_res_api_group;
 
 GRANT SELECT,INSERT,UPDATE ON TABLE knowledge.extraction_records TO ai_res_api_group;
+
+GRANT SELECT,INSERT ON TABLE knowledge.openapi_inspection_results TO ai_res_api_group;
 
 GRANT SELECT,INSERT ON TABLE operations.operation_events TO ai_res_api_group;
 GRANT INSERT ON TABLE operations.operation_events TO ai_res_platform_api_group;
@@ -14706,7 +15043,29 @@ GRANT SELECT,INSERT,UPDATE ON TABLE requirements.requirement_versions TO ai_res_
 
 GRANT SELECT,INSERT,UPDATE ON TABLE requirements.requirements TO ai_res_api_group;
 
+GRANT SELECT,INSERT ON TABLE sources.repository_commits TO ai_res_api_group;
+
+GRANT SELECT ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT INSERT(organization_id) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT INSERT(project_id) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT INSERT(repository_key) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT INSERT(checkpoint_key) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT INSERT(scope_identity) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT UPDATE(applied_pages) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT UPDATE(complete) ON TABLE sources.repository_sync_checkpoints TO ai_res_api_group;
+
+GRANT SELECT,INSERT ON TABLE sources.repository_sync_seen_commits TO ai_res_api_group;
+
 GRANT SELECT,INSERT ON TABLE sources.source_events TO ai_res_api_group;
+
+GRANT SELECT,INSERT ON TABLE sources.source_fragments TO ai_res_api_group;
 
 GRANT SELECT,INSERT ON TABLE sources.source_versions TO ai_res_api_group;
 
