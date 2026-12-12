@@ -1,0 +1,72 @@
+x-status: WORKING
+x-source:
+  - AI_RES_Requirements_Lifecycle_v2.7.md (статусы RequirementVersion)
+  - AI_RES_API_and_Interaction_Contracts_v1.10.md §5.2 (чтение, ETag)
+  - docs/implementation/groups/G05_WORK.md (S26, чтение для срезов A и B)
+paths:
+  /requirements/{requirementId}:
+    get:
+      tags: [Requirements]
+      operationId: getRequirement
+      summary: Прочитать требование с текущей версией и ETag для команд подтверждения и решения.
+      description: >-
+        ETag отражает row_version требования и подставляется в If-Match команд confirmRequirementVersion и decideRequirementVersion.
+        Чужой, недоступный и несуществующий идентификаторы дают один и тот же ответ 404.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: requirementId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Требование.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Requirement'
+        default:
+          $ref: '#/components/responses/Problem'
+  /requirement-versions/{requirementVersionId}:
+    get:
+      tags: [Requirements]
+      operationId: getRequirementVersion
+      summary: Прочитать точную версию требования с её статусом жизненного цикла.
+      description: >-
+        Версия содержимого неизменяема; меняется только статус. isCurrent показывает, что версия является текущей версией требования:
+        подтверждать и утверждать можно только текущую.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: requirementVersionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Версия требования.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementVersionDetail'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  schemas:
+    RequirementVersionDetail:
+      type: object
+      additionalProperties: false
+      required: [id, requirementId, projectId, versionNumber, statement, status, isCurrent]
+      properties:
+        id: {type: string, format: uuid}
+        requirementId: {type: string, format: uuid}
+        projectId: {type: string, format: uuid}
+        versionNumber: {type: integer, minimum: 1}
+        statement: {type: string}
+        changeReason: {type: [string, 'null']}
+        status: {enum: [EXTRACTED, CANDIDATE, CONFIRMED, APPROVED, IN_BASELINE, SUPERSEDED, REJECTED]}
+        isCurrent: {type: boolean}

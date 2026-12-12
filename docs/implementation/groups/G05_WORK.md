@@ -71,5 +71,7 @@ Worktree `../AI-RES-G05`, ветка `feat/g05-s26-requirements`, база
 
 - Срез A (решение человека по версии требования): реализован, review пройдено, отчёт [S26](../increments/S26_requirements_lifecycle_REPORT.md).
 - Срез B (Decision, Assumption, Risk): реализован, review пройдено, отчёт [срез B](../increments/S26_requirements_lifecycle_REPORT_B.md).
-- Остаётся: B2 (Issue, Unknown, Hypothesis, Conflict, связь риска с Issue), чтение и события для типизированных объектов, срез C, Linux CI, решения владельца из отчётов.
+- B2 частично: Unknown и Hypothesis реализованы; Issue и Conflict ждут решений владельца (словарь статусов Issue, реестр типов ссылок).
+- Чтение требований: `GET /requirements/{id}` (ETag) и `GET /requirement-versions/{id}` (статус, isCurrent) реализованы и проверены в `test_read_api.py` (156 passed).
+- Остаётся: чтение и события для типизированных объектов, срез C, Linux CI, решения владельца из отчётов.
 - Локально проверено только затронутое (2621 теста, контракты). Полный backend и CI на этом дереве не запускались.

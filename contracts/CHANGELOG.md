@@ -17,3 +17,6 @@
 ## 2026-12-12 — G05 / S26 срез A
 - Overlay `openapi/extensions/requirement_decision.yaml` (WORKING): `POST /requirement-versions/{id}/confirmation` и `/decision`, ответ 201 с ETag требования. Только добавление.
 - Overlay `asyncapi/extensions/requirement_decision_events.yaml` (WORKING): события `aires.requirement.version.confirmed|approved|rejected.v1`. Нормативные зеркала не менялись. Совместимость: additive.- Overlay `openapi/extensions/typed_objects.yaml` (WORKING): `register|transition` для Decision, Assumption, Risk (6 операций). Только добавление.
+
+## 2026-12-12 — S26 (чтение требований)
+- Overlay `openapi/extensions/requirement_read.yaml` (WORKING): `getRequirement` (ETag по row_version) и `getRequirementVersion` (статус, `isCurrent`). Только добавление; совместимо.

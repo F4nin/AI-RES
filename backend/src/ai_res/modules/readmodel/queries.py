@@ -128,6 +128,12 @@ class ReadQueries:
     async def get_requirement_version(self, version_id: UUID) -> Row | None:
         return await self._one("SELECT id, requirement_id, version_number, statement, change_reason FROM requirements.requirement_versions WHERE id = :i", {"i": version_id})
 
+    async def get_requirement_version_detail(self, version_id: UUID) -> Row | None:
+        """A version with its lifecycle status and whether it is the requirement's current one; the project comes from the owning requirement."""
+        return await self._one(
+            "SELECT v.id, v.requirement_id, r.project_id, v.version_number, v.statement, v.change_reason, v.status, (r.current_version_id = v.id) AS is_current "
+            "FROM requirements.requirement_versions v JOIN requirements.requirements r ON r.id = v.requirement_id WHERE v.id = :i", {"i": version_id})
+
     async def list_requirement_versions(self, requirement_id: UUID, limit: int, after: list[Any] | None) -> Slice:
         n, vid = parse_num_keyset(after)
         return _slice(await self._all(

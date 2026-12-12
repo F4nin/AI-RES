@@ -94,6 +94,10 @@ def requirement_version_dto(r: Row) -> dict[str, Any]:
             "changeReason": r["change_reason"]}
 
 
+def requirement_version_detail_dto(r: Row) -> dict[str, Any]:
+    return {**requirement_version_dto(r), "projectId": str(r["project_id"]), "status": r["status"], "isCurrent": bool(r["is_current"])}
+
+
 def source_dto(r: Row) -> dict[str, Any]:
     return {"id": str(r["id"]), "projectId": str(r["project_id"]), "name": r["title"], "sourceType": r["source_kind"], "latestVersionId": _opt(r["current_version_id"])}
 
@@ -340,6 +344,10 @@ def register_read_api(app: FastAPI, services: IdentityServices) -> None:
             return dto(row)
 
     single("/epics/{object_id}", "getEpic", "work.epics", "epic.read", "EPIC", lambda q, i: q.get_epic(i), epic_dto, False)
+    single("/requirements/{object_id}", "getRequirement", "requirements.requirements", "requirement.read", "REQUIREMENT", lambda q, i: q.get_requirement(i),
+           requirement_dto, True)
+    single("/requirement-versions/{object_id}", "getRequirementVersion", "requirements.requirement_versions", "requirement.read", "REQUIREMENT",
+           lambda q, i: q.get_requirement_version_detail(i), requirement_version_detail_dto, False)
     single("/tasks/{object_id}", "getTask", "work.tasks", "task.read", "TASK", lambda q, i: q.get_task(i), task_dto, True)
     @router.get("/plan-versions/{object_id}", name="getPlanVersion")
     async def get_plan_version(object_id: UUID, response: Response, s: Session) -> dict[str, Any]:
